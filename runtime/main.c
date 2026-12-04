@@ -33,6 +33,20 @@ static WINDOWPLACEMENT g_wp = { sizeof g_wp };
 static int g_fast_forward, g_turbo;
 static int g_keys[256];
 
+/* disc swap (F7, --disc2): cdrom.c opens and closes the shell, library.c
+ * finds the other discs of the game */
+void cdrom_open_shell(void);
+int cdrom_close_shell(const char *path);
+int cdrom_shell_is_open(void);
+int library_pick_disc(const char *current, const char *extra, int show, char *out, int n);
+static char g_disc_path[MAX_PATH];   /* image in the drive */
+static const char *g_disc2_arg;      /* --disc2 */
+static int g_swap_request;           /* F7 pressed: handled between frames */
+static char g_swap_to[MAX_PATH];     /* image to insert when the shell closes */
+static int g_swap_close_at;          /* frame at which the shell closes again */
+static void disc_swap_frame(void);
+static void toggle_fullscreen(void);
+
 const char *host_data_path(const char *name) {
     static char buf[4][MAX_PATH];
     static int idx;
@@ -152,6 +166,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == VK_F11 || (wp == VK_RETURN && (lp & (1 << 29)))) { toggle_fullscreen(); return 0; }
         if (wp == VK_ESCAPE && g_fullscreen) { toggle_fullscreen(); return 0; }
         if (wp == VK_F9) { g_gte_widescreen ^= 1; return 0; }
+        if (wp == VK_F7 && !(lp & (1 << 30))) { g_swap_request = 1; return 0; }
         if (wp == VK_F8) {
             extern int g_gpu_scale;
             int top = g_gpu_hw ? 8 : 4;   /* 1x, 2x, 4x (, 8x) */
@@ -283,6 +298,7 @@ presented:
     }
     { extern int g_dbg_frame; g_dbg_frame = g_frame_no; }
     { void cdrom_debug_frame(int); cdrom_debug_frame(g_frame_no); }
+    disc_swap_frame();
     {   /* PSX_DUMP_RAM=N: write main RAM to ram_N.bin at frame N (debugging) */
         static int dump_at = -1;
         if (dump_at < 0) { const char *e = getenv("PSX_DUMP_RAM"); dump_at = e ? atoi(e) : 0; }
@@ -293,6 +309,38 @@ presented:
         }
     }
     if (g_exit_after && g_frame_no >= g_exit_after) exit(0);
+}
+
+/* ----------------------------------------------------------- disc swap */
+/* F7 offers the other discs of the game. The shell then stays open for
+ * about a second of game time (games wait for stat bit 4) and closes with
+ * the chosen disc. PSX_SWAP_TEST=frame does the same without a window
+ * (testing): it inserts the --disc2 disc, or the first other disc found. */
+static void disc_swap_frame(void) {
+    static int test_at = -1;
+    if (test_at < 0) { const char *e = getenv("PSX_SWAP_TEST"); test_at = e ? atoi(e) : 0; }
+    int automatic = test_at && g_frame_no == test_at;
+    if ((g_swap_request || automatic) && !cdrom_shell_is_open()) {
+        char next[MAX_PATH];
+        if (g_fullscreen && !automatic) toggle_fullscreen();
+        memset(g_keys, 0, sizeof g_keys);
+        if (library_pick_disc(g_disc_path, g_disc2_arg, !automatic, next, sizeof next)) {
+            snprintf(g_swap_to, sizeof g_swap_to, "%s", next);
+            cdrom_open_shell();
+            g_swap_close_at = g_frame_no + 60;
+            LOG("disc swap: shell open, inserting %s", g_swap_to);
+        } else LOG("disc swap: no other disc chosen");
+    }
+    g_swap_request = 0;
+    if (g_swap_close_at && g_frame_no >= g_swap_close_at) {
+        g_swap_close_at = 0;
+        if (cdrom_close_shell(g_swap_to)) snprintf(g_disc_path, sizeof g_disc_path, "%s", g_swap_to);
+        else if (cdrom_close_shell(g_disc_path)) {
+            char msg[MAX_PATH + 64];
+            snprintf(msg, sizeof msg, "Could not open the disc image\n%s\n\nThe previous disc was put back.", g_swap_to);
+            if (!g_turbo) MessageBoxA(g_hwnd, msg, g_game_title, MB_ICONWARNING);
+        }
+    }
 }
 
 /* -------------------------------------------------------------- pacing */
@@ -623,6 +671,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--renderer") && i + 1 < argc) g_want_hw = _stricmp(argv[++i], "software") != 0;
         else if (!strcmp(argv[i], "--adapter") && i + 1 < argc) snprintf(g_adapter, sizeof g_adapter, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game_arg = argv[++i];
+        else if (!strcmp(argv[i], "--disc2") && i + 1 < argc) g_disc2_arg = argv[++i];
         else disc_arg = argv[i];
     }
     extern int g_gpu_scale;
@@ -636,6 +685,7 @@ int main(int argc, char **argv) {
     migrate_saves();
     LOG("game: %s (%s), disc %s", g_game_title, g_game->release, disc_path);
     if (!cdrom_open(disc_path)) msgbox_fatal("Could not open the disc image.");
+    snprintf(g_disc_path, sizeof g_disc_path, "%s", disc_path);
 
     g_frame = calloc((size_t)4096 * 2048, 4);
     cpu_init();

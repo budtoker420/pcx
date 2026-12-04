@@ -381,7 +381,18 @@ static int cmp_disc(const void *a, const void *b) {
     return _stricmp(discs[*(const int *)a].info.title, discs[*(const int *)b].info.title);
 }
 
+static int picker_list(const int *idx, int count, int preselect, const char *caption);
+
 static int picker(int preselect) {
+    int order[MAX_DISCS];
+    for (int i = 0; i < ndiscs; i++) order[i] = i;
+    qsort(order, ndiscs, sizeof order[0], cmp_disc);
+    return picker_list(order, ndiscs, preselect, "PCX - choose a game");
+}
+
+/* A list of discs (indices into discs[]) in a small window; returns the
+ * chosen index, or -1 if the window was closed or Esc pressed. */
+static int picker_list(const int *idx, int count, int preselect, const char *caption) {
     WNDCLASSA wc;
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = pick_proc; wc.hInstance = GetModuleHandleA(NULL);
@@ -391,7 +402,8 @@ static int picker(int preselect) {
     DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX) | WS_VISIBLE;
     RECT r = { 0, 0, 560, 340 };
     AdjustWindowRect(&r, style, FALSE);
-    HWND w = CreateWindowA("PCXPicker", "PCX - choose a game", style,
+    pick_result = -1;
+    HWND w = CreateWindowA("PCXPicker", caption, style,
                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     pick_list = CreateWindowA("LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
@@ -399,10 +411,9 @@ static int picker(int preselect) {
     HWND btn = CreateWindowA("BUTTON", "Play", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 450, 300, 100, 28, w, (HMENU)2, wc.hInstance, NULL);
     SendMessageA(pick_list, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageA(btn, WM_SETFONT, (WPARAM)font, TRUE);
-    int order[MAX_DISCS], sel = 0;
-    for (int i = 0; i < ndiscs; i++) order[i] = i;
-    qsort(order, ndiscs, sizeof order[0], cmp_disc);
-    for (int k = 0; k < ndiscs; k++) {
+    int sel = 0;
+    const int *order = idx;
+    for (int k = 0; k < count; k++) {
         const GameInfo *g = &discs[order[k]].info;
         char text[512];
         if (g->release[0] && strcmp(g->release, g->serial)) snprintf(text, sizeof text, "%s  -  %s", g->title, g->release);
@@ -475,4 +486,86 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
     for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].info.serial, last)) pre = i;
     int i = picker(pre);
     return i >= 0 ? use(i, disc_out, n) : 0;
+}
+
+/* ---------------------------------------------------------- disc swap */
+/* The name without its "(Disc N)" / "(CD N)" part and extension, lower
+ * case: "Resident Evil 2 (Europe) (Disc 2).cue" -> "resident evil 2 (europe)". */
+static void disc_set_name(const char *name, char *out, int n) {
+    char b[MAX_PATH];
+    snprintf(b, sizeof b, "%s", name);
+    char *dot = strrchr(b, '.');
+    if (dot && (!_stricmp(dot, ".cue") || !_stricmp(dot, ".bin"))) *dot = 0;
+    int o = 0;
+    for (char *p = b; *p && o < n - 1;) {
+        if (*p == '(' || *p == '[') {
+            char close = *p == '(' ? ')' : ']';
+            char *e = strchr(p, close);
+            const char *q = p + 1;
+            while (*q == ' ') q++;
+            if (e && (!_strnicmp(q, "disc", 4) || !_strnicmp(q, "disk", 4) || !_strnicmp(q, "cd", 2))) {
+                p = e + 1;
+                continue;
+            }
+        }
+        out[o++] = (char)tolower((unsigned char)*p++);
+    }
+    while (o > 0 && (out[o - 1] == ' ' || out[o - 1] == '-' || out[o - 1] == '_')) o--;
+    out[o] = 0;
+}
+
+static void split_path(const char *path, char *dir_name, char *file_name, int n) {
+    char b[MAX_PATH];
+    snprintf(b, sizeof b, "%s", path);
+    char *sl = strrchr(b, '\\');
+    snprintf(file_name, n, "%s", sl ? sl + 1 : b);
+    if (sl) { *sl = 0; sl = strrchr(b, '\\'); snprintf(dir_name, n, "%s", sl ? sl + 1 : b); }
+    else dir_name[0] = 0;
+}
+
+static int same_game(const char *a, const char *b) {
+    char da[MAX_PATH], fa[MAX_PATH], db[MAX_PATH], fb[MAX_PATH], x[MAX_PATH], y[MAX_PATH];
+    split_path(a, da, fa, MAX_PATH);
+    split_path(b, db, fb, MAX_PATH);
+    disc_set_name(fa, x, MAX_PATH); disc_set_name(fb, y, MAX_PATH);
+    if (x[0] && !strcmp(x, y)) return 1;
+    disc_set_name(da, x, MAX_PATH); disc_set_name(db, y, MAX_PATH);
+    return x[0] && strcmp(da, db) && !strcmp(x, y);     /* folders "Game (Disc 1)", "Game (Disc 2)" */
+}
+
+/* Offer the other discs of the running game (same name or folder name once
+ * "(Disc N)" is removed, plus extra, e.g. --disc2). Returns 1 with the
+ * chosen image in out, 0 if there is none or the user cancelled. */
+int library_pick_disc(const char *current, const char *extra, int show, char *out, int n) {
+    static int scanned;
+    if (!scanned) { scanned = 1; load_profiles(); scan_library(); }
+    int cand[MAX_DISCS], nc = 0;
+    if (extra && extra[0]) {
+        char full[MAX_PATH];
+        GetFullPathNameA(extra, sizeof full, full, NULL);
+        add_disc(full);
+        for (int i = 0; i < ndiscs; i++)
+            if (!_stricmp(discs[i].path, full) && _stricmp(full, current)) cand[nc++] = i;
+    }
+    for (int i = 0; i < ndiscs && nc < MAX_DISCS; i++) {
+        if (!_stricmp(discs[i].path, current) || (nc && cand[0] == i)) continue;
+        if (same_game(current, discs[i].path)) cand[nc++] = i;
+    }
+    if (!nc) {
+        if (show)
+            MessageBoxA(NULL, "No other disc of this game was found.\n\n"
+                        "Keep all discs of a game in one folder (or in folders named like \"Game (Disc 2)\"), "
+                        "or start with --disc2 <disc image>.", "PCX - change disc", MB_ICONINFORMATION);
+        return 0;
+    }
+    int k = 0;
+    if (show) {
+        int c = picker_list(cand, nc, cand[0], "PCX - insert which disc?");
+        if (c < 0) return 0;
+        k = -1;
+        for (int i = 0; i < nc; i++) if (cand[i] == c) k = i;
+        if (k < 0) return 0;
+    }
+    snprintf(out, n, "%s", discs[cand[k]].path);
+    return 1;
 }
