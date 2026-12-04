@@ -574,16 +574,31 @@ static void cmd_polygon(void) {
 /* --------------------------------------------------------------- lines */
 /* Pixel i (0..steps) of a line: both end points are drawn; colour of the
  * first vertex if the vertices coincide (psx-spx). Shared by both renderers
- * so they draw the same pixels in the same colours. */
+ * so they draw the same pixels in the same colours.
+ * The rules below reproduce ps1-tests gpu/lines (recorded on a console):
+ * the minor coordinate steps in 16.16 fixed point from the pixel centre.
+ * On an X-major line Y steps by ceil(|dy| * 65536 / steps) from +0x8000, so a
+ * tie goes to the next row; on a Y-major line X steps by the truncated value
+ * from +0x7FFF, so a tie stays. Colours step like polygon colours: 12
+ * fractional bits, truncated step, starting half a step up. */
 static void line_pixel(const Vtx *a, const Vtx *b, int shaded, int steps, int i, int *x, int *y, int *r, int *g, int *bl) {
     int dx = b->x - a->x, dy = b->y - a->y;
-    *x = steps ? a->x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a->x;
-    *y = steps ? a->y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a->y;
+    *x = a->x; *y = a->y;
     *r = a->r; *g = a->g; *bl = a->b;
-    if (shaded && steps) {
-        *r = a->r + (b->r - a->r) * i / steps;
-        *g = a->g + (b->g - a->g) * i / steps;
-        *bl = a->b + (b->b - a->b) * i / steps;
+    if (!steps) return;
+    if (abs(dx) >= abs(dy)) {
+        int64_t st = (((int64_t)abs(dy) << 16) + steps - 1) / steps;
+        *x = a->x + (dx >= 0 ? i : -i);
+        *y = (int)((((int64_t)a->y << 16) + 0x8000 + (dy >= 0 ? st : -st) * i) >> 16);
+    } else {
+        int64_t st = ((int64_t)abs(dx) << 16) / steps;
+        *y = a->y + (dy >= 0 ? i : -i);
+        *x = (int)((((int64_t)a->x << 16) + 0x7FFF + (dx >= 0 ? st : -st) * i) >> 16);
+    }
+    if (shaded) {
+        *r = ((a->r << 12) + 2048 + ((b->r - a->r) * 4096 / steps) * i) >> 12;
+        *g = ((a->g << 12) + 2048 + ((b->g - a->g) * 4096 / steps) * i) >> 12;
+        *bl = ((a->b << 12) + 2048 + ((b->b - a->b) * 4096 / steps) * i) >> 12;
     }
 }
 
