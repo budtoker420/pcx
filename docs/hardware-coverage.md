@@ -338,28 +338,28 @@ Snapshot: written against the runtime as of December 2026.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | 24 voices, ADPCM decode (5 filters, shift, loop flags) | | implemented | spu.c:decode_block, advance_block |
-| Sample interpolation | 4-point Gaussian table | partial (linear interpolation) | spu.c:gen_sample |
+| Sample interpolation | 4-point Gaussian table | implemented (documented table) | spu.c:gen_sample |
 | Pitch (4000h max), pitch modulation (PMON) | | implemented | spu.c:gen_sample |
 | KON / KOFF / ENDX | | implemented | spu.c:key_on, key_off |
 | Loop/repeat address, write to repeat addr | | implemented | spu.c:spu_write |
-| ADSR attack/decay/sustain/release, linear/exponential | | implemented (approximate step/wait model) | spu.c:adsr_tick |
+| ADSR attack/decay/sustain/release, linear/exponential | | implemented (documented envelope counter) | spu.c:adsr_tick, env_tick |
 | Current ADSR volume (voice reg +0Ch) | | implemented | spu.c:spu_read |
-| Voice / main volume, fixed mode | | implemented | spu.c:vol_of |
-| Volume sweep mode | | **partial** (sweep approximated as a fixed half volume) | spu.c:vol_of |
-| Current volume regs (1F801E00h+, 1F801DB8h) | | missing | - |
-| Noise generator (NON, clock shift/step) | | partial (LFSR, timing approximate) | spu.c:gen_sample |
+| Voice / main volume, fixed mode | | implemented | spu.c:vol_tick |
+| Volume sweep mode | | implemented (envelope per sample, phase invert; untested on hardware edge cases) | spu.c:vol_tick, env_tick |
+| Current volume regs (1F801E00h+, 1F801DB8h) | | implemented | spu.c:spu_read |
+| Noise generator (NON, clock shift/step) | | implemented (documented timer) | spu.c:gen_sample |
 | Reverb (all 32 regs, 22.05 kHz, work area) | | implemented | spu.c:reverb_step |
 | Reverb enable (EON), master reverb enable | | implemented | spu.c:gen_sample, rv_set |
-| SPU IRQ (IRQ9) on voice fetch and transfer | | partial (not on reverb or capture writes) | spu.c:check_irq |
+| SPU IRQ (IRQ9) on voice fetch, transfer, capture and reverb writes | | implemented (reverb: writes only; which reverb accesses trigger it is undocumented) | spu.c:check_irq |
 | CD audio input (vol 1B0h/1B2h, enable, reverb) | | implemented | spu.c:gen_sample |
 | External audio input (bits 1/3, vol 1B4h) | | missing (no device) | - |
-| Capture buffers (CD L/R, voice 1/3 at 0-FFFh) | | missing | - |
-| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | partial (mode ignored, data always accepted) | spu.c:spu_write |
-| Transfer control 1ACh | | missing (ignored) | - |
-| Manual FIFO 1A8h | | implemented (no FIFO delay) | spu.c:spu_write |
+| Capture buffers (CD L/R, voice 1/3 at 0-FFFh) | | implemented | spu.c:capture |
+| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | partial (manual-write FIFO follows the mode; DMA data is accepted in any mode) | spu.c:spu_write, fifo_flush |
+| Transfer control 1ACh | | partial (bits 2-3 gate capture IRQs and STATX bit 11; other bits ignored) | spu.c:capture |
+| Manual FIFO 1A8h | | implemented (32 halfwords, written in manual-write mode; no delay) | spu.c:spu_write |
 | DMA4 read/write | | implemented | spu.c:spu_dma_write/read |
 | SPUSTAT bits 0-5 mirror, 6 IRQ | | implemented | spu.c:spu_read |
-| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | missing | - |
+| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | implemented (bit 10 always 0: transfers finish at once) | spu.c:spu_read |
 | Mute / enable (SPUCNT bits 14/15) | | implemented | spu.c:gen_sample |
 
 ---
@@ -371,18 +371,18 @@ Snapshot: written against the runtime as of December 2026.
 | Cmd | Spec (responses) | Status | Where |
 |---|---|---|---|
 | 00h Sync | INT5 invalid | implemented (INT5 40h) | cdrom.c:exec_command |
-| 01h Getstat (Nop) | INT3 stat; clears shell-open bit | implemented | cdrom.c:exec_command |
+| 01h Getstat (Nop) | INT3 stat; clears shell-open bit | implemented (bit 4 clears once the lid is closed) | cdrom.c:exec_command |
 | 02h Setloc mm,ss,ff | INT3 | implemented | cdrom.c:exec_command |
 | 03h Play [track] | INT3, then INT1 reports / INT4 at end | implemented | cdrom.c:start_play, play_event |
 | 04h/05h Forward / Backward | INT3 | implemented | cdrom.c:exec_command |
-| 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; paused Read resumes at the *next* sector, not the last received one) | cdrom.c:read_event |
+| 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector) | cdrom.c:read_event |
 | 07h MotorOn | INT3, INT2 | implemented | cdrom.c:exec_command |
 | 08h Stop | INT3, INT2 | implemented | cdrom.c:exec_command |
 | 09h Pause | INT3, INT2 | implemented | cdrom.c:exec_command |
 | 0Ah Init | INT3, INT2; mode = 0 | implemented | cdrom.c:exec_command |
 | 0Bh Mute / 0Ch Demute | INT3 | implemented | cdrom.c:exec_command |
 | 0Dh Setfilter file,chan | INT3 | implemented | cdrom.c:exec_command |
-| 0Eh Setmode | INT3 | partial (see mode bits) | cdrom.c:exec_command |
+| 0Eh Setmode | INT3 | implemented (see mode bits) | cdrom.c:exec_command |
 | 0Fh Getparam | stat,mode,0,file,chan | implemented | cdrom.c:exec_command |
 | 10h GetlocL | 8-byte header + subheader | implemented | cdrom.c:exec_command |
 | 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi) | cdrom.c:q_for_lba |
@@ -392,7 +392,7 @@ Snapshot: written against the runtime as of December 2026.
 | 15h SeekL / 16h SeekP | INT3, INT2 | implemented (no seek error on audio) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
-| 1Ah GetID | INT3, INT2 with licence/region string | partial (always "SCEE" licensed data disc; no audio-disc/no-disc/region cases) | cdrom.c:cmd_event |
+| 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
 | 1Ch Reset | | missing (INT5 40h) | - |
 | 1Dh GetQ | raw Q subchannel | missing (INT5 40h) | - |
 | 1Eh ReadTOC | INT3, INT2 | implemented | cdrom.c:exec_command |
@@ -403,26 +403,26 @@ Snapshot: written against the runtime as of December 2026.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | stat bits 7/6/5 play/seek/read, 1 motor | | implemented | cdrom.c (stat) |
-| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 0 only via INT5) | cdrom.c:resp_err |
+| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4; no seek errors) | cdrom.c:resp_err, cdrom_open_shell |
 | Error 10h invalid parameter | | partial (GetTD only) | cdrom.c:exec_command |
-| Error 20h wrong parameter count | | missing | - |
+| Error 20h wrong parameter count | | implemented (MotorOn "already on" case not modelled) | cdrom.c:param_count |
 | Error 40h invalid command | | implemented | cdrom.c:exec_command |
-| Error 80h cannot respond yet / no disc | | missing | - |
-| Error 04h seek failed, 08h door opened | | missing (no lid / disc swap) | - |
+| Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; not during seeks) | cdrom.c:needs_disc |
+| Error 04h seek failed, 08h door opened | | partial (08h on shell open; no 04h) | cdrom.c:cdrom_open_shell |
 | HSTS (1F801800h) bits 0-1,3-7 | | implemented | cdrom.c:cdrom_read |
 | HSTS bit 2 ADPBUSY | | missing | - |
 | HINTMSK / HINTSTS, INT1-INT5, response queue | | implemented (queue of 4) | cdrom.c:push_resp, queue_pump |
 | HCHPCTL BFRD (data request), SMEN | | partial (BFRD only) | cdrom.c:cdrom_write |
 | HCLRCTL ack + parameter reset | | implemented | cdrom.c:cdrom_write |
 | ATV0-ATV3 volume matrix, ADPCTL apply (bit 5) | | implemented | cdrom.c:cdrom_write |
-| ADPCTL bit 0 ADPCM mute | | missing | - |
+| ADPCTL bit 0 ADPCM mute | | implemented | cdrom.c:cdrom_write |
 | Data FIFO read (port and DMA3), 800h / 924h | | implemented | cdrom.c:load_data_fifo, cdrom_dma_read |
 | Mode bit 7 double speed | | implemented | cdrom.c:sector_period |
 | Mode bit 6 XA-ADPCM, bit 3 filter | | implemented | cdrom.c:read_event |
 | Mode bit 5 sector size 924h | | implemented | cdrom.c:load_data_fifo |
-| Mode bit 4 ignore bit | | missing | - |
+| Mode bit 4 ignore bit | | partial (keeps the previous sector size, INT1 stat bit 3; the random 0-3 sector offset is not modelled) | cdrom.c:exec_command |
 | Mode bit 2 report, bit 1 auto-pause | | implemented | cdrom.c:play_event |
-| Mode bit 0 CD-DA read (audio sectors via ReadN) | | missing | - |
+| Mode bit 0 CD-DA read (audio sectors via ReadN) | | partial (audio sectors need it, else error 40h; data is the raw sector, 800h/924h bytes) | cdrom.c:read_event |
 | Seek / read timing | | partial (distance-based estimate) | cdrom.c |
 
 ### 5.3 XA, CD-DA, subchannel
@@ -430,14 +430,15 @@ Snapshot: written against the runtime as of December 2026.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | XA-ADPCM 4-bit and 8-bit, mono/stereo, 37.8/18.9 kHz | | implemented | cdrom.c:xa_decode_sector |
-| XA resampling to 44.1 kHz | 6-tap zigzag table | partial (linear) | cdrom.c:xa_push |
-| XA submode handling (EOR/EOF, real-time) | | partial (audio+realtime detected, EOF ignored) | cdrom.c:read_event |
+| XA resampling to 44.1 kHz | zigzag tables | implemented (documented 29-tap tables; doc notes small rounding differences) | cdrom.c:xa_push37800 |
+| XA submode handling (EOR/EOF, real-time) | | partial (audio+real-time and filter delivery rules; EOF ignored) | cdrom.c:read_event |
 | CD-DA playback, track end, fast forward/rewind | | implemented | cdrom.c:play_event |
 | CD-DA position reports (INT1, peak level) | | implemented | cdrom.c:play_event |
 | Subchannel Q (GetlocP) incl. pregap countdown | | implemented | cdrom.c:q_for_lba |
 | LibCrypt Q from .sbi (keeps last valid Q) | | implemented | cdrom.c:load_sbi, q_for_lba |
 | Raw subchannel P-W, GetQ | | missing | - |
 | Cue sheets: multi-file, INDEX 01; PREGAP keyword | | partial (PREGAP not supported) | cdrom.c:cdrom_open |
+| Multi-disc games: open shell, change disc | | implemented (F7 / `--disc2`; the lid stays open about one second) | cdrom.c:cdrom_open_shell, cdrom_close_shell; main.c:disc_swap_frame |
 
 ---
 
@@ -447,13 +448,13 @@ Snapshot: written against the runtime as of December 2026.
 |---|---|---|---|
 | Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | | implemented | mdec.c:decode_block |
 | Output depth 4/8/24/15 bit, signed, bit 15 | | implemented | mdec.c:decode_macroblocks |
-| YUV to RGB | integer formula in spec | partial (floating point, may differ by 1) | mdec.c:decode_macroblocks |
+| YUV to RGB | documented factors; exact fixed point unknown | implemented (8.8 fixed point) | mdec.c:decode_macroblocks |
 | Cmd 2 quant tables (luma / chroma) | | implemented | mdec.c:execute |
 | Cmd 3 IDCT scale table | | implemented | mdec.c:execute |
 | Cmd 0, 4-7 (no function) | | partial (ignored) | mdec.c:mdec_write |
 | Control 1F801824h reset, DMA in/out enable | | implemented | mdec.c:mdec_write |
 | Status bits 31, 29, 28, 27, 23-26, 0-15 | | implemented | mdec.c:mdec_read |
-| Status bit 30 (data-in FIFO full), 16-18 current block | | missing | - |
+| Status bit 30 (data-in FIFO full), 16-18 current block | | implemented (bit 30 = last word received) | mdec.c:mdec_read |
 | Decode speed pacing of DMA1 | | implemented (estimate) | mdec.c:mdec_out_finish |
 
 ---
@@ -586,26 +587,19 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 5. **(D) Custom exception vector at 80000080h.** Games that install their own
    handler, or that read TCB/EvCB structures in kernel RAM (table of tables at
    100h), get the HLE chain instead.
-6. **(E) CD-ROM GetID region and disc type.** The drive always answers "SCEE".
-   Neither the region of the disc nor the "no disc" and "audio disc" cases are
-   reported.
-7. **(E) CD error paths.** There is no 80h "not ready", no 20h "wrong
-   parameter count", and no shell-open / 08h handling. Disc swaps for
-   multi-disc games are impossible.
-8. **(E) CD Read resume after Pause.** On hardware the drive returns the last
-   received sector again; here it returns the next one. Streaming code that
-   pauses and resumes can skip sectors.
+6. ~~**(E) CD-ROM GetID region and disc type.**~~ Done: region from the
+   licence sector or serial; no-disc, audio-CD and shell-open answers.
+7. ~~**(E) CD error paths.**~~ Done: 80h, 20h, shell open / 08h, and disc
+   swaps (F7, `--disc2`). Seek error 04h is still missing.
+8. ~~**(E) CD Read resume after Pause.**~~ Done.
 9. **(D) WaitEvent B(0Ah) does not block.** Code that relies on blocking
    semantics can spin or misread the result.
 10. **(D) Timer 0/1 sync modes and dot-clock rate.** These are used for
     raster effects, light guns and some timing loops.
-11. **(E) SPU volume sweep.** Sweep is approximated as a fixed half volume, so
-    fades and volume envelopes in music drivers sound wrong.
-12. **(E) SPU transfer mode / SPUSTAT busy and DMA bits.** Drivers that poll
-    SPUSTAT bits 7-10 or set the transfer mode before a manual write may hang
-    or upload incorrectly.
-13. **(E) SPU capture buffers and IRQ on capture/reverb.** Some sound drivers
-    time streaming with the SPU IRQ on the capture area.
+11. ~~**(E) SPU volume sweep.**~~ Done (shared envelope generator with ADSR).
+12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA
+    data is still accepted in any mode).
+13. ~~**(E) SPU capture buffers and IRQ on capture/reverb.**~~ Done.
 14. **(D) Krom2RawAdd / BIOS ROM contents.** Japanese games draw save-screen
     text with the BIOS Kanji font, and some games read the BIOS version
     string.
@@ -619,19 +613,14 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     query these during pad detection. Rumble is never felt.
 19. **(D) syscall 03h/04h+ and BREAK events.** No ChangeThreadSubFunction and
     no exception event F0000010h. Division-by-zero BREAKs only log.
-20. **(E) XA resampling and ADPCM mute.** Linear resampling instead of the
-    documented zigzag filter, and ADPCTL bit 0 is ignored. Quality issues, and
-    some unwanted XA playback.
-21. **(E) CD mode bit 0 (CDDA via ReadN) and bit 4.** These are rare: CD-DA
-    rippers and a few music players.
-22. **(E) SPU Gaussian interpolation and noise timing.** Audible differences
-    in the timbre of samples.
+20. ~~**(E) XA resampling and ADPCM mute.**~~ Done.
+21. ~~**(E) CD mode bit 0 (CDDA via ReadN) and bit 4.**~~ Done, partly (see 5.2).
+22. ~~**(E) SPU Gaussian interpolation and noise timing.**~~ Done.
 23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Timing-sensitive
     games may race.
 24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
     in geometry-heavy code. This rarely breaks games.
-25. **(E) MDEC integer colour conversion and status bits 16-18/30.** Small
-    colour differences, and status polling that expects the bits.
+25. ~~**(E) MDEC integer colour conversion and status bits 16-18/30.**~~ Done.
 
 Lower priority: SIO1 link cable; mouse, GunCon and multitap; BIOS
 `cdrom:` device and the A(A4h)-A(A6h) CD functions (rarely used by retail

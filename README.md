@@ -82,6 +82,12 @@ Xbox-compatible controllers work automatically, including analog sticks.
 - **F11** (or Alt+Enter): fullscreen
 - **F8**: internal resolution 1x / 2x / 4x / 8x (8x with the hardware renderer)
 - **F9**: 16:9 widescreen (experimental)
+- **F7**: change disc (multi-disc games). Opens the drive's lid and lists the
+  game's other discs; the chosen one goes in about a second later, as when
+  you swap discs on the console. Discs are found next to the running one or
+  in folders whose names differ only by "(Disc N)" (e.g.
+  `games\ps1\Resident Evil 2 (Disc 1)\` and `...(Disc 2)\`), or give one
+  with `--disc2 <disc image>`. Saves stay with the first disc's serial.
 
 Settings live in `pcx.ini` next to the exe, section `[video]`:
 
@@ -145,4 +151,6 @@ Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
   them).
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
   word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
-  with `PSX_CD_RAW=1`.
+  with `PSX_CD_RAW=1`, `PSX_SPU_RAW=1` (writes the mixed audio output,
+  44.1 kHz stereo 16-bit, to `spu_out.raw`), `PSX_SWAP_TEST=frame` (opens the
+  lid at that frame and inserts the `--disc2` disc or the game's next disc).
