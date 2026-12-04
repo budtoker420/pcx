@@ -1,0 +1,123 @@
+/* Internal runtime interfaces between the hardware replacement modules. */
+#pragma once
+#include "recomp.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CPU_HZ 33868800u
+#define PAL_LINES 314
+#define PAL_CYCLES_PER_LINE 2157           /* 33868800 / (50 * 314) */
+#define PAL_CYCLES_PER_FRAME (PAL_LINES * PAL_CYCLES_PER_LINE)
+
+#define MAGIC_RET 0xBFC0FFF0u              /* return address for host->guest calls */
+
+/* logging */
+extern int g_log_level;
+void log_msg(const char *fmt, ...);
+void fatal(const char *fmt, ...);
+#define LOG(...) do { if (g_log_level) log_msg(__VA_ARGS__); } while (0)
+#define LOGN(n, ...) do { if (g_log_level >= (n)) log_msg(__VA_ARGS__); } while (0)
+
+/* scheduler */
+enum { EV_VBLANK, EV_TIMER0, EV_TIMER1, EV_TIMER2, EV_CDROM, EV_CDREAD, EV_DMA, EV_SPU, EV_SIO, EV_CARD, EV_COUNT };
+typedef void (*EventFn)(uint64_t when);
+void sched_init(void);
+void sched_set(int id, uint64_t when, EventFn fn);
+void sched_cancel(int id);
+
+/* interrupts */
+enum { IRQ_VBLANK = 0, IRQ_GPU = 1, IRQ_CDROM = 2, IRQ_DMA = 3, IRQ_TMR0 = 4, IRQ_TMR1 = 5,
+       IRQ_TMR2 = 6, IRQ_PAD = 7, IRQ_SIO = 8, IRQ_SPU = 9, IRQ_PIO = 10 };
+extern uint32_t g_istat, g_imask;
+void irq_raise(int n);
+void irq_check_soon(void);
+
+/* cpu.c */
+void cpu_init(void);
+void cpu_call(CPU *c, uint32_t addr);     /* host calls guest function */
+RecompFn func_lookup(uint32_t addr);
+void exception_irq(CPU *c);
+
+/* bios.c */
+void bios_init(void);
+int bios_call(CPU *c, uint32_t vec);      /* vec = 0xA0/0xB0/0xC0 */
+void bios_irq(CPU *c);                    /* runs chain + hooks; may longjmp */
+void bios_vblank_pads(void);
+
+/* dma.c / mem.c */
+void dma_write(uint32_t reg, uint32_t v);
+uint32_t dma_read(uint32_t reg);
+
+/* timers.c */
+void timers_init(void);
+uint32_t timers_read(uint32_t reg);
+void timers_write(uint32_t reg, uint32_t v);
+int video_line(void);
+uint64_t video_frame(void);
+
+/* gpu.c */
+void gpu_init(void);
+void gpu_gp0(uint32_t v);
+void gpu_gp1(uint32_t v);
+uint32_t gpu_read(void);
+uint32_t gpu_stat(void);
+void gpu_vblank(void);
+extern uint16_t g_vram[512 * 1024];
+typedef struct GpuDisplay { int x, y, w, h, depth24, enabled, interlace; } GpuDisplay;
+void gpu_get_display(GpuDisplay *d);
+void gpu_set_scale(int s);
+const uint16_t *gpu_display_buffer(int *scale, int *stride);
+
+/* cdrom.c */
+int cdrom_open(const char *cue_or_bin);
+void cdrom_init(void);
+uint8_t cdrom_read(uint32_t reg);
+void cdrom_write(uint32_t reg, uint8_t v);
+uint32_t cdrom_dma_read(void);
+int cdrom_read_raw_sector(uint32_t lba, uint8_t *out2352);
+void cdrom_mix_audio(int16_t *out, int frames);  /* XA/CDDA output, called by SPU */
+extern uint32_t g_cd_audio_mix_l, g_cd_audio_mix_r;
+
+/* spu.c */
+void spu_init(void);
+uint16_t spu_read(uint32_t reg);
+void spu_write(uint32_t reg, uint16_t v);
+void spu_dma_write(uint32_t v);
+uint32_t spu_dma_read(void);
+void spu_run(uint64_t now);               /* generate samples up to now */
+
+/* sio.c */
+uint32_t sio_read(uint32_t reg, int size);
+void sio_write(uint32_t reg, uint32_t v, int size);
+
+/* gte.c */
+void gte_init(void);
+
+/* mdec.c */
+uint32_t mdec_read(uint32_t reg);
+void mdec_write(uint32_t reg, uint32_t v);
+
+/* host platform (main.c) */
+typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; } PadState;
+void host_poll(PadState *p0);
+void host_present(void);
+void host_audio_push(const int16_t *stereo, int frames);
+void host_frame_pace(void);
+int host_quit_requested(void);
+const char *host_data_path(const char *name);
+const char *host_data_file(const char *ext);   /* <exe dir>\<game id>\<game id><ext> */
+const char *host_save_path(const char *name);  /* <exe dir>\saves\<game id>\name */
+const char *host_ini_path(void);               /* <exe dir>\pcx.ini */
+const char *host_exe_dir(void);
+
+/* library.c: find the user's discs, identify them, let the user pick one */
+int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n);
+int library_read_boot(const char *image, uint8_t **out, uint32_t *size);   /* g_game's boot exe */
+
+/* game profiles compiled into the exe (generated from games\<id>\profile.ini) */
+typedef struct EmbeddedProfile { const char *id, *title, *release, *sha1; int need_sbi; } EmbeddedProfile;
+extern const EmbeddedProfile g_embedded_profiles[];
+extern const int g_embedded_profile_count;
+void overlay_flush(void);
+void cpu_crash_report(void);
+void overlay_stats(char *out, int n);

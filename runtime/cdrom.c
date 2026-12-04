@@ -1,0 +1,664 @@
+/* CD-ROM controller reading straight from the user's BIN/CUE image.
+ * Includes XA-ADPCM decoding and LibCrypt subchannel data from the SBI file. */
+#include "psx.h"
+
+#define SECTOR_RATE_1X (CPU_HZ / 75)
+#define ACK_DELAY 25000
+
+static FILE *disc;
+static uint32_t disc_sectors;
+
+/* SBI (LibCrypt) subchannel Q overrides */
+typedef struct SbiEntry { uint32_t lba; uint8_t q[10]; } SbiEntry;
+static SbiEntry sbi[64];
+static int sbi_count;
+
+static int bcd2i(uint8_t b) { return (b >> 4) * 10 + (b & 15); }
+static uint8_t i2bcd(int i) { return (uint8_t)(((i / 10) << 4) | (i % 10)); }
+static uint32_t msf2lba(int m, int s, int f) { return (uint32_t)((m * 60 + s) * 75 + f - 150); }
+
+/* ---------------------------------------------------------- controller */
+static uint8_t index_reg, ie, iflag;
+static uint8_t params[16]; static int nparams;
+static uint8_t resp[16]; static int nresp, resp_pos;
+static uint8_t stat = 0x02;    /* motor on */
+static uint8_t mode;
+static int busy;
+static uint8_t pending_cmd;
+
+static uint32_t seek_target, cur_lba;
+static int seek_pending;
+static int reading, playing_xa;
+static int playing, play_dir, play_track;   /* CD-DA playback (see play_event) */
+static void q_for_lba(uint32_t lba, uint8_t *q);
+static uint8_t filter_file, filter_chan;
+static int muted;
+
+static uint8_t sector[2352];       /* last read sector */
+static uint8_t data_fifo[2352];
+static int fifo_pos, fifo_len;
+static int sector_ready;
+static uint8_t last_header[8];
+
+/* Interrupt queue: a response waits while the previous IRQ is unacked. */
+typedef struct Resp { uint8_t irq; uint8_t n; uint8_t b[16]; } Resp;
+static Resp queue[4];
+static int queue_len;
+
+static void deliver(const Resp *r) {
+    memcpy(resp, r->b, r->n);
+    nresp = r->n; resp_pos = 0;
+    iflag = r->irq;
+    if (iflag & ie & 0x1F) irq_raise(IRQ_CDROM);
+}
+
+static void push_resp(uint8_t irq, const uint8_t *b, int n) {
+    Resp r; r.irq = irq; r.n = (uint8_t)n; memcpy(r.b, b, n);
+    { extern int g_frame_no, iot_from_, iot_to_;
+      if (g_frame_no >= iot_from_ && g_frame_no <= iot_to_)
+          LOG("CD INT%d [%02X..] cmd %02X lba %u cyc %llu%s", irq, b[0], pending_cmd, cur_lba, (unsigned long long)g_cpu.cyc,
+              ((iflag & 7) || queue_len) ? " (queued)" : ""); }
+    if ((iflag & 7) == 0 && queue_len == 0) deliver(&r);
+    else if (queue_len < 4) queue[queue_len++] = r;
+}
+
+static void queue_pump(void) {
+    if ((iflag & 7) == 0 && queue_len > 0) {
+        Resp r = queue[0];
+        memmove(queue, queue + 1, sizeof(Resp) * (queue_len - 1));
+        queue_len--;
+        deliver(&r);
+    }
+}
+
+static void resp1(uint8_t irq, uint8_t a) { push_resp(irq, &a, 1); }
+static void resp_err(uint8_t code) { uint8_t b[2] = { (uint8_t)(stat | 1), code }; push_resp(5, b, 2); }
+
+/* ---------------------------------------------------------- disc i/o */
+/* A disc image is one or more BIN files (a cue sheet may give each track
+ * its own file). Absolute sector numbers run through the files in order;
+ * each track starts at its INDEX 01 (the INDEX 00 pregap is in the file). */
+#define MAX_TRACKS 99
+typedef struct DFile { FILE *f; uint32_t start, count; } DFile;
+typedef struct Track { uint32_t start; int audio; } Track;
+static DFile dfiles[MAX_TRACKS];
+static int ndfiles;
+static Track tracks[MAX_TRACKS + 1];   /* 1-based */
+static int ntracks;
+
+int cdrom_read_raw_sector(uint32_t lba, uint8_t *out) {
+    for (int i = 0; i < ndfiles; i++) {
+        DFile *d = &dfiles[i];
+        if (lba < d->start || lba >= d->start + d->count) continue;
+        _fseeki64(d->f, (int64_t)(lba - d->start) * 2352, SEEK_SET);
+        return fread(out, 1, 2352, d->f) == 2352;
+    }
+    memset(out, 0, 2352);
+    return 0;
+}
+
+static int track_of(uint32_t lba) {
+    int t = 1;
+    for (int i = 1; i <= ntracks; i++) if (tracks[i].start <= lba) t = i;
+    return t;
+}
+
+static int add_file(const char *path) {
+    if (ndfiles >= MAX_TRACKS) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) { LOG("disc: cannot open %s", path); return 0; }
+    _fseeki64(f, 0, SEEK_END);
+    DFile *d = &dfiles[ndfiles++];
+    d->f = f; d->start = disc_sectors; d->count = (uint32_t)(_ftelli64(f) / 2352);
+    disc_sectors += d->count;
+    if (!disc) disc = f;
+    return 1;
+}
+
+static void load_sbi(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    uint8_t hdr[4];
+    if (fread(hdr, 1, 4, f) == 4 && memcmp(hdr, "SBI", 3) == 0) {
+        uint8_t e[4];
+        while (sbi_count < 64 && fread(e, 1, 4, f) == 4) {
+            SbiEntry *s = &sbi[sbi_count];
+            s->lba = msf2lba(bcd2i(e[0]), bcd2i(e[1]), bcd2i(e[2]));
+            int n = (e[3] == 1) ? 10 : 3;
+            uint8_t d[10] = { 0 };
+            if (fread(d, 1, n, f) != (size_t)n) break;
+            if (e[3] == 1) { memcpy(s->q, d, 10); sbi_count++; }
+        }
+    }
+    fclose(f);
+    LOG("SBI: %d LibCrypt sectors loaded from %s", sbi_count, path);
+}
+
+static void sbi_try(const char *path) {
+    char base[1024];
+    strncpy(base, path, sizeof base - 5); base[sizeof base - 5] = 0;
+    char *dot = strrchr(base, '.'), *sl = strrchr(base, '\\'), *sl2 = strrchr(base, '/');
+    if (sl2 > sl) sl = sl2;
+    if (dot && (!sl || dot > sl)) strcpy(dot, ".sbi"); else strcat(base, ".sbi");
+    if (!sbi_count) load_sbi(base);
+}
+
+int cdrom_open(const char *path) {
+    char first_bin[1024] = "";
+    const char *ext = strrchr(path, '.');
+    if (ext && _stricmp(ext, ".cue") == 0) {
+        FILE *c = fopen(path, "r");
+        char line[1024];
+        if (!c) return 0;
+        int cur = 0;
+        while (fgets(line, sizeof line, c)) {
+            char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            char *q1 = strchr(s, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : 0;
+            if (strncmp(s, "FILE", 4) == 0 && q1 && q2) {
+                char bin[1024];
+                *q2 = 0;
+                const char *slash = strrchr(path, '\\'), *slash2 = strrchr(path, '/');
+                if (slash2 > slash) slash = slash2;
+                if (slash) { int n = (int)(slash - path + 1); memcpy(bin, path, n); strcpy(bin + n, q1 + 1); }
+                else strcpy(bin, q1 + 1);
+                if (!add_file(bin)) { fclose(c); return 0; }
+                if (!first_bin[0]) strcpy(first_bin, bin);
+            } else if (strncmp(s, "TRACK", 5) == 0) {
+                int n = atoi(s + 5);
+                if (n >= 1 && n <= MAX_TRACKS) {
+                    cur = n;
+                    if (n > ntracks) ntracks = n;
+                    tracks[n].audio = strstr(s, "AUDIO") != NULL;
+                    tracks[n].start = ndfiles ? dfiles[ndfiles - 1].start : 0;
+                }
+            } else if (strncmp(s, "INDEX", 5) == 0 && cur) {
+                int idx = 0, m = 0, sec = 0, f = 0;
+                if (sscanf(s + 5, "%d %d:%d:%d", &idx, &m, &sec, &f) == 4 && idx == 1 && ndfiles)
+                    tracks[cur].start = dfiles[ndfiles - 1].start + (uint32_t)((m * 60 + sec) * 75 + f);
+            } else if (strncmp(s, "PREGAP", 6) == 0) {
+                LOG("disc: PREGAP in the cue sheet is not supported (track %d)", cur);
+            }
+        }
+        fclose(c);
+    } else {
+        if (!add_file(path)) return 0;
+        strcpy(first_bin, path);
+    }
+    if (!ndfiles) return 0;
+    if (!ntracks) { ntracks = 1; tracks[1].start = 0; tracks[1].audio = 0; }
+    sbi_try(path);          /* <cue name>.sbi, else <first bin name>.sbi */
+    sbi_try(first_bin);
+    if (sbi_count == 0 && g_game_need_sbi)
+        LOG("SBI: no .sbi next to the disc image. Dump the subchannel data from your own "
+            "disc (e.g. with a disc-dumping tool that writes .sbi) and put it next to the .bin.");
+    LOG("disc: %s (%u sectors, %d file%s, %d track%s)", first_bin, disc_sectors, ndfiles, ndfiles == 1 ? "" : "s",
+        ntracks, ntracks == 1 ? "" : "s");
+    for (int t = 1; t <= ntracks; t++)
+        LOGN(2, "  track %d: %s at sector %u", t, tracks[t].audio ? "audio" : "data", tracks[t].start);
+    return 1;
+}
+
+/* ------------------------------------------------------------ XA audio */
+#define XA_RING 65536
+static int16_t xa_ring[XA_RING][2];
+static uint32_t xa_w, xa_r;
+static int32_t xa_hist[2][2];
+static int16_t atv_ll = 0x80, atv_lr = 0, atv_rr = 0x80, atv_rl = 0;
+static int16_t atv_pend[4] = { 0x80, 0, 0x80, 0 };
+
+static const int K0[4] = { 0, 60, 115, 98 }, K1[4] = { 0, 0, -52, -55 };
+
+static void xa_push(int16_t l, int16_t r, int rate) {
+    /* resample to 44100 Hz by nearest/linear stepping */
+    static uint32_t phase;
+    static int16_t pl, pr;
+    uint32_t step = (uint32_t)(((uint64_t)rate << 16) / 44100);
+    while (phase < 0x10000) {
+        int32_t a = phase;
+        int16_t ol = (int16_t)((pl * (0x10000 - a) + l * a) >> 16);
+        int16_t orr = (int16_t)((pr * (0x10000 - a) + r * a) >> 16);
+        if (xa_w - xa_r < XA_RING) { xa_ring[xa_w & (XA_RING - 1)][0] = ol; xa_ring[xa_w & (XA_RING - 1)][1] = orr; xa_w++; }
+        phase += step;
+    }
+    phase -= 0x10000;
+    pl = l; pr = r;
+}
+
+int g_xa_sectors, g_xa_skipped;
+static void xa_decode_sector(const uint8_t *s) {
+    g_xa_sectors++;
+    uint8_t coding = s[19];
+    int stereo = (coding & 3) == 1;
+    int rate = ((coding >> 2) & 3) ? 18900 : 37800;
+    int bits8 = ((coding >> 4) & 3) == 1;
+    const uint8_t *data = s + 24;
+    static int16_t outl[4032], outr[4032];
+    int nl = 0, nr = 0;
+    for (int g = 0; g < 18; g++) {
+        const uint8_t *grp = data + g * 128;
+        int units = bits8 ? 4 : 8;
+        for (int u = 0; u < units; u++) {
+            uint8_t param = grp[4 + u];
+            int shift = param & 15, filt = (param >> 4) & 3;
+            if (shift > 12) shift = 9;
+            int ch = stereo ? (u & 1) : 0;
+            int32_t *h = xa_hist[ch];
+            for (int j = 0; j < 28; j++) {
+                int32_t smp;
+                if (bits8) smp = (int32_t)(int8_t)grp[16 + j * 4 + u] << 8;
+                else {
+                    uint8_t b = grp[16 + j * 4 + (u >> 1)];
+                    smp = (int32_t)(int16_t)(((u & 1) ? (b >> 4) : (b & 15)) << 12);
+                }
+                smp >>= shift;
+                smp += (h[0] * K0[filt] + h[1] * K1[filt] + 32) / 64;
+                if (smp > 32767) smp = 32767;
+                if (smp < -32768) smp = -32768;
+                h[1] = h[0]; h[0] = smp;
+                if (!stereo || ch == 0) outl[nl++] = (int16_t)smp;
+                else outr[nr++] = (int16_t)smp;
+            }
+        }
+    }
+    for (int i = 0; i < nl; i++) {
+        int16_t l = outl[i], r = stereo ? (i < nr ? outr[i] : 0) : outl[i];
+        xa_push(l, r, rate);
+    }
+}
+
+int g_xa_peak_in, g_xa_peak_out;
+void cdrom_mix_audio(int16_t *out, int frames) {
+    for (int i = 0; i < frames; i++) {
+        int32_t l = 0, r = 0;
+        if (xa_r != xa_w) {
+            int16_t *p = xa_ring[xa_r & (XA_RING - 1)];
+            xa_r++;
+            {   /* PSX_CD_RAW=1: record the CD audio stream before mute/volume (testing) */
+                static int on = -1; static FILE *f;
+                if (on < 0) { const char *e = getenv("PSX_CD_RAW"); on = e && *e == '1'; }
+                if (on && playing && !play_dir) {
+                    if (!f) f = fopen(host_data_path("cd_audio.raw"), "wb");
+                    if (f) fwrite(p, 2, 2, f);
+                }
+            }
+            { int a = p[0] < 0 ? -p[0] : p[0]; if (a > g_xa_peak_in) g_xa_peak_in = a; }
+            if (!muted) {
+                l = (p[0] * atv_ll + p[1] * atv_rl) >> 7;
+                r = (p[1] * atv_rr + p[0] * atv_lr) >> 7;
+            }
+        }
+        { int a = l < 0 ? -l : l; if (a > g_xa_peak_out) g_xa_peak_out = a; }
+        out[i * 2] = (int16_t)(l > 32767 ? 32767 : (l < -32768 ? -32768 : l));
+        out[i * 2 + 1] = (int16_t)(r > 32767 ? 32767 : (r < -32768 ? -32768 : r));
+    }
+}
+
+/* ------------------------------------------------------------ reading */
+static uint32_t sector_period(void) { return (mode & 0x80) ? SECTOR_RATE_1X / 2 : SECTOR_RATE_1X; }
+
+static void read_event(uint64_t when);
+
+static void start_reading(uint64_t delay) {
+    playing = 0; play_dir = 0;
+    reading = 1;
+    sched_set(EV_CDREAD, g_cpu.cyc + delay, read_event);
+}
+
+static void read_event(uint64_t when) {
+    if (!reading) return;
+    static uint8_t tmp[2352];
+    if (seek_pending) { cur_lba = seek_target; seek_pending = 0; }
+    /* the drive reports "reading" whenever the head is reading, including
+     * while XA audio sectors are streamed to the SPU */
+    stat = (stat & ~0xE0) | 0x20 | 0x02;
+    cdrom_read_raw_sector(cur_lba, tmp);
+    uint8_t submode = tmp[18];
+    int is_audio = (submode & 0x04) && (submode & 0x20);
+    int is_data = !((mode & 0x40) && is_audio);
+    if (is_data && ((iflag & 7) || queue_len)) {
+        /* host has not consumed the previous sector yet: hold the head */
+        sched_set(EV_CDREAD, when + 2000, read_event);
+        return;
+    }
+    memcpy(last_header, tmp + 12, 4);
+    memcpy(last_header + 4, tmp + 16, 4);
+    cur_lba++;
+    sched_set(EV_CDREAD, when + sector_period(), read_event);
+    if (!is_data) {
+        if (!(mode & 0x08) || (tmp[16] == filter_file && tmp[17] == filter_chan))
+            xa_decode_sector(tmp);
+        else g_xa_skipped++;
+        return;
+    }
+    memcpy(sector, tmp, 2352);
+    sector_ready = 1;
+    stat = (stat & ~0xC0) | 0x20 | 0x02;
+    resp1(1, stat);
+}
+
+/* ------------------------------------------------------- CD-DA playback */
+/* Play streams audio sectors (2352 bytes = 588 stereo 16-bit samples at
+ * 44.1 kHz) into the same CD audio path as XA (mute, CD volume matrix).
+ * Mode bit 1 = auto pause at the end of the track (INT4), bit 2 = position
+ * reports (INT1) while playing. Forward/Backward skip through the track. */
+static void play_event(uint64_t when) {
+    if (!playing) return;
+    static uint8_t s[2352];
+    if (play_dir) {                                  /* fast forward / rewind */
+        int64_t to = (int64_t)cur_lba + play_dir * 30;
+        cur_lba = to < 0 ? 0 : (uint32_t)to;
+    } else {
+        cdrom_read_raw_sector(cur_lba, s);
+        int peak = 0, peak_r = 0;
+        if (tracks[track_of(cur_lba)].audio) {
+            for (int i = 0; i < 588; i++) {
+                int16_t l = (int16_t)(s[i * 4] | (s[i * 4 + 1] << 8)), r = (int16_t)(s[i * 4 + 2] | (s[i * 4 + 3] << 8));
+                xa_push(l, r, 44100);
+                int al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+                if (al > peak) peak = al;
+                if (ar > peak_r) peak_r = ar;
+            }
+        }
+        cur_lba++;
+        if ((mode & 0x04) && cur_lba % 10 == 0) {    /* position report */
+            uint8_t q[10], b[8];
+            q_for_lba(cur_lba, q);
+            int absolute = (cur_lba & 31) < 16;      /* reports alternate absolute / relative time */
+            b[0] = stat; b[1] = q[1]; b[2] = q[2];
+            if (absolute) { b[3] = q[7]; b[4] = q[8]; b[5] = q[9]; }
+            else { b[3] = q[3]; b[4] = (uint8_t)(q[4] | 0x80); b[5] = q[5]; }
+            int pk = (cur_lba & 1) ? peak_r : peak;  /* peak of one channel, bit 15 = right */
+            b[6] = (uint8_t)pk; b[7] = (uint8_t)(((pk >> 8) & 0x7F) | ((cur_lba & 1) ? 0x80 : 0));
+            push_resp(1, b, 8);
+        }
+    }
+    int t = track_of(cur_lba);
+    int end = cur_lba >= disc_sectors || (int64_t)cur_lba < 0 ||
+              ((mode & 0x02) && t != play_track && !play_dir);       /* auto pause at the track end */
+    if (end) {
+        playing = 0; play_dir = 0;
+        stat &= ~0xE0;
+        resp1(4, stat);                              /* INT4: data end */
+        return;
+    }
+    sched_set(EV_CDREAD, when + sector_period(), play_event);
+}
+
+static void start_play(uint32_t lba, int dir) {
+    reading = 0;
+    sched_cancel(EV_CDREAD);
+    uint32_t dist = cur_lba > lba ? cur_lba - lba : lba - cur_lba;
+    uint64_t seek = 20000 + (uint64_t)dist * 8;
+    if (seek > 1000000) seek = 1000000;
+    cur_lba = lba;
+    play_track = track_of(lba);
+    playing = 1; play_dir = dir;
+    stat = (stat & ~0xE0) | 0x80 | 0x02;             /* playing, motor on */
+    sched_set(EV_CDREAD, g_cpu.cyc + seek + sector_period(), play_event);
+    LOGN(2, "CD play from sector %u (track %d)", lba, play_track);
+}
+
+/* PSX_CDDA_TEST=track,frame[,seconds]: start playing a track (at an offset)
+ * at a given frame (testing). */
+void cdrom_debug_frame(int frame) {
+    static int trk = -1, at, secs;
+    if (trk < 0) {
+        const char *e = getenv("PSX_CDDA_TEST");
+        trk = 0;
+        if (e) sscanf(e, "%d,%d,%d", &trk, &at, &secs);
+    }
+    if (trk && frame == at && trk <= ntracks) {
+        start_play(tracks[trk].start + (uint32_t)secs * 75, 0);
+        LOG("CD-DA test: playing track %d from %d s", trk, secs);
+    }
+}
+
+/* ------------------------------------------------------------ commands */
+static void cmd_event(uint64_t when);
+static int cmd_stage;
+
+static void second_response_later(uint64_t delay) {
+    cmd_stage = 2;
+    sched_set(EV_CDROM, g_cpu.cyc + delay, cmd_event);
+}
+
+static int is_sbi(uint32_t lba) {
+    for (int i = 0; i < sbi_count; i++) if (sbi[i].lba == lba) return 1;
+    return 0;
+}
+
+/* Subchannel Q as reported by GetlocP. LibCrypt sectors carry corrupted Q
+ * data with a failing CRC; the drive discards those and keeps reporting the
+ * last valid Q, which is what the protection check looks for. */
+static void q_for_lba(uint32_t lba, uint8_t *q) {
+    while (lba > 0 && is_sbi(lba)) lba--;
+    int t = track_of(lba);
+    /* within a track: relative time from INDEX 01; in the pregap before it
+     * (INDEX 00) the relative time counts down to the track start */
+    int pregap = lba < tracks[t].start;
+    if (t < ntracks && lba >= tracks[t + 1].start - 150 && lba < tracks[t + 1].start && tracks[t + 1].audio) { t++; pregap = 1; }
+    uint32_t rel = pregap ? tracks[t].start - lba : lba - tracks[t].start, ab = lba + 150;
+    q[0] = tracks[t].audio ? 0x01 : 0x41; q[1] = i2bcd(t); q[2] = pregap ? 0x00 : 0x01;
+    q[3] = i2bcd(rel / 4500); q[4] = i2bcd((rel / 75) % 60); q[5] = i2bcd(rel % 75);
+    q[6] = 0;
+    q[7] = i2bcd(ab / 4500); q[8] = i2bcd((ab / 75) % 60); q[9] = i2bcd(ab % 75);
+}
+
+static void exec_command(uint8_t c) {
+    uint8_t b[16];
+    switch (c) {
+    case 0x01: resp1(3, stat); break;                                   /* Getstat */
+    case 0x02:                                                          /* Setloc */
+        seek_target = msf2lba(bcd2i(params[0]), bcd2i(params[1]), bcd2i(params[2]));
+        seek_pending = 1;
+        resp1(3, stat);
+        break;
+    case 0x06: case 0x1B:                                               /* ReadN/ReadS */
+        resp1(3, stat);
+        stat = (stat & ~0xC0) | 0x02;
+        {
+            uint32_t from = cur_lba, to = seek_pending ? seek_target : cur_lba;
+            uint32_t dist = from > to ? from - to : to - from;
+            uint64_t seek = 20000 + (uint64_t)dist * 8;
+            if (seek > 1000000) seek = 1000000;
+            start_reading(seek + sector_period());
+        }
+        break;
+    case 0x07: resp1(3, stat); stat |= 0x02; second_response_later(50000); break; /* MotorOn */
+    case 0x08: reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD); resp1(3, stat); stat &= ~0xE2; second_response_later(100000); break; /* Stop */
+    case 0x09:                                                          /* Pause */
+        resp1(3, stat);
+        reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        stat &= ~0xE0;
+        second_response_later(30000);
+        break;
+    case 0x0A:                                                          /* Init */
+        resp1(3, stat);
+        reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        mode = 0x00; stat = 0x02;
+        second_response_later(80000);
+        break;
+    case 0x0B: muted = 1; LOGN(2, "CD mute"); resp1(3, stat); break;
+    case 0x0C: muted = 0; resp1(3, stat); break;
+    case 0x0D: filter_file = params[0]; filter_chan = params[1]; resp1(3, stat); break;
+    case 0x0E: mode = params[0]; resp1(3, stat); break;
+    case 0x0F: b[0] = stat; b[1] = mode; b[2] = 0; b[3] = filter_file; b[4] = filter_chan; push_resp(3, b, 5); break;
+    case 0x10: push_resp(3, last_header, 8); break;                     /* GetlocL */
+    case 0x11: {                                                        /* GetlocP */
+        uint8_t q[10];
+        uint32_t lba = cur_lba > 0 ? cur_lba - (reading ? 1 : 0) : 0;
+        q_for_lba(lba, q);
+        b[0] = q[1]; b[1] = q[2]; b[2] = q[3]; b[3] = q[4]; b[4] = q[5]; b[5] = q[7]; b[6] = q[8]; b[7] = q[9];
+        LOGN(2, "GetlocP lba=%u -> %02X %02X %02X:%02X:%02X %02X:%02X:%02X", lba, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        push_resp(3, b, 8);
+        break;
+    }
+    case 0x12: resp1(3, stat); second_response_later(30000); break;   /* SetSession */
+    case 0x13: b[0] = stat; b[1] = 0x01; b[2] = i2bcd(ntracks); push_resp(3, b, 3); break; /* GetTN */
+    case 0x14: {                                                        /* GetTD */
+        int n = bcd2i(params[0]);
+        if (n > ntracks) { resp_err(0x10); break; }
+        uint32_t t = (n == 0 ? disc_sectors : tracks[n].start) + 150;   /* 0 = lead-out */
+        b[0] = stat; b[1] = i2bcd(t / 4500); b[2] = i2bcd((t / 75) % 60);
+        push_resp(3, b, 3);
+        break;
+    }
+    case 0x15: case 0x16:                                               /* SeekL/SeekP */
+        resp1(3, stat);
+        reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        stat = (stat & ~0xE0) | 0x40 | 0x02;
+        if (seek_pending) { cur_lba = seek_target; seek_pending = 0; }
+        second_response_later(40000);
+        break;
+    case 0x19:                                                          /* Test */
+        if (params[0] == 0x20) { b[0] = 0x97; b[1] = 0x01; b[2] = 0x10; b[3] = 0xC2; push_resp(3, b, 4); }
+        else resp1(3, stat);
+        break;
+    case 0x1A: resp1(3, stat); second_response_later(20000); break;    /* GetID */
+    case 0x1E: resp1(3, stat); second_response_later(200000); break;   /* ReadTOC */
+    case 0x03: {                                                        /* Play [track] */
+        int n = nparams > 0 ? bcd2i(params[0]) : 0;
+        uint32_t to = cur_lba;
+        if (n >= 1 && n <= ntracks) { to = tracks[n].start; seek_pending = 0; }
+        else if (seek_pending) { to = seek_target; seek_pending = 0; }
+        start_play(to, 0);
+        resp1(3, stat);
+        break;
+    }
+    case 0x04: case 0x05:                                               /* Forward / Backward */
+        resp1(3, stat);
+        if (playing) play_dir = c == 0x04 ? 1 : -1;
+        break;
+    default:
+        LOG("CDROM: unknown command %02X", c);
+        resp_err(0x40);
+        break;
+    }
+}
+
+static void cmd_event(uint64_t when) {
+    if (cmd_stage == 1) {
+        busy = 0;
+        cmd_stage = 0;
+        exec_command(pending_cmd);
+        nparams = 0;
+        return;
+    }
+    if (cmd_stage == 2) {
+        cmd_stage = 0;
+        uint8_t b[8];
+        switch (pending_cmd) {
+        case 0x1A:
+            /* licensed, Mode2 data disc, SCEE region */
+            b[0] = 0x02; b[1] = 0x00; b[2] = 0x20; b[3] = 0x00; b[4] = 'S'; b[5] = 'C'; b[6] = 'E'; b[7] = 'E';
+            push_resp(2, b, 8);
+            break;
+        case 0x15: case 0x16:
+            stat &= ~0x40;
+            resp1(2, stat);
+            break;
+        default:
+            resp1(2, stat);
+            break;
+        }
+    }
+}
+
+void cdrom_state(char *out, int n) {   /* debugging (PSX_IO_TRACE) */
+    snprintf(out, n, "cd: reading %d playing %d stat %02X iflag %02X ie %02X queue %d busy %d stage %d cmd %02X lba %u sector_ready %d",
+             reading, playing, stat, iflag, ie, queue_len, busy, cmd_stage, pending_cmd, cur_lba, sector_ready);
+}
+
+uint8_t cdrom_read(uint32_t reg) {
+    switch (reg) {
+    case 0: {
+        uint8_t s = index_reg & 3;
+        if (nparams == 0) s |= 0x08;
+        if (nparams < 16) s |= 0x10;
+        if (resp_pos < nresp) s |= 0x20;
+        if (fifo_pos < fifo_len) s |= 0x40;
+        if (busy) s |= 0x80;
+        return s;
+    }
+    case 1: return resp_pos < nresp ? resp[resp_pos++] : 0;
+    case 2: return fifo_pos < fifo_len ? data_fifo[fifo_pos++] : 0;
+    case 3:
+        if (index_reg & 1) return iflag | 0xE0;
+        return ie | 0xE0;
+    }
+    return 0;
+}
+
+static void load_data_fifo(void) {
+    if (!sector_ready) { fifo_len = fifo_pos = 0; return; }
+    if (mode & 0x20) { memcpy(data_fifo, sector + 12, 0x924); fifo_len = 0x924; }
+    else { memcpy(data_fifo, sector + 24, 0x800); fifo_len = 0x800; }
+    fifo_pos = 0;
+    LOGN(3, "CD fifo: sector %02X:%02X:%02X mode %02X, %d bytes (head now at %u)", sector[12], sector[13], sector[14],
+         mode, fifo_len, cur_lba);
+}
+
+void cdrom_write(uint32_t reg, uint8_t v) {
+    switch (reg) {
+    case 0: index_reg = v & 3; return;
+    case 1:
+        switch (index_reg) {
+        case 0:
+            pending_cmd = v;
+            { extern int g_frame_no; LOGN(2, "CD cmd %02X params %d [%02X %02X %02X] lba=%u (frame %d, cyc %llu)", v, nparams, params[0], params[1], params[2], cur_lba, g_frame_no, (unsigned long long)g_cpu.cyc); }
+            busy = 1;
+            cmd_stage = 1;
+            nresp = resp_pos = 0;
+            sched_set(EV_CDROM, g_cpu.cyc + ACK_DELAY, cmd_event);
+            break;
+        case 3: atv_pend[2] = v; break;   /* right -> right */
+        }
+        return;
+    case 2:
+        switch (index_reg) {
+        case 0: if (nparams < 16) params[nparams++] = v; break;
+        case 1: ie = v & 0x1F; if (iflag & ie) irq_raise(IRQ_CDROM); break;   /* pending answer fires once enabled */
+        case 2: atv_pend[0] = v; break;   /* left -> left */
+        case 3: atv_pend[3] = v; break;   /* right -> left */
+        }
+        return;
+    case 3:
+        switch (index_reg) {
+        case 0:
+            if (v & 0x80) { if (fifo_pos >= fifo_len) load_data_fifo(); }
+            else { fifo_len = fifo_pos = 0; }
+            break;
+        case 1:
+            iflag &= ~(v & 0x1F);
+            if (v & 0x40) nparams = 0;
+            if ((iflag & 7) == 0) queue_pump();
+            break;
+        case 2: atv_pend[1] = v; break;   /* left -> right */
+        case 3:
+            if (v & 0x20) { LOGN(2, "CD ATV apply %02X %02X %02X %02X", atv_pend[0], atv_pend[1], atv_pend[2], atv_pend[3]); atv_ll = atv_pend[0]; atv_lr = atv_pend[1]; atv_rr = atv_pend[2]; atv_rl = atv_pend[3]; }
+            break;
+        }
+        return;
+    }
+}
+
+uint32_t cdrom_dma_read(void) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t b = fifo_pos < fifo_len ? data_fifo[fifo_pos++] : 0;
+        v |= (uint32_t)b << (i * 8);
+    }
+    return v;
+}
+
+void cdrom_init(void) {
+    stat = 0x02;
+    mode = 0;
+    /* The BIOS boots the game from the CD and leaves all CD interrupts
+     * enabled. Games rely on that: Spyro 2's first command (Getstat) waits
+     * for the interrupt and otherwise sits out a ~15 s library timeout. */
+    ie = 0x1F;
+    nparams = nresp = resp_pos = 0;
+    queue_len = 0;
+}

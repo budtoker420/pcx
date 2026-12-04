@@ -1,0 +1,148 @@
+# PCX
+
+One Windows 11 program that plays PlayStation games from **your own disc
+images**. Put your `.cue`/`.bin` images in your game folder and start
+`pcx.exe`: it finds them, identifies them and runs the one you pick.
+The PlayStation hardware (CPU, GPU, GTE, SPU, CD-ROM with CD audio and XA,
+MDEC video, controllers, memory card, BIOS) is replaced by native code. No
+BIOS file is needed.
+
+The program contains **no game code or data**. Everything is read from your
+disc when you play. Games currently run in the built-in MIPS interpreter
+(many times faster than real time); a built-in translator that turns each
+game's code into native x64 code on first launch is planned.
+
+## What you need
+
+- Your own disc images as `.cue` + `.bin` (raw 2352-byte sectors; cue sheets
+  with one file per track are fine).
+- For discs with LibCrypt protection (e.g. Spyro 2 Europe): the disc's
+  **`.sbi`** file (subchannel data) dumped from your own disc, with the same
+  name as the `.bin`, next to it. A `.bin` does not contain this data, and this
+  project does not ship it.
+- To build: **Build Tools for Visual Studio** with *Desktop development with C++*.
+
+## Build
+
+```
+build.bat
+```
+
+builds `build\pcx.exe` (game profiles are compiled in; compiler output
+goes to `obj\`). No disc is needed to build. The Direct3D shaders
+(`runtime\gpu_d3d11.hlsl`) are precompiled with `fxc` from the Windows SDK
+when it is installed; otherwise the program compiles them when it starts.
+
+`build.bat debug` builds the same exe with debug symbols (`obj\pcx.pdb`)
+and the Direct3D debug layer turned on at start-up: its warnings and errors
+go to the log, and errors break into an attached debugger. The debug layer
+needs the Windows optional feature *Graphics Tools*; without it the program
+says so in the log and runs normally.
+
+## Folder layout next to the exe
+
+```
+build\
+  pcx.exe          the program
+  pcx.ini          settings and the identified-disc cache (created on first start)
+  games\ps1\<Game>\      your PlayStation disc images, one folder per game
+  games\ps2\             reserved for PlayStation 2 support (planned)
+  saves\<serial>\        memory cards, one per title (created when a game saves)
+  logs\<serial>\         log and screenshots per title (created when a game runs)
+```
+
+## Game library
+
+`pcx.exe` looks for disc images (`.cue`, or a `.bin` without a cue) in
+`games\ps1\` next to the exe, including subfolders (e.g.
+`games\ps1\Tekken 3\Tekken 3 (Europe, Australia).cue`). More folders can be
+added under `[library] folders` in `pcx.ini` (`;`-separated). Every
+PlayStation disc found is listed by title (from a profile if there is one,
+else the image name) and serial. With several games a picker opens (the last
+played one is preselected; Enter or double-click starts, Esc quits); a single
+game starts directly. `pcx.exe <disc.cue>` or
+`pcx.exe --game <serial>` (e.g. `--game SCES-02104`) skips the picker.
+
+## Play
+
+| Keyboard | PlayStation |
+|---|---|
+| Arrow keys | D-pad |
+| X / Space | Cross |
+| C | Circle |
+| Z | Square |
+| S | Triangle |
+| Enter | Start |
+| Backspace | Select |
+| Q / E | L1 / R1 |
+| 1 / 3 | L2 / R2 |
+
+Xbox-compatible controllers work automatically, including analog sticks.
+
+- **F11** (or Alt+Enter): fullscreen
+- **F8**: internal resolution 1x / 2x / 4x / 8x (8x with the hardware renderer)
+- **F9**: 16:9 widescreen (experimental)
+
+Settings live in `pcx.ini` next to the exe, section `[video]`:
+
+| Setting | Values |
+|---|---|
+| `renderer` | `hardware` (Direct3D 11, the default) or `software` (the reference renderer, used automatically if Direct3D 11 is unavailable) |
+| `scale` | `1..8`, the internal resolution |
+| `adapter` | which graphics card to use: `auto` (the default: the high-performance GPU, so laptops with two GPUs use the NVIDIA or AMD one), a number from the adapter list in the log (`0` is the first), part of the card's name (e.g. `adapter = Radeon`, `adapter = GeForce`, `adapter = Intel`), or `warp` (Windows' software rasteriser, slow; for testing) |
+
+`--renderer`, `--scale` and `--adapter` on the command line override them.
+The log lists every adapter with its vendor and driver version and says which
+one is used. If the chosen card cannot run Direct3D 11 (feature level 11_0),
+the next card is tried, then WARP, then the software renderer. If the
+graphics driver resets or the card is removed while a game runs, the device
+is recreated and the game continues.
+
+Saves are kept **per title** in `saves\<serial>\memcard1.mcd` next to the
+exe, standard 128 KB memory card images that emulators can also read. Logs and
+screenshots go to `logs\<serial>\`.
+
+## Profiles (optional)
+
+`games/<id>/profile.ini` can describe a release: title, release text, whether
+an `.sbi` is required, and analysis hints (overlays, entry points) for the
+translator. A profile is matched by the SHA-1 of the disc's boot executable.
+Games run without one.
+
+| Profile | Game | Release |
+|---|---|---|
+| `games/spyro2-pal` | Spyro 2: Gateway to Glimmer | Europe (En,Fr,De,Es,It), SCES-02104 |
+| `games/tekken2-pal` | Tekken 2 | Europe, SCES-00255 |
+
+Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `runtime/` | the program: CPU interpreter, BIOS, GPU (software and Direct3D 11), GTE, SPU, CD-ROM, MDEC, SIO, library and picker, Windows host |
+| `games/` | optional per-release profiles |
+| `tools/` | developer tools: disc reader, the MIPS-to-C reference recompiler and analysis (basis for the translator), test and profiling helpers |
+| `build/` | the program and your games, saves and settings (never commit or share) |
+| `obj/` | compiler output |
+
+## Testing and debugging
+
+- `python tools\difftest.py build <scratch dir> --game <serial>` runs a game
+  without a window in a scratch folder (copies of the exe, ini, profiles and
+  memory card) and saves screenshots; with translated code it compares
+  translated against interpreted runs byte for byte.
+- `PSX_PROFILE=1` samples where the time goes; summarise with
+  `python tools\profile.py <folder of the run>\<serial> --map build\pcx.map`.
+- `--fast --frames N` runs without a window and exits after N frames;
+  `--shot N` saves a screenshot every N frames; `--scale N` sets the internal
+  resolution. Native crashes are logged with offsets that resolve against
+  `build\pcx.map`.
+- Direct3D switches: `PSX_D3D_DEBUG=1` (debug layer in any build),
+  `PSX_FORCE_DEVICE_LOST=frame` (pretend the device was lost at that frame,
+  to test recovery), `PSX_D3D_FALLBACKS=1` (use the fallback formats, fills
+  and run-time shader compilation, to test them on a GPU that does not need
+  them).
+- Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
+  word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
+  with `PSX_CD_RAW=1`.

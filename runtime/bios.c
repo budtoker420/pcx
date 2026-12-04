@@ -1,0 +1,850 @@
+/* High-level replacement for the PlayStation BIOS routines the game calls.
+ * No Sony BIOS image is needed. */
+#include "psx.h"
+#include <setjmp.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#define EXC_STACK 0x8000EF00u
+
+static void card_events_raise(uint32_t spec);
+static void card_queue(uint32_t spec);
+
+/* ------------------------------------------------------------- events */
+typedef struct Event { uint32_t cls, spec, mode, func, status; } Event;
+#define NEVENTS 32
+static Event ev[NEVENTS];
+enum { EvStFREE = 0, EvStDISABLED = 0x1000, EvStACTIVE = 0x2000, EvStALREADY = 0x4000 };
+
+static uint32_t open_event(uint32_t cls, uint32_t spec, uint32_t mode, uint32_t func) {
+    for (int i = 0; i < NEVENTS; i++) {
+        if (ev[i].status == EvStFREE) {
+            ev[i] = (Event){ cls, spec, mode, func, EvStDISABLED };
+            LOG("OpenEvent(%08X,%04X,%04X,%08X) -> %d", cls, spec, mode, func, i);
+            return 0xF1000000u | i;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+static void deliver_event(CPU *c, uint32_t cls, uint32_t spec) {
+    for (int i = 0; i < NEVENTS; i++) {
+        Event *e = &ev[i];
+        if (e->status != EvStACTIVE || e->cls != cls || e->spec != spec) continue;
+        if (e->mode == 0x2000) e->status = EvStALREADY;
+        else if (e->mode == 0x1000 && e->func) {
+            uint32_t save[32]; memcpy(save, c->r, sizeof save);
+            cpu_call(c, e->func);
+            memcpy(c->r, save, sizeof save);
+        }
+    }
+}
+
+/* ------------------------------------------------------- interrupt chain */
+static uint32_t int_queue[4];
+static uint32_t hook_addr;
+static int clear_pad = 1, clear_rcnt[4] = { 1, 1, 1, 1 };
+static jmp_buf irq_jb;
+static int in_irq;
+
+static void enq_int(uint32_t prio, uint32_t elem) {
+    if (prio > 3) return;
+    mem_w32(elem, int_queue[prio]);
+    int_queue[prio] = elem;
+    LOG("SysEnqIntRP(%d, %08X) handler=%08X verifier=%08X", prio, elem, mem_r32(elem + 4), mem_r32(elem + 8));
+}
+static void deq_int(uint32_t prio, uint32_t elem) {
+    if (prio > 3) return;
+    if (int_queue[prio] == elem) { int_queue[prio] = mem_r32(elem); return; }
+    for (uint32_t cur = int_queue[prio]; cur; cur = mem_r32(cur))
+        if (mem_r32(cur) == elem) { mem_w32(cur, mem_r32(elem)); return; }
+}
+
+void bios_irq(CPU *c) {
+    in_irq = 1;
+    if (setjmp(irq_jb) == 0) {
+        for (int prio = 0; prio < 4; prio++) {
+            for (uint32_t e = int_queue[prio]; e; e = mem_r32(e)) {
+                uint32_t handler = mem_r32(e + 4), verifier = mem_r32(e + 8);
+                if (!verifier) continue;
+                c->r[29] = EXC_STACK;
+                cpu_call(c, verifier);
+                uint32_t v = c->r[2];
+                if (v && handler) {
+                    c->r[4] = v;
+                    c->r[29] = EXC_STACK;
+                    cpu_call(c, handler);
+                }
+            }
+        }
+        uint32_t pend = g_istat & g_imask;
+        if ((pend & 1) && clear_pad) g_istat &= ~1u;
+        for (int n = 0; n < 4; n++) {
+            uint32_t bit = (n == 3) ? 1u : (1u << (4 + n));
+            if (pend & bit) {
+                deliver_event(c, 0xF2000000u | n, 0x0002);
+                if (clear_rcnt[n]) g_istat &= ~bit;
+            }
+        }
+        if (hook_addr) {
+            c->r[31] = mem_r32(hook_addr + 0);
+            c->r[29] = mem_r32(hook_addr + 4);
+            c->r[30] = mem_r32(hook_addr + 8);
+            for (int i = 0; i < 8; i++) c->r[16 + i] = mem_r32(hook_addr + 12 + i * 4);
+            c->r[28] = mem_r32(hook_addr + 44);
+            c->r[2] = 1;
+            uint32_t target = c->r[31];
+            c->r[31] = MAGIC_RET;
+            call_addr(c, target);
+        }
+    }
+    in_irq = 0;
+}
+
+/* --------------------------------------------------------------- pads */
+static uint32_t pad_buf[2], pad_siz[2], pad_old_dest, pad_old_value;
+static int pad_started;
+
+void bios_vblank_pads(void) {
+    PadState ps;
+    memset(&ps, 0, sizeof ps);
+    ps.buttons = 0xFFFF;
+    host_poll(&ps);
+    /* B0:15's button word holds the pad data with 0 = pressed, the two button
+     * bytes swapped (first byte in bits 8-15: Start = bit 11, Up = bit 12,
+     * Cross = bit 6, as in PsyQ's PAD* masks), pad 2 in the upper half (none
+     * connected: all 1s). libapi's PadRead inverts it. */
+    uint32_t sw = ((uint32_t)(ps.buttons & 0xFF) << 8) | (ps.buttons >> 8);
+    pad_old_value = ~sw & 0xFFFF;                      /* 1 = pressed (B0:16's result) */
+    if (pad_old_dest) mem_w32(pad_old_dest, sw | 0xFFFF0000u);
+    if (!pad_started) return;
+    if (pad_buf[0]) {
+        uint32_t b = pad_buf[0];
+        mem_w8(b + 0, 0x00);
+        if (ps.analog && pad_siz[0] >= 8) {
+            mem_w8(b + 1, 0x73);
+            mem_w8(b + 2, ps.buttons & 0xFF);
+            mem_w8(b + 3, ps.buttons >> 8);
+            mem_w8(b + 4, ps.rx); mem_w8(b + 5, ps.ry);
+            mem_w8(b + 6, ps.lx); mem_w8(b + 7, ps.ly);
+        } else {
+            mem_w8(b + 1, 0x41);
+            mem_w8(b + 2, ps.buttons & 0xFF);
+            mem_w8(b + 3, ps.buttons >> 8);
+        }
+    }
+    if (pad_buf[1]) { mem_w8(pad_buf[1] + 0, 0xFF); mem_w8(pad_buf[1] + 1, 0x00); }
+}
+
+/* ------------------------------------------------------------ threads */
+/* BIOS threads (B0:0E-10): each guest thread runs on its own host fiber, so
+ * the nested host calls of the code that switched away stay intact until
+ * the thread is switched back to. ChangeThread saves the guest registers in
+ * the current thread's slot and loads the target's; a thread that is
+ * switched back to resumes inside its own ChangeThread call, which returns 1. */
+#define NTHREADS 8
+typedef struct { int used, fresh; uint32_t r[32], hi, lo, pc, sr; void *fiber; } GThread;
+static GThread th[NTHREADS];
+static int th_cur;
+static void CALLBACK thread_entry(void *arg) {
+    int i = (int)(intptr_t)arg;
+    cpu_call(&g_cpu, th[i].pc);
+    fatal("BIOS thread %d (entry %08X) returned", i, th[i].pc);
+}
+static uint32_t open_thread(uint32_t pc, uint32_t sp, uint32_t gp) {
+    for (int i = 1; i < NTHREADS; i++) {
+        if (th[i].used || i == th_cur) continue;   /* the running thread's fiber is still in use */
+        memset(th[i].r, 0, sizeof th[i].r);
+        th[i].used = 1; th[i].fresh = 1; th[i].pc = pc; th[i].hi = th[i].lo = 0;
+        th[i].r[29] = th[i].r[30] = sp; th[i].r[28] = gp;
+        if (th[i].fiber) { DeleteFiber(th[i].fiber); th[i].fiber = NULL; }
+        LOGN(2, "OpenThread(%08X, sp %08X, gp %08X) -> %d", pc, sp, gp, i);
+        return 0xFF000000u | (uint32_t)i;
+    }
+    LOG("OpenThread(%08X, sp %08X): no free thread", pc, sp);
+    return 0xFFFFFFFFu;
+}
+static void change_thread(CPU *c, uint32_t h) {
+    int i = (int)(h & 0xFFFF);
+    c->r[2] = 1;
+    if ((h >> 24) != 0xFF || i >= NTHREADS || (i && !th[i].used) || i == th_cur) return;
+    if (in_irq) fatal("ChangeThread inside an interrupt handler is not supported (ra=%08X)", c->r[31]);
+    if (!th[0].fiber) { th[0].fiber = ConvertThreadToFiber(NULL); th[0].used = 1; }
+    GThread *from = &th[th_cur], *to = &th[i];
+    /* each thread has its own status register (interrupt enable); a new
+     * thread starts with interrupts enabled, as the BIOS sets up its TCB */
+    memcpy(from->r, c->r, sizeof c->r); from->hi = c->hi; from->lo = c->lo; from->sr = c->cop0[12];
+    if (to->fresh) { to->sr = (c->cop0[12] & ~0x3Fu) | 0x401u; to->fresh = 0; }
+    memcpy(c->r, to->r, sizeof c->r); c->hi = to->hi; c->lo = to->lo;
+    cop0_write(c, 12, to->sr);
+    if (!to->fiber) to->fiber = CreateFiberEx(64 * 1024, 16 * 1024 * 1024, 0, thread_entry, (void *)(intptr_t)i);
+    { extern int g_frame_no;
+      LOGN(2, "ChangeThread %d -> %d (sr %08X -> %08X, imask %03X, istat %03X, ra %08X, frame %d)", th_cur, i,
+           from->sr, to->sr, g_imask, g_istat, from->r[31], g_frame_no); }
+    th_cur = i;
+    SwitchToFiber(to->fiber);
+    /* switched back: our registers (with v0 = 1) were restored by the switcher */
+}
+
+/* --------------------------------------------------------- memory card */
+#define MC_SIZE 0x20000
+uint8_t g_mc[MC_SIZE];
+#define mc g_mc
+static int mc_loaded;
+
+static void mc_checksum(uint8_t *f) { uint8_t x = 0; for (int i = 0; i < 127; i++) x ^= f[i]; f[127] = x; }
+
+static void mc_format(void) {
+    memset(mc, 0, MC_SIZE);
+    mc[0] = 'M'; mc[1] = 'C'; mc_checksum(mc);
+    for (int i = 1; i < 16; i++) {
+        uint8_t *f = mc + i * 128;
+        f[0] = 0xA0; f[8] = 0xFF; f[9] = 0xFF; mc_checksum(f);
+    }
+    for (int i = 16; i < 36; i++) {
+        uint8_t *f = mc + i * 128;
+        memset(f, 0, 128); f[0] = f[1] = f[2] = f[3] = 0xFF; f[8] = f[9] = 0xFF; mc_checksum(f);
+    }
+    memcpy(mc + 63 * 128, mc, 128);
+}
+void mc_load(void) {
+    if (mc_loaded) return;
+    mc_loaded = 1;
+    FILE *f = fopen(host_save_path("memcard1.mcd"), "rb");
+    if (f && fread(mc, 1, MC_SIZE, f) == MC_SIZE && mc[0] == 'M' && mc[1] == 'C') { fclose(f); return; }
+    if (f) fclose(f);
+    mc_format();
+}
+void mc_save(void) {
+    FILE *f = fopen(host_save_path("memcard1.mcd"), "wb");
+    if (f) { fwrite(mc, 1, MC_SIZE, f); fclose(f); }
+}
+static uint8_t *mc_dir(int blk) { return mc + (blk + 1) * 128; }   /* blk 0..14 */
+
+static int mc_find(const char *name) {
+    for (int b = 0; b < 15; b++) {
+        uint8_t *d = mc_dir(b);
+        if (d[0] == 0x51 && strncmp((char *)d + 10, name, 20) == 0) return b;
+    }
+    return -1;
+}
+static int mc_next_block(int b) { uint16_t n; memcpy(&n, mc_dir(b) + 8, 2); return n == 0xFFFF ? -1 : n; }
+static int wildcard_match(const char *pat, const char *s) {
+    for (; *pat; pat++, s++) {
+        if (*pat == '*') return 1;
+        if (*pat == '?') { if (!*s) return 0; continue; }
+        if (*pat != *s) return 0;
+    }
+    return *s == 0;
+}
+
+typedef struct FileH { int used, first_blk, pos, size, mode; } FileH;
+static FileH fh[16];
+
+/* Card completion events are delivered on the next vblank, like the real
+ * card IRQ, so the game has always armed its event checks by then. */
+
+static void card_events(CPU *c, int ok) {
+    (void)c;
+    card_queue(ok ? 0x0004 : 0x8000);
+}
+
+static void card_events_raise(uint32_t spec) {
+    LOGN(2, "card event %04X", spec);
+    deliver_event(&g_cpu, 0xF0000011u, spec);
+    deliver_event(&g_cpu, 0xF4000001u, spec);
+}
+
+/* Completion events arrive a short time after the request, like the real
+ * card interrupt (a few hundred microseconds per sector), one at a time. */
+#define CARD_DELAY 20000
+static uint32_t card_q[32];
+static int card_qn;
+
+static void card_event_fire(uint64_t when) {
+    if (!card_qn) return;
+    uint32_t spec = card_q[0];
+    memmove(card_q, card_q + 1, sizeof(uint32_t) * (card_qn - 1));
+    card_qn--;
+    if (card_qn) sched_set(EV_CARD, when + CARD_DELAY, card_event_fire);
+    card_events_raise(spec);
+}
+
+static void card_queue(uint32_t spec) {
+    if (card_qn >= 32) return;
+    card_q[card_qn++] = spec;
+    if (card_qn == 1) sched_set(EV_CARD, g_cpu.cyc + CARD_DELAY, card_event_fire);
+}
+
+static void read_guest_str(uint32_t a, char *out, int n) {
+    int i = 0;
+    for (; i < n - 1; i++) { out[i] = (char)mem_r8(a + i); if (!out[i]) break; }
+    out[i] = 0;
+}
+
+static const char *strip_dev(const char *p) {
+    const char *col = strchr(p, ':');
+    return col ? col + 1 : p;
+}
+
+static int file_open(CPU *c, const char *path, uint32_t mode) {
+    mc_load();
+    if (strncmp(path, "bu00:", 5) != 0) { LOG("open: unsupported device %s", path); return -1; }
+    const char *name = strip_dev(path);
+    int b = mc_find(name);
+    if (mode & 0x200) {
+        if (b >= 0) return -1;
+        int nblk = (mode >> 16) & 0xFFFF; if (!nblk) nblk = 1;
+        int blocks[15], got = 0;
+        for (int i = 0; i < 15 && got < nblk; i++) if ((mc_dir(i)[0] & 0xF0) == 0xA0) blocks[got++] = i;
+        if (got < nblk) return -1;
+        for (int i = 0; i < nblk; i++) {
+            uint8_t *d = mc_dir(blocks[i]);
+            memset(d, 0, 128);
+            d[0] = (i == 0) ? 0x51 : (i == nblk - 1 ? 0x53 : 0x52);
+            if (i == 0) { uint32_t sz = nblk * 8192; memcpy(d + 4, &sz, 4); strncpy((char *)d + 10, name, 20); }
+            uint16_t nx = (i == nblk - 1) ? 0xFFFF : (uint16_t)blocks[i + 1];
+            memcpy(d + 8, &nx, 2);
+            mc_checksum(d);
+            memset(mc + (blocks[i] + 1) * 8192, 0, 8192);
+        }
+        mc_save();
+        b = blocks[0];
+        LOG("open: created %s (%d blocks)", name, nblk);
+    }
+    if (b < 0) return -1;
+    for (int i = 2; i < 16; i++) {
+        if (!fh[i].used) {
+            uint32_t sz; memcpy(&sz, mc_dir(b) + 4, 4);
+            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode };
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
+    if (fd < 2 || fd >= 16 || !fh[fd].used) return -1;
+    FileH *h = &fh[fd];
+    int done = 0;
+    while (done < len && h->pos < h->size) {
+        int blk = h->first_blk;
+        for (int k = h->pos / 8192; k > 0 && blk >= 0; k--) blk = mc_next_block(blk);
+        if (blk < 0) break;
+        uint8_t *p = mc + (blk + 1) * 8192 + (h->pos % 8192);
+        int n = 8192 - (h->pos % 8192);
+        if (n > len - done) n = len - done;
+        for (int i = 0; i < n; i++) {
+            if (write) p[i] = (uint8_t)mem_r8(buf + done + i);
+            else mem_w8(buf + done + i, p[i]);
+        }
+        done += n;
+        h->pos += n;
+    }
+    if (write) mc_save();
+    card_events(c, 1);
+    LOG("%s(fd %d, buf %08X, len %d) -> %d (pos now %d) ra=%08X", write ? "write" : "read", fd, buf, len, done, h->pos, c->r[31]);
+    /* Async (mode 0x8000) card I/O returns 0 once the request is accepted;
+     * completion is signalled by the card events. */
+    if (h->mode & 0x8000) return 0;
+    return done;
+}
+
+static uint32_t dir_iter_blk;
+static char dir_pattern[64];
+static uint32_t dir_entry_out;
+
+static uint32_t dir_next(void) {
+    for (; dir_iter_blk < 15; dir_iter_blk++) {
+        uint8_t *d = mc_dir(dir_iter_blk);
+        if (d[0] != 0x51) continue;
+        char nm[21]; memcpy(nm, d + 10, 20); nm[20] = 0;
+        if (!wildcard_match(dir_pattern, nm)) continue;
+        uint32_t o = dir_entry_out, sz;
+        memcpy(&sz, d + 4, 4);
+        for (int i = 0; i < 20; i++) mem_w8(o + i, (uint8_t)nm[i]);
+        mem_w32(o + 20, 0x50);          /* attr */
+        mem_w32(o + 24, sz);
+        mem_w32(o + 28, 0);
+        mem_w32(o + 32, dir_iter_blk + 1);
+        mem_w32(o + 36, 0);
+        dir_iter_blk++;
+        return o;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------- heap */
+static uint32_t heap_base, heap_size;
+
+/* BIOS malloc/free over the InitHeap area: first-fit over a block list kept
+ * on the host side (the guest only sees the returned addresses). */
+#define MAX_BLOCKS 4096
+static struct { uint32_t addr, size; int used; } blk[MAX_BLOCKS];
+static int nblk, heap_ready;
+
+static uint32_t heap_alloc(uint32_t n) {
+    n = (n + 7) & ~7u;
+    if (!n) n = 8;
+    if (!heap_ready) {
+        if (!heap_size) return 0;
+        blk[0].addr = (heap_base + 7) & ~7u; blk[0].size = heap_size & ~7u; blk[0].used = 0;
+        nblk = 1; heap_ready = 1;
+    }
+    for (int i = 0; i < nblk; i++) {
+        if (blk[i].used || blk[i].size < n) continue;
+        if (blk[i].size > n && nblk < MAX_BLOCKS) {      /* split */
+            memmove(&blk[i + 2], &blk[i + 1], sizeof blk[0] * (nblk - i - 1));
+            blk[i + 1].addr = blk[i].addr + n; blk[i + 1].size = blk[i].size - n; blk[i + 1].used = 0;
+            blk[i].size = n; nblk++;
+        }
+        blk[i].used = 1;
+        return blk[i].addr;
+    }
+    return 0;
+}
+
+static void heap_free(uint32_t a) {
+    for (int i = 0; i < nblk; i++) {
+        if (blk[i].addr != a || !blk[i].used) continue;
+        blk[i].used = 0;
+        if (i + 1 < nblk && !blk[i + 1].used) {            /* merge with next */
+            blk[i].size += blk[i + 1].size;
+            memmove(&blk[i + 1], &blk[i + 2], sizeof blk[0] * (nblk - i - 2)); nblk--;
+        }
+        if (i > 0 && !blk[i - 1].used) {                    /* and previous */
+            blk[i - 1].size += blk[i].size;
+            memmove(&blk[i], &blk[i + 1], sizeof blk[0] * (nblk - i - 1)); nblk--;
+        }
+        return;
+    }
+}
+
+/* ------------------------------------------------------------ dispatch */
+#define A0 c->r[4]
+#define A1 c->r[5]
+#define A2 c->r[6]
+#define A3 c->r[7]
+#define RET(v) (c->r[2] = (uint32_t)(v))
+
+/* BIOS console (TTY): games print debug text through putchar/puts/printf.
+ * Output is collected per line and written to the game's log. */
+static char tty_line[256];
+static int tty_len;
+static void tty_putc(int ch) {
+    ch &= 0xFF;
+    if (ch == '\n' || tty_len >= (int)sizeof tty_line - 1) {
+        tty_line[tty_len] = 0;
+        if (tty_len) LOG("console: %s", tty_line);
+        tty_len = 0;
+        if (ch == '\n') return;
+    }
+    if (ch == '\r') return;
+    tty_line[tty_len++] = (char)(ch >= 32 || ch == '\t' ? ch : '?');
+}
+static void tty_puts(uint32_t a) { for (uint32_t ch; (ch = mem_r8(a)) != 0; a++) tty_putc((int)ch); }
+
+/* printf with the guest's arguments (a1..a3, then the stack from sp+16) */
+static void tty_printf(CPU *c) {
+    uint32_t fmt = c->r[4], sp = c->r[29];
+    int argn = 1;
+#define NEXT_ARG() (argn < 4 ? c->r[4 + argn++] : mem_r32(sp + 4 * argn++))
+    for (uint32_t ch; (ch = mem_r8(fmt)) != 0; fmt++) {
+        if (ch != '%') { tty_putc((int)ch); continue; }
+        char spec[16]; int n = 0;
+        spec[n++] = '%';
+        fmt++;
+        while ((ch = mem_r8(fmt)) != 0 && strchr("-+ #0123456789.lh", (int)ch) && n < 12) { if (ch != 'l' && ch != 'h') spec[n++] = (char)ch; fmt++; }
+        if (!ch) break;
+        char out[256];
+        if (ch == '%') { tty_putc('%'); continue; }
+        if (ch == 's') { char s[200]; read_guest_str(NEXT_ARG(), s, sizeof s); spec[n++] = 's'; spec[n] = 0; snprintf(out, sizeof out, spec, s); }
+        else if (strchr("dicuxXop", (int)ch)) { spec[n++] = (char)(ch == 'p' ? 'x' : ch); spec[n] = 0; snprintf(out, sizeof out, spec, NEXT_ARG()); }
+        else { out[0] = (char)ch; out[1] = 0; }
+        for (char *o = out; *o; o++) tty_putc(*o);
+    }
+#undef NEXT_ARG
+}
+
+/* The BIOS C library (A-functions), written from their documented behaviour.
+ * Returns 1 if fn was handled. */
+static uint32_t g_rand = 1;
+static int bios_libc(CPU *c, uint32_t fn) {
+    uint32_t a = A0, b = A1, n = A2;
+    switch (fn) {
+    case 0x0E: case 0x0F: RET((int32_t)a < 0 ? (uint32_t)-(int32_t)a : a); return 1;   /* abs / labs */
+    case 0x10: case 0x11: {                                     /* atoi / atol */
+        char s[32]; read_guest_str(a, s, sizeof s); RET((uint32_t)atoi(s)); return 1; }
+    case 0x15: {                                                /* strcat */
+        uint32_t d = a; while (mem_r8(d)) d++;
+        do { mem_w8(d++, (uint8_t)mem_r8(b)); } while (mem_r8(b++));
+        RET(a); return 1; }
+    case 0x16: {                                                /* strncat */
+        uint32_t d = a; while (mem_r8(d)) d++;
+        while (n-- && mem_r8(b)) mem_w8(d++, (uint8_t)mem_r8(b++));
+        mem_w8(d, 0); RET(a); return 1; }
+    case 0x17: case 0x18: {                                     /* strcmp / strncmp */
+        uint32_t lim = fn == 0x18 ? n : 0xFFFFFFFFu; int r = 0;
+        for (uint32_t i = 0; i < lim; i++) {
+            int x = (int)mem_r8(a + i), y = (int)mem_r8(b + i);
+            if (x != y) { r = x - y; break; }
+            if (!x) break;
+        }
+        RET(r); return 1; }
+    case 0x19: { uint32_t i = 0; do { mem_w8(a + i, (uint8_t)mem_r8(b + i)); } while (mem_r8(b + i++)); RET(a); return 1; }
+    case 0x1A: {                                                /* strncpy */
+        uint32_t i = 0;
+        for (; i < n && mem_r8(b + i); i++) mem_w8(a + i, (uint8_t)mem_r8(b + i));
+        for (; i < n; i++) mem_w8(a + i, 0);
+        RET(a); return 1; }
+    case 0x1B: { uint32_t i = 0; while (mem_r8(a + i)) i++; RET(i); return 1; }  /* strlen */
+    case 0x1C: case 0x1E: {                                     /* index / strchr */
+        for (uint32_t p = a;; p++) { uint32_t ch = mem_r8(p); if (ch == (b & 0xFF)) { RET(p); return 1; } if (!ch) break; }
+        RET(0); return 1; }
+    case 0x1D: case 0x1F: {                                     /* rindex / strrchr */
+        uint32_t last = 0;
+        for (uint32_t p = a;; p++) { uint32_t ch = mem_r8(p); if (ch == (b & 0xFF)) last = p; if (!ch) break; }
+        RET(last); return 1; }
+    case 0x25: RET(a >= 'a' && a <= 'z' ? a - 32 : a); return 1;               /* toupper */
+    case 0x26: RET(a >= 'A' && a <= 'Z' ? a + 32 : a); return 1;               /* tolower */
+    case 0x27: for (uint32_t i = 0; i < n; i++) mem_w8(b + i, (uint8_t)mem_r8(a + i)); RET(b); return 1;  /* bcopy(src, dst, n) */
+    case 0x28: for (uint32_t i = 0; i < b; i++) mem_w8(a + i, 0); RET(a); return 1;                       /* bzero(p, n) */
+    case 0x29: case 0x2D: {                                     /* bcmp / memcmp */
+        int r = 0;
+        for (uint32_t i = 0; i < n; i++) { int x = (int)mem_r8(a + i), y = (int)mem_r8(b + i); if (x != y) { r = x - y; break; } }
+        RET(r); return 1; }
+    case 0x2A: for (uint32_t i = 0; i < n; i++) mem_w8(a + i, (uint8_t)mem_r8(b + i)); RET(a); return 1;  /* memcpy */
+    case 0x2B: for (uint32_t i = 0; i < n; i++) mem_w8(a + i, (uint8_t)b); RET(a); return 1;              /* memset */
+    case 0x2C:                                                  /* memmove */
+        if (a > b && a < b + n) { for (uint32_t i = n; i-- > 0;) mem_w8(a + i, (uint8_t)mem_r8(b + i)); }
+        else for (uint32_t i = 0; i < n; i++) mem_w8(a + i, (uint8_t)mem_r8(b + i));
+        RET(a); return 1;
+    case 0x2E:                                                  /* memchr */
+        for (uint32_t i = 0; i < n; i++) if (mem_r8(a + i) == (b & 0xFF)) { RET(a + i); return 1; }
+        RET(0); return 1;
+    case 0x2F: g_rand = g_rand * 0x41C64E6Du + 0x3039; RET((g_rand >> 16) & 0x7FFF); return 1;  /* rand */
+    case 0x30: g_rand = a; RET(0); return 1;                                                    /* srand */
+    case 0x33: RET(heap_alloc(a)); return 1;                                                    /* malloc */
+    case 0x34: heap_free(a); RET(0); return 1;                                                  /* free */
+    case 0x37: {                                                /* calloc */
+        uint32_t p = heap_alloc(a * b);
+        for (uint32_t i = 0; p && i < a * b; i++) mem_w8(p + i, 0);
+        RET(p); return 1; }
+    case 0x38: {                                                /* realloc */
+        uint32_t p = heap_alloc(b), old = 0;
+        for (int i = 0; i < nblk; i++) if (blk[i].addr == a) old = blk[i].size;
+        for (uint32_t i = 0; p && a && i < old && i < b; i++) mem_w8(p + i, (uint8_t)mem_r8(a + i));
+        if (a) heap_free(a);
+        RET(p); return 1; }
+    case 0x3B: RET(0xFFFFFFFFu); return 1;                      /* std_in_getchar: no console input */
+    case 0x3C: tty_putc((int)a); RET(a); return 1;              /* std_out_putchar */
+    case 0x3D: if (a) mem_w8(a, 0); RET(a); return 1;           /* std_in_gets: empty line */
+    case 0x3E: tty_puts(a); RET(a); return 1;                   /* std_out_puts */
+    case 0x3F: tty_printf(c); RET(0); return 1;                 /* printf */
+    }
+    return 0;
+}
+
+/* Less common BIOS functions (A/B/C tables), written from their documented
+ * behaviour. Called when the main switches did not handle fn. */
+static uint32_t strtok_next;
+static int guest_cmp(CPU *c, uint32_t fn, uint32_t x, uint32_t y) {   /* call a guest comparator */
+    uint32_t save[32], hi = c->hi, lo = c->lo;
+    memcpy(save, c->r, sizeof save);
+    c->r[4] = x; c->r[5] = y;
+    c->r[29] -= 0x40;
+    cpu_call(c, fn);
+    int r = (int)c->r[2];
+    memcpy(c->r, save, sizeof save); c->hi = hi; c->lo = lo;
+    return r;
+}
+static int in_set(uint32_t ch, uint32_t set) { for (uint32_t k; (k = mem_r8(set)) != 0; set++) if (k == ch) return 1; return 0; }
+
+static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
+    uint32_t a = A0, b = A1, n = A2;
+    if (vec == 0xA0) {
+        switch (fn) {
+        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: {   /* open/lseek/read/write/close: same as B32-B36 */
+            c->r[9] = 0x32 + fn;
+            return bios_call(c, 0xB0);
+        }
+        case 0x05: RET(0); return 1;                                 /* ioctl */
+        case 0x06: case 0x3A: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
+        case 0x08: RET(0xFFFFFFFFu); return 1;                       /* getc(fd): no input */
+        case 0x09: if (b == 1) tty_putc((int)a); RET(a); return 1;   /* putc(char, fd) */
+        case 0x0A: {                                                 /* todigit */
+            int ch = (int)(a & 0xFF);
+            RET(ch >= '0' && ch <= '9' ? ch - '0' : (ch >= 'a' && ch <= 'z' ? ch - 'a' + 10 : (ch >= 'A' && ch <= 'Z' ? ch - 'A' + 10 : 9999999)));
+            return 1;
+        }
+        case 0x0C: case 0x0D: {                                      /* strtoul / strtol(src, endp, base) */
+            char s[64], *end;
+            read_guest_str(a, s, sizeof s);
+            unsigned long v = fn == 0x0C ? strtoul(s, &end, (int)n) : (unsigned long)strtol(s, &end, (int)n);
+            if (b) mem_w32(b, a + (uint32_t)(end - s));
+            RET(v); return 1;
+        }
+        case 0x12: {                                                 /* atob(src, num_dst) */
+            char s[64], *end;
+            read_guest_str(a, s, sizeof s);
+            long v = strtol(s, &end, 0);
+            mem_w32(b, (uint32_t)v);
+            RET(a + (uint32_t)(end - s)); return 1;
+        }
+        case 0x20:                                                   /* strpbrk */
+            for (uint32_t p = a; mem_r8(p); p++) if (in_set(mem_r8(p), b)) { RET(p); return 1; }
+            RET(0); return 1;
+        case 0x21: case 0x22: {                                      /* strspn / strcspn */
+            uint32_t k = 0;
+            while (mem_r8(a + k) && (in_set(mem_r8(a + k), b) == (fn == 0x21))) k++;
+            RET(k); return 1;
+        }
+        case 0x23: {                                                 /* strtok(src, seps) */
+            uint32_t p = a ? a : strtok_next;
+            if (!p) { RET(0); return 1; }
+            while (mem_r8(p) && in_set(mem_r8(p), b)) p++;
+            if (!mem_r8(p)) { strtok_next = 0; RET(0); return 1; }
+            uint32_t start = p;
+            while (mem_r8(p) && !in_set(mem_r8(p), b)) p++;
+            if (mem_r8(p)) { mem_w8(p, 0); strtok_next = p + 1; } else strtok_next = 0;
+            RET(start); return 1;
+        }
+        case 0x24: {                                                 /* strstr */
+            for (uint32_t p = a; mem_r8(p); p++) {
+                uint32_t k = 0;
+                while (mem_r8(b + k) && mem_r8(p + k) == mem_r8(b + k)) k++;
+                if (!mem_r8(b + k)) { RET(p); return 1; }
+            }
+            RET(mem_r8(b) ? 0 : a); return 1;
+        }
+        case 0x31: {                                                 /* qsort(base, n, size, cmp): insertion sort */
+            uint32_t base = a, cnt = b, sz = n, cmp = A3;
+            uint8_t tmp[256];
+            if (sz > sizeof tmp) { RET(0); return 1; }
+            for (uint32_t i = 1; i < cnt; i++)
+                for (uint32_t j = i; j > 0; j--) {
+                    uint32_t x = base + (j - 1) * sz, y = base + j * sz;
+                    if (guest_cmp(c, cmp, x, y) <= 0) break;
+                    for (uint32_t k = 0; k < sz; k++) tmp[k] = (uint8_t)mem_r8(x + k);
+                    for (uint32_t k = 0; k < sz; k++) mem_w8(x + k, (uint8_t)mem_r8(y + k));
+                    for (uint32_t k = 0; k < sz; k++) mem_w8(y + k, tmp[k]);
+                }
+            RET(0); return 1;
+        }
+        case 0x36: {                                                 /* bsearch(key, base, n, size, cmp) */
+            uint32_t key = a, base = b, cnt = n, sz = A3, cmp = mem_r32(c->r[29] + 16);
+            uint32_t lo = 0, hi = cnt;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) / 2;
+                int r = guest_cmp(c, cmp, key, base + mid * sz);
+                if (!r) { RET(base + mid * sz); return 1; }
+                if (r < 0) hi = mid; else lo = mid + 1;
+            }
+            RET(0); return 1;
+        }
+        case 0x40: case 0x4F: case 0x50: case 0x53: case 0xA1:
+            fatal("game reported a system error (BIOS %02X:%02X, a0=%08X)", vec, fn, a); return 1;
+        case 0x46: case 0x47: {                                      /* GPU_dw / gpu_send_dma(x, y, w, h, src) */
+            uint32_t src = mem_r32(c->r[29] + 16), words = (n * A3 + 1) / 2;
+            gpu_gp0(0xA0000000u); gpu_gp0((b << 16) | (a & 0xFFFF)); gpu_gp0((A3 << 16) | (n & 0xFFFF));
+            for (uint32_t i = 0; i < words; i++) gpu_gp0(mem_r32(src + i * 4));
+            RET(0); return 1;
+        }
+        case 0x48: gpu_gp1(a); RET(0); return 1;                     /* SendGP1Command */
+        case 0x4A: for (uint32_t i = 0; i < b; i++) gpu_gp0(mem_r32(a + i * 4)); RET(0); return 1;   /* GPU_cwp */
+        case 0x4B: {                                                 /* send_gpu_linked_list */
+            for (uint32_t p = a & 0x1FFFFC, guard = 0; guard < 0x100000; guard++) {
+                uint32_t hdr = mem_r32(p | 0x80000000u), cnt = hdr >> 24;
+                for (uint32_t i = 0; i < cnt; i++) gpu_gp0(mem_r32((p | 0x80000000u) + 4 + i * 4));
+                if (hdr & 0x800000) break;
+                p = hdr & 0x1FFFFC;
+            }
+            RET(0); return 1;
+        }
+        case 0x4C: case 0x4E: RET(0); return 1;                      /* gpu_abort_dma / gpu_sync */
+        case 0x4D: RET(gpu_stat()); return 1;                        /* GetGPUStatus */
+        case 0x52: RET(0x801FFFF0u); return 1;                       /* GetSysSp */
+        case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A: case 0x5B:
+            RET(0); return 1;                                        /* _96_init/_bu_init/_96_remove/dummies */
+        case 0x9C: RET(0); return 1;                                 /* SetConf */
+        case 0x9D: mem_w32(a, 16); mem_w32(b, 4); mem_w32(n, 0x801FFF00u); RET(0); return 1;   /* GetConf */
+        case 0x9F: case 0xA2: case 0xA3: RET(0); return 1;           /* SetMemSize / (De)EnqueueCdIntr */
+        case 0xB4: RET(0); return 1;                                 /* GetSystemInfo */
+        }
+    } else if (vec == 0xB0) {
+        switch (fn) {
+        case 0x00: RET(heap_alloc(a)); return 1;                     /* alloc_kernel_memory */
+        case 0x01: heap_free(a); RET(0); return 1;                   /* free_kernel_memory */
+        case 0x02: {                                                 /* init_timer(t, reload, flags) */
+            if (a > 2) { RET(0); return 1; }
+            uint32_t mode = 0x0008 | ((n & 0x10) ? 0x0050 : 0) | ((n & 0x1000) ? 0x0200 : 0);
+            timers_write(0x108 + a * 16, b);
+            timers_write(0x104 + a * 16, mode);
+            RET(1); return 1;
+        }
+        case 0x03: RET(a <= 2 ? timers_read(0x100 + a * 16) : 0); return 1;   /* get_timer */
+        case 0x04: if (a <= 2) g_imask |= 1u << (4 + a); RET(1); return 1;  /* enable_timer_irq */
+        case 0x05: if (a <= 2) g_imask &= ~(1u << (4 + a)); RET(1); return 1;  /* disable_timer_irq */
+        case 0x06: if (a <= 2) timers_write(0x100 + a * 16, 0); RET(1); return 1;  /* restart_timer */
+        case 0x0E: RET(open_thread(A0, A1, A2)); return 1;          /* OpenThread(pc, sp, gp) */
+        case 0x0F: LOGN(2, "CloseThread(%08X) current %d", A0, th_cur);
+                   /* a thread may close itself (it keeps running until it switches
+                    * away); its slot is free for the next OpenThread from another thread */
+                   if ((A0 & 0xFFFF) && (A0 & 0xFFFF) < NTHREADS) th[A0 & 0xFFFF].used = 0;
+                   RET(1); return 1;                                 /* CloseThread */
+        case 0x10: change_thread(c, A0); return 1;                   /* ChangeThread */
+        case 0x16: RET(pad_old_value); return 1;                     /* OutdatedPadGetButtons */
+        case 0x20:                                                   /* UnDeliverEvent(class, spec) */
+            for (int i = 0; i < NEVENTS; i++)
+                if (ev[i].status == EvStALREADY && ev[i].cls == a && ev[i].spec == b && ev[i].mode == 0x2000) ev[i].status = EvStACTIVE;
+            RET(0); return 1;
+        case 0x37: RET(0); return 1;                                 /* ioctl */
+        case 0x38: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
+        case 0x3A: RET(0xFFFFFFFFu); return 1;                       /* getc(fd) */
+        case 0x3B: if (b == 1) tty_putc((int)a); RET(a); return 1;   /* putc(char, fd) */
+        case 0x40: RET(1); return 1;                                 /* cd */
+        case 0x44: case 0x46: RET(0); return 1;                      /* rename / undelete: not supported, report failure */
+        case 0x47: case 0x48: case 0x49: RET(0); return 1;           /* AddDrv / DelDrv / PrintInstalledDevices */
+        case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: no BIOS font ROM */
+        case 0x54: case 0x55: RET(0); return 1;                      /* GetLastError / GetLastFileError */
+        case 0x58: RET(0); return 1;                                 /* get_bu_callback_port */
+        }
+    } else if (vec == 0xC0) {
+        switch (fn) {
+        case 0x00: case 0x01: case 0x07: case 0x09: case 0x0C: case 0x0D: case 0x12: case 0x13: case 0x1C:
+            RET(0); return 1;          /* kernel setup calls: the replacement BIOS is already set up */
+        case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
+        }
+    }
+    return 0;
+}
+
+int bios_call(CPU *c, uint32_t vec) {
+    uint32_t fn = c->r[9] & 0xFF;
+    char path[128];
+    if (vec == 0xA0) {
+        switch (fn) {
+        case 0x13: {                                          /* setjmp(buf) */
+            static const int regs[12] = { 31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28 };
+            for (int i = 0; i < 12; i++) mem_w32(A0 + i * 4, c->r[regs[i]]);
+            RET(0); return 1;
+        }
+        case 0x14:                                            /* longjmp(buf, val) */
+            fatal("longjmp (BIOS A0:14) is not supported yet (buf %08X, ra %08X)", A0, c->r[31]);
+            return 1;
+        case 0x39: heap_base = A0; heap_size = A1; heap_ready = 0; RET(0); return 1;
+        case 0x44: overlay_flush(); RET(0); return 1;        /* FlushCache */
+        case 0x49: gpu_gp1(0x04000000); gpu_gp0(A0); RET(0); return 1; /* GPU_cw */
+        case 0x51:
+            read_guest_str(A0, path, sizeof path);
+            fatal("LoadExec(%s) is not supported in the recompiled build", path);
+            return 1;
+        case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
+        case 0xAB: case 0xAC:                                 /* _card_info / _card_async_load_directory */
+            mc_load();
+            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            RET(1); return 1;
+        case 0xAD: RET(0); return 1;                         /* set_card_auto_format */
+        }
+    } else if (vec == 0xB0) {
+        switch (fn) {
+        case 0x07: LOGN(3, "DeliverEvent(%08X, %04X)", A0, A1); deliver_event(c, A0, A1); RET(0); return 1;
+        case 0x08: RET(open_event(A0, A1, A2, A3)); return 1;
+        case 0x09: if ((A0 & 0xFFFF) < NEVENTS) ev[A0 & 0xFFFF].status = EvStFREE; RET(1); return 1;
+        case 0x0A: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
+        case 0x0B: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
+        case 0x0C: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStACTIVE; RET(1); return 1; }
+        case 0x0D: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStDISABLED; RET(1); return 1; }
+        case 0x12: LOG("BIOS InitPad(%08X, %u, %08X, %u)", A0, A1, A2, A3);
+                   pad_buf[0] = A0; pad_siz[0] = A1; pad_buf[1] = A2; pad_siz[1] = A3; RET(2); return 1;
+        case 0x13: pad_started = 1; RET(1); return 1;
+        case 0x14: pad_started = 0; RET(1); return 1;
+        case 0x15: LOG("BIOS OutdatedPadInitAndStart(%u, %08X)", A0, A1); pad_old_dest = A1; RET(2); return 1;
+        case 0x17: /* ReturnFromException */
+            if (in_irq) longjmp(irq_jb, 1);
+            return 1;
+        case 0x18: hook_addr = 0; return 1;
+        case 0x19: hook_addr = A0; LOG("SetCustomExitFromException(%08X) ra=%08X", A0, mem_r32(A0)); return 1;
+        case 0x32: read_guest_str(A0, path, sizeof path); RET(file_open(c, path, A1)); LOG("open(%s,%X) -> %d", path, A1, (int)c->r[2]); return 1;
+        case 0x33: {
+            int fd = (int)A0;
+            if (fd < 2 || fd >= 16 || !fh[fd].used) { RET(-1); return 1; }
+            if (A2 == 0) fh[fd].pos = (int)A1; else if (A2 == 1) fh[fd].pos += (int)A1;
+            LOG("lseek(fd %d, %d, %d) -> %d", fd, (int)A1, (int)A2, fh[fd].pos);
+            RET(fh[fd].pos); return 1;
+        }
+        case 0x34: RET(file_rw(c, (int)A0, A1, (int)A2, 0)); return 1;
+        case 0x35: RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
+        case 0x36: if ((int)A0 >= 2 && (int)A0 < 16) fh[A0].used = 0; RET(A0); return 1;
+        case 0x42:
+            mc_load();
+            read_guest_str(A0, path, sizeof path);
+            if (strncmp(path, "bu00:", 5) != 0) { RET(0); return 1; }
+            strncpy(dir_pattern, strip_dev(path), sizeof dir_pattern - 1);
+            if (!dir_pattern[0]) strcpy(dir_pattern, "*");
+            dir_iter_blk = 0; dir_entry_out = A1;
+            RET(dir_next());
+            return 1;
+        case 0x43: dir_entry_out = A0; RET(dir_next()); return 1;
+        case 0x45: {
+            mc_load();
+            read_guest_str(A0, path, sizeof path);
+            int b = mc_find(strip_dev(path));
+            if (b < 0) { RET(0); return 1; }
+            while (b >= 0) { uint8_t *d = mc_dir(b); int nx = mc_next_block(b); d[0] = 0xA0 | (d[0] & 0x0F); mc_checksum(d); b = nx; }
+            mc_save(); RET(1); return 1;
+        }
+        case 0x5B: LOGN(1, "ChangeClearPad(%u)", A0); clear_pad = A0 != 0; return 1;
+        case 0x3C: RET(0xFFFFFFFFu); return 1;                     /* std_in_getchar: no console input */
+        case 0x3D: tty_putc((int)A0); RET(A0); return 1;           /* std_out_putchar */
+        case 0x3E: if (A0) mem_w8(A0, 0); RET(A0); return 1;       /* std_in_gets: empty line */
+        case 0x3F: tty_puts(A0); RET(A0); return 1;                /* std_out_puts */
+        case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
+        case 0x4D:                                               /* _card_info(port) */
+            mc_load();
+            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            RET(1); return 1;
+        case 0x4E: case 0x4F: {                                  /* _card_write / _card_read */
+            mc_load();
+            uint32_t port = A0, sec = A1, buf = A2;
+            if ((port & 0x10) || sec >= 1024) { card_queue((port & 0x10) ? 0x0100 : 0x8000); RET(0); return 1; }
+            uint8_t *p = mc + sec * 128;
+            for (int i = 0; i < 128; i++) {
+                if (fn == 0x4E) p[i] = (uint8_t)mem_r8(buf + i);
+                else mem_w8(buf + i, p[i]);
+            }
+            if (fn == 0x4E) mc_save();
+            card_queue(0x0004);
+            LOGN(2, "_card_%s(port %X, sector %u)", fn == 0x4E ? "write" : "read", port, sec);
+            RET(1); return 1;
+        }
+        case 0x50: RET(1); return 1;                             /* _new_card */
+        case 0x5C: RET(1); return 1;                             /* _card_status */
+        case 0x5D: RET(1); return 1;                             /* _card_wait */
+        case 0x41: mc_load(); mc_format(); mc_save(); RET(1); return 1; /* format */
+        case 0x56: RET(0x00000674); return 1;   /* GetC0Table */
+        case 0x57: RET(0x00000874); return 1;   /* GetB0Table */
+        }
+    } else if (vec == 0xC0) {
+        switch (fn) {
+        case 0x02: enq_int(A0, A1); RET(0); return 1;
+        case 0x03: deq_int(A0, A1); RET(0); return 1;
+        case 0x0A: { int n = A0 & 3; LOGN(1, "ChangeClearRCnt(%u, %u)", A0, A1); RET(clear_rcnt[n]); clear_rcnt[n] = A1 != 0; return 1; }
+        }
+    }
+    if (vec == 0xA0 && bios_libc(c, fn)) return 1;
+    if (bios_more(c, vec, fn)) return 1;
+    fatal("unimplemented BIOS call %02X:%02X (ra=%08X)", vec, fn, c->r[31]);
+    return 0;
+}
+
+void bios_init(void) {
+    memset(ev, 0, sizeof ev);
+    memset(int_queue, 0, sizeof int_queue);
+    hook_addr = 0;
+    /* Function tables in kernel RAM: games only peek at them (e.g. the Psy-Q
+     * exception-handler patch), so point every entry at a blank area. */
+    for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, 0x00000E00);
+    for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, 0x00000E00);
+    for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, 0x00000E00);
+}

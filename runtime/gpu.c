@@ -1,0 +1,960 @@
+/* GPU: command processor, software rasterizer for the 1024x512 VRAM, and the
+ * hand-off to the hardware renderer (gpu_d3d11.c) when that is active. */
+#include "psx.h"
+#include "gpu_hw.h"
+
+int video_line(void);
+
+uint16_t g_vram[512 * 1024];
+#define VRAM(x, y) g_vram[(((y) & 511) << 10) | ((x) & 1023)]
+
+/* draw state */
+static int tp_x, tp_y, semi_mode, tex_depth, dither, draw_to_disp, tex_disable;
+static int rect_flip_x, rect_flip_y;
+static int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y;
+static int da_x1, da_y1, da_x2, da_y2;
+static int off_x, off_y;
+static int mask_set, mask_check;
+static uint32_t e1_raw;
+
+/* display state */
+static int disp_x, disp_y, h_range1 = 0x260, h_range2 = 0xC60, v_range1 = 0x10, v_range2 = 0x100;
+static int disp_mode, disp_disabled = 1, dma_dir, irq_flag, field;
+
+/* command fifo */
+static uint32_t cmd[16];
+static int cmd_len, cmd_need;
+static int poly_line_mode;
+/* CPU<->VRAM transfer */
+static int xfer_x, xfer_y, xfer_w, xfer_h, xfer_cx, xfer_cy, xfer_active;
+static int rd_x, rd_y, rd_w, rd_h, rd_cx, rd_cy, rd_active;
+static uint32_t gpuread_latch;
+
+/* Drawing-time model, in GPU clocks (53.2 MHz); converted to CPU cycles. */
+static uint64_t gpu_clk_pending;
+static uint64_t op_clk[256], op_cnt[256];   /* per-opcode drawing time (PSX_IO_TRACE) */
+void gpu_trace_frame(char *out, int n) {
+    int o = 0;
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+        for (int i = 0; i < 256; i++) if (op_clk[i] && (best < 0 || op_clk[i] > op_clk[best])) best = i;
+        if (best < 0) break;
+        o += snprintf(out + o, n - o, " op%02X x%llu=%llu", best, (unsigned long long)op_cnt[best], (unsigned long long)op_clk[best]);
+        op_clk[best] = 0;
+    }
+    memset(op_clk, 0, sizeof op_clk); memset(op_cnt, 0, sizeof op_cnt);
+}
+uint64_t g_gpu_busy_until;
+static void gpu_account(void) {
+    static int instant = -1;
+    if (instant < 0) instant = getenv("PSX_GPU_INSTANT") != NULL;   /* debugging: no drawing time */
+    uint64_t cpu = instant ? 0 : gpu_clk_pending * 5 / 8;
+    gpu_clk_pending = 0;
+    uint64_t base = g_gpu_busy_until > g_cpu.cyc ? g_gpu_busy_until : g_cpu.cyc;
+    op_clk[cmd[0] >> 24] += cpu; op_cnt[cmd[0] >> 24]++;
+    g_gpu_busy_until = base + cpu;
+}
+
+static const int dither_tab[4][4] = {
+    { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4, 0 }, { 3, -1, 2, -2 } };
+
+static int sext11(uint32_t v) { return ((int32_t)(v << 21)) >> 21; }
+
+/* ---------------------------------------------------------- pixel ops */
+static inline uint16_t blend(uint16_t bg, uint16_t fg, int mode) {
+    int br = bg & 31, bgc = (bg >> 5) & 31, bb = (bg >> 10) & 31;
+    int fr = fg & 31, fgc = (fg >> 5) & 31, fb = (fg >> 10) & 31;
+    int r, g, b;
+    switch (mode) {
+    case 0: r = (br + fr) >> 1; g = (bgc + fgc) >> 1; b = (bb + fb) >> 1; break;
+    case 1: r = br + fr; g = bgc + fgc; b = bb + fb; break;
+    case 2: r = br - fr; g = bgc - fgc; b = bb - fb; break;
+    default: r = br + (fr >> 2); g = bgc + (fgc >> 2); b = bb + (fb >> 2); break;
+    }
+    r = r < 0 ? 0 : (r > 31 ? 31 : r);
+    g = g < 0 ? 0 : (g > 31 ? 31 : g);
+    b = b < 0 ? 0 : (b > 31 ? 31 : b);
+    return (uint16_t)(r | (g << 5) | (b << 10) | (fg & 0x8000));
+}
+
+/* Drawing state captured per primitive, so high-resolution drawing can be
+ * replayed later on worker threads. */
+typedef struct DS {
+    int16_t da_x1, da_y1, da_x2, da_y2;
+    uint8_t dither, mask_set, mask_check;
+    uint8_t twmx, twmy, twox, twoy;
+} DS;
+
+static DS cur_ds(void) {
+    DS d;
+    d.da_x1 = (int16_t)da_x1; d.da_y1 = (int16_t)da_y1; d.da_x2 = (int16_t)da_x2; d.da_y2 = (int16_t)da_y2;
+    d.dither = (uint8_t)dither; d.mask_set = (uint8_t)mask_set; d.mask_check = (uint8_t)mask_check;
+    d.twmx = (uint8_t)tw_mask_x; d.twmy = (uint8_t)tw_mask_y; d.twox = (uint8_t)tw_off_x; d.twoy = (uint8_t)tw_off_y;
+    return d;
+}
+
+/* High-resolution shadow VRAM. Every draw goes to the native 1024x512 VRAM
+ * (which the game reads back and samples textures from) immediately, and is
+ * recorded for this scaled copy, which is what gets displayed. Recorded
+ * operations are replayed in parallel (interleaved row groups per thread)
+ * at frame end and before anything that changes VRAM contents in bulk. */
+int g_gpu_scale = 1;                 /* requested scale: 1, 2 or 4 */
+static int hs = 1, hs_shift = 0;     /* active scale */
+static uint16_t *hv;
+static int hv_stride = 1024;
+#define HVP(x, y) (&hv[(size_t)((y) & ((512 << hs_shift) - 1)) * hv_stride + ((x) & (hv_stride - 1))])
+
+static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smode) {
+    if (st->mask_check && (*p & 0x8000)) return;
+    if (semi) c = blend(*p, c, smode);
+    *p = c | (st->mask_set ? 0x8000 : 0);
+}
+
+/* fetch texel from native VRAM; returns 0 for transparent */
+static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, int clut_x, int clut_y) {
+    u = (u & ~(st->twmx * 8)) | ((st->twox & st->twmx) * 8);
+    v = (v & ~(st->twmy * 8)) | ((st->twoy & st->twmy) * 8);
+    u &= 255; v &= 255;
+    int y = tpy + v;
+    switch (depth) {
+    case 0: {
+        uint16_t w = VRAM(tpx + (u >> 2), y);
+        int idx = (w >> ((u & 3) * 4)) & 15;
+        return VRAM(clut_x + idx, clut_y);
+    }
+    case 1: {
+        uint16_t w = VRAM(tpx + (u >> 1), y);
+        int idx = (w >> ((u & 1) * 8)) & 255;
+        return VRAM(clut_x + idx, clut_y);
+    }
+    default:
+        return VRAM(tpx + u, y);
+    }
+}
+
+static inline uint16_t shade(int r, int g, int b, int x, int y, int dith) {
+    if (dith) {
+        int d = dither_tab[y & 3][x & 3];
+        r += d; g += d; b += d;
+    }
+    r = r < 0 ? 0 : (r > 255 ? 255 : r);
+    g = g < 0 ? 0 : (g > 255 ? 255 : g);
+    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+    return (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
+}
+
+static inline uint16_t modulate(uint16_t t, int r, int g, int b, int x, int y, int dith) {
+    int tr = (t & 31) << 3, tg = ((t >> 5) & 31) << 3, tb = ((t >> 10) & 31) << 3;
+    uint16_t c = shade((tr * r) >> 7, (tg * g) >> 7, (tb * b) >> 7, x, y, dith);
+    return c | (t & 0x8000);
+}
+
+/* ------------------------------------------------------------ polygons */
+typedef struct Vtx { int x, y, r, g, b, u, v; } Vtx;
+typedef struct PolyAttr {
+    int shaded, textured, semi, raw;
+    int tpx, tpy, depth, smode, clut_x, clut_y;
+} PolyAttr;
+
+static int64_t edge(const Vtx *a, const Vtx *b, int x, int y) {
+    return (int64_t)(b->x - a->x) * (y - a->y) - (int64_t)(b->y - a->y) * (x - a->x);
+}
+
+/* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
+ * Vertex coordinates are already in that buffer's pixel space. Attributes
+ * are stepped incrementally in 16.16 fixed point from plane gradients, the
+ * way the GPU itself interpolates. */
+static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth) {
+    int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
+    if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
+    if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
+    if (v1.y < miny) miny = v1.y; if (v1.y > maxy) maxy = v1.y;
+    if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
+    int64_t area = edge(&v0, &v1, v2.x, v2.y);
+    if (area == 0) return;
+    if (area < 0) { Vtx t = v1; v1 = v2; v2 = t; area = -area; }
+    int cx1 = st->da_x1 << sh, cy1 = st->da_y1 << sh, cx2 = ((st->da_x2 + 1) << sh) - 1, cy2 = ((st->da_y2 + 1) << sh) - 1;
+    if (minx < cx1) minx = cx1;
+    if (miny < cy1) miny = cy1;
+    if (maxx > cx2) maxx = cx2;
+    if (maxy > cy2) maxy = cy2;
+    if (minx > maxx || miny > maxy) return;
+
+    /* top-left fill rule: bias edges that are not top or left */
+    const Vtx *E[3][2] = { { &v1, &v2 }, { &v2, &v0 }, { &v0, &v1 } };
+    int bias[3];
+    for (int i = 0; i < 3; i++) {
+        const Vtx *a = E[i][0], *b = E[i][1];
+        int dy = b->y - a->y, dx = b->x - a->x;
+        bias[i] = ((dy < 0) || (dy == 0 && dx > 0)) ? 0 : -1;
+    }
+
+    /* plane gradients for r,g,b,u,v */
+    double inv = 1.0 / (double)area;
+    int x10 = v1.x - v0.x, y10 = v1.y - v0.y, x20 = v2.x - v0.x, y20 = v2.y - v0.y;
+    int a0[5] = { v0.r, v0.g, v0.b, v0.u, v0.v };
+    int a1[5] = { v1.r, v1.g, v1.b, v1.u, v1.v };
+    int a2[5] = { v2.r, v2.g, v2.b, v2.u, v2.v };
+    int32_t gx[5], gy[5], base[5];
+    for (int k = 0; k < 5; k++) {
+        double d1 = a1[k] - a0[k], d2 = a2[k] - a0[k];
+        gx[k] = (int32_t)((d1 * y20 - d2 * y10) * inv * 65536.0);
+        gy[k] = (int32_t)((d2 * x10 - d1 * x20) * inv * 65536.0);
+        base[k] = (a0[k] << 16) + 0x80;   /* small bias against truncation error */
+    }
+
+    int dith = st->dither && (pa->shaded || (pa->textured && !pa->raw));
+    int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
+    for (int y = miny; y <= maxy; y++) {
+        if (nth > 1 && ((y >> 3) % nth) != tid) continue;
+        /* exact covered span of this row from the three edge functions:
+         * w_i(x) = w_i(minx) + dd_i * (x - minx) must be >= -bias_i */
+        int64_t w[3] = { edge(&v1, &v2, minx, y), edge(&v2, &v0, minx, y), edge(&v0, &v1, minx, y) };
+        int64_t lo = minx, hi = maxx;
+        for (int i = 0; i < 3 && lo <= hi; i++) {
+            int64_t need = -bias[i] - w[i];          /* dd*(x-minx) >= need */
+            if (dd[i] > 0) {
+                int64_t k = need <= 0 ? -((-need) / dd[i]) : (need + dd[i] - 1) / dd[i];
+                if (minx + k > lo) lo = minx + k;
+            } else if (dd[i] < 0) {
+                int64_t m = -dd[i];                  /* m*(x-minx) <= -need */
+                int64_t lim = -need;
+                int64_t k = lim >= 0 ? lim / m : -((-lim + m - 1) / m);
+                if (minx + k < hi) hi = minx + k;
+            } else if (need > 0) {
+                hi = lo - 1;
+            }
+        }
+        if (lo > hi) continue;
+        int x0 = (int)lo, x1 = (int)hi;
+        int32_t at[5];
+        for (int k = 0; k < 5; k++) at[k] = base[k] + gx[k] * (x0 - v0.x) + gy[k] * (y - v0.y);
+        uint16_t *row = buf + (size_t)y * stride;
+        int ny = y >> sh;
+        for (int x = x0; x <= x1; x++,
+                 at[0] += gx[0], at[1] += gx[1], at[2] += gx[2], at[3] += gx[3], at[4] += gx[4]) {
+            int r = v0.r, g = v0.g, b = v0.b;
+            if (pa->shaded) { r = at[0] >> 16; g = at[1] >> 16; b = at[2] >> 16; }
+            uint16_t c;
+            int semi = pa->semi;
+            int nx = x >> sh;   /* dither on the native pixel grid keeps the PS1 look */
+            if (pa->textured) {
+                uint16_t t = texel(st, at[3] >> 16, at[4] >> 16, pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
+                if (sh == 0) gpu_clk_pending += 1;
+                if (!t) continue;
+                semi = semi && (t & 0x8000);
+                c = pa->raw ? t : modulate(t, r, g, b, nx, ny, dith);
+            } else {
+                c = shade(r, g, b, nx, ny, dith);
+            }
+            if (sh == 0) gpu_clk_pending += semi ? 2 : 1;
+            put(st, row + x, c, semi, pa->smode);
+        }
+    }
+}
+
+/* ------------------------------------------------ hires op recording */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+enum { OP_TRI, OP_BLOCK, OP_FILL };
+typedef struct HOp {
+    uint8_t type;
+    DS st;
+    union {
+        struct { Vtx v[3]; PolyAttr pa; } tri;
+        struct { int16_t x, y; uint16_t c; uint8_t semi, smode; } blk;
+        struct { int16_t x, y, w, h; uint16_t c; } fill;
+    } u;
+} HOp;
+
+#define MAX_OPS 65536
+static HOp *ops;
+static int nops;
+
+/* worker pool */
+#define MAX_WORKERS 16
+static int nworkers;
+static HANDLE wk_thread[MAX_WORKERS], wk_go[MAX_WORKERS], wk_done[MAX_WORKERS];
+static volatile int wk_quit;
+
+static void block_rows(const HOp *o, int tid, int nth) {
+    int X = (o->u.blk.x & 1023) << hs_shift, Y = (o->u.blk.y & 511) << hs_shift;
+    for (int j = 0; j < hs; j++) {
+        int yy = Y + j;
+        if (nth > 1 && ((yy >> 3) % nth) != tid) continue;
+        uint16_t *row = HVP(X, yy);
+        for (int i = 0; i < hs; i++) put(&o->st, row + i, o->u.blk.c, o->u.blk.semi, o->u.blk.smode);
+    }
+}
+
+static void run_ops(int tid, int nth) {
+    for (int k = 0; k < nops; k++) {
+        const HOp *o = &ops[k];
+        switch (o->type) {
+        case OP_TRI: {
+            Vtx v0 = o->u.tri.v[0], v1 = o->u.tri.v[1], v2 = o->u.tri.v[2];
+            v0.x <<= hs_shift; v0.y <<= hs_shift;
+            v1.x <<= hs_shift; v1.y <<= hs_shift;
+            v2.x <<= hs_shift; v2.y <<= hs_shift;
+            raster(v0, v1, v2, &o->u.tri.pa, &o->st, hv, hv_stride, hs_shift, tid, nth);
+            break;
+        }
+        case OP_BLOCK: block_rows(o, tid, nth); break;
+        case OP_FILL: {
+            int X = o->u.fill.x << hs_shift, W = o->u.fill.w << hs_shift;
+            int Y = o->u.fill.y << hs_shift, H = o->u.fill.h << hs_shift;
+            for (int j = 0; j < H; j++) {
+                int yy = Y + j;
+                if (nth > 1 && (((yy & ((512 << hs_shift) - 1)) >> 3) % nth) != tid) continue;
+                for (int i = 0; i < W; i++) *HVP(X + i, yy) = o->u.fill.c;
+            }
+            break;
+        }
+        }
+    }
+}
+
+static DWORD WINAPI worker_main(LPVOID arg) {
+    int tid = (int)(intptr_t)arg;
+    for (;;) {
+        WaitForSingleObject(wk_go[tid], INFINITE);
+        if (wk_quit) return 0;
+        run_ops(tid, nworkers + 1);
+        SetEvent(wk_done[tid]);
+    }
+}
+
+static void workers_start(void) {
+    if (nworkers) return;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors - 1;
+    if (n > MAX_WORKERS) n = MAX_WORKERS;
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) {
+        wk_go[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+        wk_done[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+        wk_thread[i] = CreateThread(NULL, 0, worker_main, (LPVOID)(intptr_t)i, 0, NULL);
+    }
+    nworkers = n;
+}
+
+/* Render all recorded ops into the hires buffer. */
+static void hv_flush(void) {
+    if (!nops || hs == 1) { nops = 0; return; }
+    for (int i = 0; i < nworkers; i++) SetEvent(wk_go[i]);
+    run_ops(nworkers, nworkers + 1);
+    if (nworkers) WaitForMultipleObjects(nworkers, wk_done, TRUE, INFINITE);
+    nops = 0;
+}
+
+static HOp *new_op(int type) {
+    if (nops >= MAX_OPS) hv_flush();
+    HOp *o = &ops[nops++];
+    o->type = (uint8_t)type;
+    o->st = cur_ds();
+    return o;
+}
+
+/* ------------------------------------------------ hardware renderer glue */
+static HwPrim hw_prim(int textured, int semi, int smode, int tpx, int tpy, int depth, int clx, int cly) {
+    HwPrim p;
+    p.da_x1 = da_x1; p.da_y1 = da_y1; p.da_x2 = da_x2; p.da_y2 = da_y2;
+    p.semi = semi; p.smode = smode; p.textured = textured; p.mask_check = mask_check;
+    p.tpx = tpx; p.tpy = tpy; p.depth = depth; p.clutx = clx; p.cluty = cly;
+    return p;
+}
+
+static HwVert hw_vert(float x, float y, int r, int g, int b, float u, float v, uint32_t tex, uint32_t misc) {
+    HwVert q;
+    q.x = x; q.y = y; q.color = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16);
+    q.u = u; q.v = v; q.tex = tex; q.misc = misc;
+    return q;
+}
+
+static uint32_t hw_tex(int tpx, int tpy, int depth, int clx, int cly) {
+    return (uint32_t)(tpx / 64) | ((uint32_t)(tpy / 256) << 4) | ((uint32_t)depth << 5) |
+           ((uint32_t)(clx / 16) << 7) | ((uint32_t)cly << 13);
+}
+
+static uint32_t hw_misc(int textured, int raw, int dith, int semi, int smode) {
+    return (textured ? HWM_TEXTURED : 0) | (raw ? HWM_RAW : 0) | (dith ? HWM_DITHER : 0) |
+           (mask_set ? HWM_MASKSET : 0) | (mask_check ? HWM_MASKCHK : 0) | (semi ? HWM_SEMI : 0) | ((uint32_t)smode << HWM_SMODE_SH) |
+           ((uint32_t)tw_mask_x << 8) | ((uint32_t)tw_mask_y << 13) | ((uint32_t)tw_off_x << 18) | ((uint32_t)tw_off_y << 23);
+}
+
+/* GPU drawing time for the timing model: the software rasterizer counts
+ * pixels as it draws; here the count is estimated from the area. */
+static void hw_clock(int64_t pixels, int textured, int semi) {
+    if (pixels < 0) pixels = -pixels;
+    gpu_clk_pending += (uint64_t)pixels * ((textured ? 1 : 0) + (semi ? 2 : 1));
+}
+
+static void hw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
+    uint32_t tex = hw_tex(pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
+    int dith = dither && (pa->shaded || (pa->textured && !pa->raw));
+    uint32_t misc = hw_misc(pa->textured, pa->raw, dith, pa->semi, pa->smode);
+    HwVert q[3] = {
+        hw_vert((float)v0.x, (float)v0.y, v0.r, v0.g, v0.b, (float)v0.u, (float)v0.v, tex, misc),
+        hw_vert((float)v1.x, (float)v1.y, v1.r, v1.g, v1.b, (float)v1.u, (float)v1.v, tex, misc),
+        hw_vert((float)v2.x, (float)v2.y, v2.r, v2.g, v2.b, (float)v2.u, (float)v2.v, tex, misc) };
+    HwPrim p = hw_prim(pa->textured, pa->semi, pa->smode, pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
+    hw_tris(q, 3, &p);
+    /* the GPU only spends time on pixels inside the drawing area: big
+     * polygons close to the camera are mostly off-screen (counting their
+     * whole area kept Tekken 3 waiting on a "busy" GPU for over a second) */
+    int64_t area = edge(&v0, &v1, v2.x, v2.y) / 2;
+    if (area < 0) area = -area;
+    int bx1 = v0.x, bx2 = v0.x, by1 = v0.y, by2 = v0.y;
+    if (v1.x < bx1) bx1 = v1.x; if (v1.x > bx2) bx2 = v1.x; if (v2.x < bx1) bx1 = v2.x; if (v2.x > bx2) bx2 = v2.x;
+    if (v1.y < by1) by1 = v1.y; if (v1.y > by2) by2 = v1.y; if (v2.y < by1) by1 = v2.y; if (v2.y > by2) by2 = v2.y;
+    int64_t bb = (int64_t)(bx2 - bx1 + 1) * (by2 - by1 + 1);
+    if (bx1 < da_x1) bx1 = da_x1;
+    if (bx2 > da_x2) bx2 = da_x2;
+    if (by1 < da_y1) by1 = da_y1;
+    if (by2 > da_y2) by2 = da_y2;
+    int64_t cb = (bx2 < bx1 || by2 < by1) ? 0 : (int64_t)(bx2 - bx1 + 1) * (by2 - by1 + 1);
+    if (cb < bb) area = area * cb / bb;   /* scale by the visible part of the bounding box */
+    hw_clock(area, pa->textured, pa->semi);
+}
+
+/* axis-aligned quad as two triangles (rectangles, lines) */
+static void hw_quad(float x0, float y0, float x1, float y1, int r, int g, int b, float u0, float v0, float u1, float v1,
+                    uint32_t tex, uint32_t misc, const HwPrim *p) {
+    HwVert q[6] = {
+        hw_vert(x0, y0, r, g, b, u0, v0, tex, misc), hw_vert(x1, y0, r, g, b, u1, v0, tex, misc),
+        hw_vert(x0, y1, r, g, b, u0, v1, tex, misc), hw_vert(x1, y0, r, g, b, u1, v0, tex, misc),
+        hw_vert(x1, y1, r, g, b, u1, v1, tex, misc), hw_vert(x0, y1, r, g, b, u0, v1, tex, misc) };
+    hw_tris(q, 6, p);
+}
+
+static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
+    int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
+    if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
+    if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
+    if (v1.y < miny) miny = v1.y; if (v1.y > maxy) maxy = v1.y;
+    if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
+    if (maxx - minx >= 1024 || maxy - miny >= 512) return;
+    if (g_gpu_hw) { hw_triangle(v0, v1, v2, pa); return; }
+    DS st = cur_ds();
+    raster(v0, v1, v2, pa, &st, g_vram, 1024, 0, 0, 1);
+    if (hs > 1) {
+        HOp *o = new_op(OP_TRI);
+        o->u.tri.v[0] = v0; o->u.tri.v[1] = v1; o->u.tri.v[2] = v2;
+        o->u.tri.pa = *pa;
+    }
+}
+
+/* native plot (2D primitives), mirrored as an hs x hs block into hires */
+static inline void plot(int x, int y, uint16_t c, int semi, int smode) {
+    gpu_clk_pending += semi ? 2 : 1;
+    DS st = cur_ds();
+    put(&st, &VRAM(x, y), c, semi, smode);
+    if (hs > 1) {
+        HOp *o = new_op(OP_BLOCK);
+        o->u.blk.x = (int16_t)x; o->u.blk.y = (int16_t)y; o->u.blk.c = c;
+        o->u.blk.semi = (uint8_t)semi; o->u.blk.smode = (uint8_t)smode;
+    }
+}
+
+/* direct (unrecorded) hires block write: only after hv_flush() */
+static void hv_block_set(int x, int y, uint16_t c) {
+    int X = (x & 1023) << hs_shift, Y = (y & 511) << hs_shift;
+    for (int j = 0; j < hs; j++) {
+        uint16_t *row = HVP(X, Y + j);
+        for (int i = 0; i < hs; i++) row[i] = c;
+    }
+}
+
+void gpu_set_scale(int s) {
+    if (g_gpu_hw) { hw_set_scale(s); g_gpu_scale = hw_scale(); return; }   /* 1..8 */
+    if (s != 1 && s != 2 && s != 4) s = s > 4 ? 4 : 1;
+    int sh = s == 4 ? 2 : (s == 2 ? 1 : 0);
+    if (s == hs && (hv || s == 1)) { g_gpu_scale = s; return; }
+    hv_flush();
+    free(hv);
+    hv = NULL;
+    hs = s; hs_shift = sh; hv_stride = 1024 << sh;
+    g_gpu_scale = s;
+    if (s > 1) {
+        if (!ops) ops = malloc(sizeof(HOp) * MAX_OPS);
+        workers_start();
+        hv = malloc((size_t)hv_stride * (512 << sh) * 2);
+        for (int y = 0; y < 512; y++)
+            for (int x = 0; x < 1024; x++) hv_block_set(x, y, VRAM(x, y));
+    }
+}
+
+/* Display source: hires buffer when active (flushed), else native VRAM. */
+const uint16_t *gpu_display_buffer(int *scale, int *stride) {
+    if (hs > 1) { hv_flush(); *scale = hs; *stride = hv_stride; return hv; }
+    *scale = 1; *stride = 1024; return g_vram;
+}
+
+static void cmd_polygon(void) {
+    uint32_t op = cmd[0] >> 24;
+    int shaded = (op >> 4) & 1, quad = (op >> 3) & 1, textured = (op >> 2) & 1, semi = (op >> 1) & 1, raw = op & 1;
+    int nv = quad ? 4 : 3;
+    Vtx v[4];
+    PolyAttr pa = { shaded, textured, semi, raw && textured, tp_x, tp_y, tex_depth, semi_mode, 0, 0 };
+    int i = 0;
+    for (int k = 0; k < nv; k++) {
+        uint32_t col = (k == 0 || !shaded) ? cmd[0] : cmd[i];
+        if (k > 0 && shaded) i++;
+        if (k == 0) i = 1;
+        uint32_t xy = cmd[i++];
+        v[k].r = col & 0xFF; v[k].g = (col >> 8) & 0xFF; v[k].b = (col >> 16) & 0xFF;
+        v[k].x = sext11(xy) + off_x;
+        v[k].y = sext11(xy >> 16) + off_y;
+        if (textured) {
+            uint32_t uv = cmd[i++];
+            v[k].u = uv & 0xFF; v[k].v = (uv >> 8) & 0xFF;
+            if (k == 0) { pa.clut_x = ((uv >> 16) & 0x3F) * 16; pa.clut_y = (uv >> 22) & 0x1FF; }
+            if (k == 1) {
+                uint32_t tp = uv >> 16;
+                pa.tpx = (tp & 15) * 64; pa.tpy = ((tp >> 4) & 1) * 256;
+                pa.smode = (tp >> 5) & 3; pa.depth = (tp >> 7) & 3;
+                /* polygon tpage also updates the global draw mode */
+                tp_x = pa.tpx; tp_y = pa.tpy; semi_mode = pa.smode; tex_depth = pa.depth;
+                tex_disable = (tp >> 11) & 1;
+            }
+        } else {
+            v[k].u = v[k].v = 0;
+        }
+    }
+    if (pa.depth == 3) pa.depth = 2;
+    if (raw && textured) { for (int k = 0; k < nv; k++) v[k].r = v[k].g = v[k].b = 128; }
+    {   /* PSX_TRACE_SPIKES=1: log polygons with a very long edge (debugging) */
+        static int on = -1, n;
+        if (on < 0) { const char *e = getenv("PSX_TRACE_SPIKES"); on = e && *e == '1'; }
+        if (on && n < 400) {
+            int mx = 0;
+            for (int a = 0; a < nv; a++) for (int b = 0; b < nv; b++) {
+                int d = abs(v[a].x - v[b].x) + abs(v[a].y - v[b].y);
+                if (d > mx) mx = d;
+            }
+            if (mx > 300) {
+                extern uint32_t g_gpu_packet_addr;
+                n++;
+                LOG("spike: op %02X pkt %08X  (%d,%d) (%d,%d) (%d,%d) (%d,%d) off (%d,%d)", cmd[0] >> 24, g_gpu_packet_addr,
+                    v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y, nv > 3 ? v[3].x : 0, nv > 3 ? v[3].y : 0, off_x, off_y);
+            }
+        }
+    }
+    draw_triangle(v[0], v[1], v[2], &pa);
+    if (quad) draw_triangle(v[1], v[2], v[3], &pa);
+}
+
+/* --------------------------------------------------------------- lines */
+static void hw_line(Vtx a, Vtx b, int shaded, int semi) {
+    /* one pixel wide quad along the major axis, covering both end points */
+    if (!shaded) { b.r = a.r; b.g = a.g; b.b = a.b; }
+    uint32_t misc = hw_misc(0, 0, dither && shaded, semi, semi_mode);
+    HwPrim p = hw_prim(0, semi, semi_mode, 0, 0, 0, 0, 0);
+    int dx = b.x - a.x, dy = b.y - a.y;
+    HwVert q[6];
+    if (abs(dx) >= abs(dy)) {
+        if (dx < 0) { Vtx t = a; a = b; b = t; }
+        float x0 = (float)a.x, x1 = (float)b.x + 1;
+        q[0] = hw_vert(x0, (float)a.y, a.r, a.g, a.b, 0, 0, 0, misc);
+        q[1] = hw_vert(x1, (float)b.y, b.r, b.g, b.b, 0, 0, 0, misc);
+        q[2] = hw_vert(x0, (float)a.y + 1, a.r, a.g, a.b, 0, 0, 0, misc);
+        q[3] = q[1];
+        q[4] = hw_vert(x1, (float)b.y + 1, b.r, b.g, b.b, 0, 0, 0, misc);
+        q[5] = q[2];
+    } else {
+        if (dy < 0) { Vtx t = a; a = b; b = t; }
+        float y0 = (float)a.y, y1 = (float)b.y + 1;
+        q[0] = hw_vert((float)a.x, y0, a.r, a.g, a.b, 0, 0, 0, misc);
+        q[1] = hw_vert((float)a.x + 1, y0, a.r, a.g, a.b, 0, 0, 0, misc);
+        q[2] = hw_vert((float)b.x, y1, b.r, b.g, b.b, 0, 0, 0, misc);
+        q[3] = q[1];
+        q[4] = hw_vert((float)b.x + 1, y1, b.r, b.g, b.b, 0, 0, 0, misc);
+        q[5] = q[2];
+    }
+    hw_tris(q, 6, &p);
+    hw_clock((abs(dx) > abs(dy) ? abs(dx) : abs(dy)) + 1, 0, semi);
+}
+
+static void draw_line(Vtx a, Vtx b, int shaded, int semi) {
+    int dx = b.x - a.x, dy = b.y - a.y;
+    if (abs(dx) >= 1024 || abs(dy) >= 512) return;
+    if (g_gpu_hw) { hw_line(a, b, shaded, semi); return; }
+    int steps = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    for (int i = 0; i <= steps; i++) {
+        int x = steps ? a.x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a.x;
+        int y = steps ? a.y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a.y;
+        if (x < da_x1 || x > da_x2 || y < da_y1 || y > da_y2) continue;
+        int r = a.r, g = a.g, bl = a.b;
+        if (shaded && steps) {
+            r = a.r + (b.r - a.r) * i / steps;
+            g = a.g + (b.g - a.g) * i / steps;
+            bl = a.b + (b.b - a.b) * i / steps;
+        }
+        plot(x, y, shade(r, g, bl, x, y, dither && shaded), semi, semi_mode);
+    }
+}
+
+static Vtx line_prev;
+static int line_shaded, line_semi, line_have_color;
+static uint32_t line_color;
+
+static void line_vertex(uint32_t col, uint32_t xy, int first) {
+    Vtx v;
+    v.r = col & 0xFF; v.g = (col >> 8) & 0xFF; v.b = (col >> 16) & 0xFF;
+    v.x = sext11(xy) + off_x; v.y = sext11(xy >> 16) + off_y;
+    v.u = v.v = 0;
+    if (!first) draw_line(line_prev, v, line_shaded, line_semi);
+    line_prev = v;
+}
+
+/* ---------------------------------------------------------- rectangles */
+static void cmd_rect(void) {
+    uint32_t op = cmd[0] >> 24;
+    int size = (op >> 3) & 3, textured = (op >> 2) & 1, semi = (op >> 1) & 1, raw = op & 1;
+    int i = 1;
+    uint32_t xy = cmd[i++];
+    int x0 = sext11(xy) + off_x, y0 = sext11(xy >> 16) + off_y;
+    int u0 = 0, v0 = 0, clx = 0, cly = 0;
+    if (textured) {
+        uint32_t uv = cmd[i++];
+        u0 = uv & 0xFF; v0 = (uv >> 8) & 0xFF;
+        clx = ((uv >> 16) & 0x3F) * 16; cly = (uv >> 22) & 0x1FF;
+    }
+    int w, h;
+    switch (size) {
+    case 0: { uint32_t wh = cmd[i++]; w = wh & 0x3FF; h = (wh >> 16) & 0x1FF; break; }
+    case 1: w = h = 1; break;
+    case 2: w = h = 8; break;
+    default: w = h = 16; break;
+    }
+    int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
+    int depth = tex_depth == 3 ? 2 : tex_depth;
+    if (g_gpu_hw) {
+        /* texel = floor(uv) at pixel centres: u0 at the left edge, or u0 + 1
+         * counting down when flipped */
+        float u0f = rect_flip_x ? (float)(u0 + 1) : (float)u0, u1f = rect_flip_x ? (float)(u0 + 1 - w) : (float)(u0 + w);
+        float v0f = rect_flip_y ? (float)(v0 + 1) : (float)v0, v1f = rect_flip_y ? (float)(v0 + 1 - h) : (float)(v0 + h);
+        uint32_t tex = textured ? hw_tex(tp_x, tp_y, depth, clx, cly) : 0;
+        uint32_t misc = hw_misc(textured, raw, 0, semi, semi_mode);
+        HwPrim p = hw_prim(textured, semi, semi_mode, tp_x, tp_y, depth, clx, cly);
+        if (raw && textured) r = g = b = 128;
+        hw_quad((float)x0, (float)y0, (float)(x0 + w), (float)(y0 + h), r, g, b, u0f, v0f, u1f, v1f, tex, misc, &p);
+        { int cx1 = x0 > da_x1 ? x0 : da_x1, cx2 = x0 + w - 1 < da_x2 ? x0 + w - 1 : da_x2;
+          int cy1 = y0 > da_y1 ? y0 : da_y1, cy2 = y0 + h - 1 < da_y2 ? y0 + h - 1 : da_y2;
+          if (cx2 >= cx1 && cy2 >= cy1) hw_clock((int64_t)(cx2 - cx1 + 1) * (cy2 - cy1 + 1), textured, semi); }
+        return;
+    }
+    uint16_t flat = shade(r, g, b, 0, 0, 0);
+    for (int y = 0; y < h; y++) {
+        int py = y0 + y;
+        if (py < da_y1 || py > da_y2) continue;
+        for (int x = 0; x < w; x++) {
+            int px = x0 + x;
+            if (px < da_x1 || px > da_x2) continue;
+            if (textured) {
+                int u = rect_flip_x ? (u0 - x) : (u0 + x);
+                int v = rect_flip_y ? (v0 - y) : (v0 + y);
+                DS st = cur_ds();
+                uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, clx, cly);
+                gpu_clk_pending += 1;
+                if (!t) continue;
+                uint16_t c = raw ? t : modulate(t, r, g, b, px, py, 0);
+                plot(px, py, c, semi && (t & 0x8000), semi_mode);
+            } else {
+                plot(px, py, flat, semi, semi_mode);
+            }
+        }
+    }
+}
+
+/* ---------------------------------------------------------- VRAM ops */
+static void cmd_fill(void) {
+    uint32_t c = cmd[0];
+    uint16_t col = (uint16_t)(((c >> 3) & 31) | (((c >> 11) & 31) << 5) | (((c >> 19) & 31) << 10));
+    int x = cmd[1] & 0x3F0, y = (cmd[1] >> 16) & 0x1FF;
+    int w = ((cmd[2] & 0x3FF) + 15) & ~15, h = (cmd[2] >> 16) & 0x1FF;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) VRAM(x + i, y + j) = col;
+    if (g_gpu_hw) hw_fill(x, y, w, h, col);
+    if (hs > 1) {
+        HOp *o = new_op(OP_FILL);
+        o->u.fill.x = (int16_t)x; o->u.fill.y = (int16_t)y; o->u.fill.w = (int16_t)w; o->u.fill.h = (int16_t)h; o->u.fill.c = col;
+    }
+    gpu_clk_pending += (uint64_t)w * h / 2;
+}
+
+static void cmd_copy(void) {
+    int sx = cmd[1] & 0x3FF, sy = (cmd[1] >> 16) & 0x1FF;
+    int dx = cmd[2] & 0x3FF, dy = (cmd[2] >> 16) & 0x1FF;
+    int w = cmd[3] & 0x3FF, h = (cmd[3] >> 16) & 0x1FF;
+    if (!w) w = 0x400;
+    if (!h) h = 0x200;
+    if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h); gpu_clk_pending += (uint64_t)w * h * 2; return; }
+    static uint16_t line[1024];
+    for (int j = 0; j < h; j++) {
+        for (int i = 0; i < w; i++) line[i] = VRAM(sx + i, sy + j);
+        for (int i = 0; i < w; i++) {
+            uint16_t *p = &VRAM(dx + i, dy + j);
+            if (mask_check && (*p & 0x8000)) continue;
+            *p = line[i] | (mask_set ? 0x8000 : 0);
+        }
+    }
+    if (hs > 1) {
+        hv_flush();
+        /* copy the high-resolution pixels too, so copied 3D stays sharp */
+        int W = w << hs_shift;
+        uint16_t *tmp = malloc((size_t)W * 2);
+        for (int j = 0; j < (h << hs_shift); j++) {
+            int SY = (sy << hs_shift) + j, DY = (dy << hs_shift) + j;
+            for (int i = 0; i < W; i++) tmp[i] = *HVP((sx << hs_shift) + i, SY);
+            for (int i = 0; i < W; i++) {
+                uint16_t *p = HVP((dx << hs_shift) + i, DY);
+                if (mask_check && (*p & 0x8000)) continue;
+                *p = tmp[i] | (mask_set ? 0x8000 : 0);
+            }
+        }
+        free(tmp);
+    }
+}
+
+static void xfer_pixel(uint16_t px) {
+    uint16_t *p = &VRAM(xfer_x + xfer_cx, xfer_y + xfer_cy);
+    if (!(mask_check && (*p & 0x8000))) {
+        *p = px | (mask_set ? 0x8000 : 0);
+        if (hs > 1) hv_block_set(xfer_x + xfer_cx, xfer_y + xfer_cy, *p);
+    }
+    if (++xfer_cx >= xfer_w) {
+        xfer_cx = 0;
+        if (++xfer_cy >= xfer_h) {
+            xfer_active = 0;
+            if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set);
+        }
+    }
+}
+
+/* ------------------------------------------------------------ GP0 */
+static int cmd_words(uint32_t op) {
+    if (op >= 0x20 && op < 0x40) {
+        int shaded = (op >> 4) & 1, quad = (op >> 3) & 1, tex = (op >> 2) & 1;
+        int nv = quad ? 4 : 3;
+        return 1 + nv * (1 + tex) + (shaded ? nv - 1 : 0);
+    }
+    if (op >= 0x40 && op < 0x60) {
+        if (op & 0x08) return -1;  /* polyline */
+        return (op & 0x10) ? 4 : 3;
+    }
+    if (op >= 0x60 && op < 0x80) {
+        int size = (op >> 3) & 3, tex = (op >> 2) & 1;
+        return 2 + tex + (size == 0);
+    }
+    if (op >= 0x80 && op < 0xA0) return 4;
+    if (op >= 0xA0 && op < 0xE0) return 3;
+    if (op == 0x02) return 3;
+    return 1;
+}
+
+static void exec_cmd(void) {
+    uint32_t op = cmd[0] >> 24;
+    if (op >= 0x20 && op < 0x40) { cmd_polygon(); return; }
+    if (op >= 0x40 && op < 0x60) {
+        line_shaded = (op >> 4) & 1; line_semi = (op >> 1) & 1;
+        if (line_shaded) { line_vertex(cmd[0], cmd[1], 1); line_vertex(cmd[2], cmd[3], 0); }
+        else { line_vertex(cmd[0], cmd[1], 1); line_vertex(cmd[0], cmd[2], 0); }
+        return;
+    }
+    if (op >= 0x60 && op < 0x80) { cmd_rect(); return; }
+    if (op >= 0x80 && op < 0xA0) { cmd_copy(); return; }
+    if (op >= 0xA0 && op < 0xC0) {
+        xfer_x = cmd[1] & 0x3FF; xfer_y = (cmd[1] >> 16) & 0x1FF;
+        xfer_w = ((cmd[2] & 0xFFFF) - 1) & 0x3FF; xfer_w++;
+        xfer_h = (((cmd[2] >> 16) & 0xFFFF) - 1) & 0x1FF; xfer_h++;
+        xfer_cx = xfer_cy = 0;
+        xfer_active = 1;
+        LOGN(3, "GPU upload %d,%d %dx%d", xfer_x, xfer_y, xfer_w, xfer_h);
+        hv_flush();
+        return;
+    }
+    if (op >= 0xC0 && op < 0xE0) {
+        rd_x = cmd[1] & 0x3FF; rd_y = (cmd[1] >> 16) & 0x1FF;
+        rd_w = ((cmd[2] & 0xFFFF) - 1) & 0x3FF; rd_w++;
+        rd_h = (((cmd[2] >> 16) & 0xFFFF) - 1) & 0x1FF; rd_h++;
+        rd_cx = rd_cy = 0;
+        rd_active = 1;
+        if (g_gpu_hw) hw_readback(rd_x, rd_y, rd_w, rd_h);
+        return;
+    }
+    switch (op) {
+    case 0x02: cmd_fill(); break;
+    case 0x1F: irq_flag = 1; irq_raise(IRQ_GPU); break;
+    case 0xE1: {
+        uint32_t v = cmd[0];
+        e1_raw = v;
+        tp_x = (v & 15) * 64; tp_y = ((v >> 4) & 1) * 256;
+        semi_mode = (v >> 5) & 3; tex_depth = (v >> 7) & 3;
+        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_disable = (v >> 11) & 1;
+        rect_flip_x = (v >> 12) & 1; rect_flip_y = (v >> 13) & 1;
+        break;
+    }
+    case 0xE2: {
+        uint32_t v = cmd[0];
+        tw_mask_x = v & 31; tw_mask_y = (v >> 5) & 31; tw_off_x = (v >> 10) & 31; tw_off_y = (v >> 15) & 31;
+        break;
+    }
+    case 0xE3: da_x1 = cmd[0] & 0x3FF; da_y1 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE4: da_x2 = cmd[0] & 0x3FF; da_y2 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE5: off_x = sext11(cmd[0]); off_y = sext11(cmd[0] >> 11); break;
+    case 0xE6: mask_set = cmd[0] & 1; mask_check = (cmd[0] >> 1) & 1; break;
+    default: break;
+    }
+}
+
+void gpu_gp0(uint32_t v) {
+    if (xfer_active) {
+        xfer_pixel((uint16_t)v);
+        if (xfer_active) xfer_pixel((uint16_t)(v >> 16));
+        return;
+    }
+    if (poly_line_mode) {
+        if ((v & 0xF000F000u) == 0x50005000u && cmd_len > 0) { poly_line_mode = 0; cmd_len = 0; return; }
+        if (line_shaded) {
+            if (!line_have_color) { line_color = v; line_have_color = 1; return; }
+            line_vertex(line_color, v, 0);
+            line_have_color = 0;
+        } else {
+            line_vertex(line_color, v, 0);
+        }
+        cmd_len++;
+        return;
+    }
+    if (cmd_len == 0) {
+        uint32_t op = v >> 24;
+        cmd_need = cmd_words(op);
+        if (cmd_need < 0) {
+            /* polyline: first color + vertex, then stream */
+            cmd[0] = v;
+            cmd_len = 1;
+            cmd_need = 2;
+            line_shaded = (op >> 4) & 1; line_semi = (op >> 1) & 1;
+            line_color = v;
+            return;
+        }
+    }
+    cmd[cmd_len++] = v;
+    if (cmd_len >= cmd_need) {
+        gpu_clk_pending += 16;
+        uint32_t op = cmd[0] >> 24;
+        if (op >= 0x48 && op < 0x60 && (op & 0x08)) {
+            line_vertex(cmd[0], cmd[1], 1);
+            poly_line_mode = 1;
+            line_have_color = 0;
+            cmd_len = 0;
+            return;
+        }
+        exec_cmd();
+        cmd_len = 0;
+        if (gpu_clk_pending > 400000)   /* > ~7 ms of drawing in one command */
+            LOGN(2, "GPU long command %08X %08X %08X %08X: %llu GPU clocks", cmd[0], cmd[1], cmd[2], cmd[3],
+                 (unsigned long long)gpu_clk_pending);
+        gpu_account();
+    }
+}
+
+/* ------------------------------------------------------------ GP1 */
+void gpu_gp1(uint32_t v) {
+    uint32_t op = (v >> 24) & 0x3F;
+    switch (op) {
+    case 0x00:
+        cmd_len = 0; xfer_active = 0; rd_active = 0; poly_line_mode = 0;
+        disp_disabled = 1; dma_dir = 0; irq_flag = 0;
+        disp_x = disp_y = 0; disp_mode = 0;
+        h_range1 = 0x200; h_range2 = 0xC00; v_range1 = 0x10; v_range2 = 0x100;
+        tp_x = tp_y = semi_mode = tex_depth = dither = draw_to_disp = tex_disable = 0;
+        tw_mask_x = tw_mask_y = tw_off_x = tw_off_y = 0;
+        da_x1 = da_y1 = da_x2 = da_y2 = 0; off_x = off_y = 0; mask_set = mask_check = 0;
+        break;
+    case 0x01: cmd_len = 0; xfer_active = 0; poly_line_mode = 0; break;
+    case 0x02: irq_flag = 0; break;
+    case 0x03: disp_disabled = v & 1; break;
+    case 0x04: dma_dir = v & 3; break;
+    case 0x05: { extern int g_flips; int nx = v & 0x3FE, ny = (v >> 10) & 0x1FF; if (nx != disp_x || ny != disp_y) g_flips++; disp_x = nx; disp_y = ny; break; }
+    case 0x06: h_range1 = v & 0xFFF; h_range2 = (v >> 12) & 0xFFF; LOGN(3, "GPU h-range %X-%X", h_range1, h_range2); break;
+    case 0x07: v_range1 = v & 0x3FF; v_range2 = (v >> 10) & 0x3FF; break;
+    case 0x08: disp_mode = v & 0xFF; break;
+    case 0x10:
+        switch (v & 7) {
+        case 2: gpuread_latch = (tw_mask_x) | (tw_mask_y << 5) | (tw_off_x << 10) | (tw_off_y << 15); break;
+        case 3: gpuread_latch = da_x1 | (da_y1 << 10); break;
+        case 4: gpuread_latch = da_x2 | (da_y2 << 10); break;
+        case 5: gpuread_latch = (off_x & 0x7FF) | ((off_y & 0x7FF) << 11); break;
+        case 7: gpuread_latch = 2; break;
+        }
+        break;
+    }
+}
+
+uint32_t gpu_read(void) {
+    if (rd_active) {
+        uint32_t v = 0;
+        for (int k = 0; k < 2; k++) {
+            v |= (uint32_t)VRAM(rd_x + rd_cx, rd_y + rd_cy) << (16 * k);
+            if (++rd_cx >= rd_w) { rd_cx = 0; if (++rd_cy >= rd_h) { rd_active = 0; break; } }
+        }
+        gpuread_latch = v;
+    }
+    return gpuread_latch;
+}
+
+uint32_t gpu_stat(void) {
+    uint32_t s = 0;
+    s |= (tp_x / 64) | ((tp_y / 256) << 4) | (semi_mode << 5) | (tex_depth << 7);
+    s |= dither << 9 | draw_to_disp << 10 | mask_set << 11 | mask_check << 12;
+    int interlace = (disp_mode >> 5) & 1;
+    s |= (uint32_t)(interlace ? field : 0) << 13;
+    s |= (uint32_t)tex_disable << 15;
+    s |= (uint32_t)((disp_mode >> 6) & 1) << 16;
+    s |= (uint32_t)(disp_mode & 3) << 17;
+    s |= (uint32_t)((disp_mode >> 2) & 1) << 19;
+    s |= (uint32_t)((disp_mode >> 3) & 1) << 20;
+    s |= (uint32_t)((disp_mode >> 4) & 1) << 21;
+    s |= (uint32_t)interlace << 22;
+    s |= (uint32_t)disp_disabled << 23;
+    s |= (uint32_t)irq_flag << 24;
+    { extern int g_gpu_dma_looping;   /* an endless DMA list keeps the GPU busy */
+      if (g_cpu.cyc >= g_gpu_busy_until && !g_gpu_dma_looping) s |= 1u << 26; }
+    s |= (uint32_t)(rd_active ? 1 : 0) << 27;
+    s |= 1u << 28;
+    s |= (uint32_t)dma_dir << 29;
+    switch (dma_dir) {
+    case 1: case 2: s |= 1u << 25; break;
+    case 3: if (rd_active) s |= 1u << 25; break;
+    }
+    int line = video_line();
+    if (interlace) s |= (uint32_t)field << 31;
+    else s |= (uint32_t)(line & 1) << 31;
+    return s;
+}
+
+void gpu_vblank(void) {
+    field ^= 1;
+}
+
+void gpu_get_display(GpuDisplay *d) {
+    static const int hres[4] = { 256, 320, 512, 640 };
+    int w = (disp_mode & 0x40) ? 368 : hres[disp_mode & 3];
+    int interlace = (disp_mode >> 5) & 1, vres = (disp_mode >> 2) & 1;
+    int h = v_range2 - v_range1;
+    if (h <= 0 || h > 288) h = (disp_mode & 8) ? 256 : 240;
+    if (vres && interlace) h *= 2;
+    d->x = disp_x; d->y = disp_y; d->w = w; d->h = h;
+    d->depth24 = (disp_mode >> 4) & 1;
+    d->enabled = !disp_disabled;
+    d->interlace = interlace;
+}
+
+void gpu_init(void) {
+    memset(g_vram, 0, sizeof g_vram);
+    gpu_set_scale(g_gpu_scale);
+    gpu_gp1(0);
+}

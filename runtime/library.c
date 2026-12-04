@@ -1,0 +1,478 @@
+/* Game library: find the user's disc images, identify them, let the user
+ * pick one. Any PlayStation disc can be played; nothing about a game is built
+ * into the exe.
+ *
+ * Folders searched: [library] folders in pcx.ini (';'-separated,
+ * default: none) and <exe dir>\games, each with one level of
+ * subfolders, plus discs remembered from earlier runs. A disc is identified by
+ * its boot executable (path from SYSTEM.CNF, SHA-1 of the file); the serial
+ * comes from the boot file name (SCES_021.04 -> SCES-02104). An optional
+ * profile (profiles\*.ini, matched by SHA-1) adds title and hints.
+ * Identification results are cached per image path, size and modification
+ * time.
+ *
+ * Identification goes through a per-platform hook (only PS1 so far), so other
+ * platforms can share the library and the picker later. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+#include "psx.h"
+
+#pragma comment(lib, "bcrypt.lib")
+
+static GameInfo g_running;
+GameInfo *g_game;
+
+#define MAX_DISCS 256
+typedef struct Disc {
+    char path[MAX_PATH];
+    GameInfo info;
+} Disc;
+static Disc discs[MAX_DISCS];
+static int ndiscs;
+
+/* ----------------------------------------------------------- profiles */
+#define MAX_PROFILES 256
+typedef struct Profile { char id[64], title[128], release[128], sha1[41]; int need_sbi; } Profile;
+static Profile profiles[MAX_PROFILES];
+static int nprofiles;
+
+static void load_profiles(void) {
+    /* profiles compiled into the exe; *.ini files in profiles\ next to the
+     * exe (optional, for testing) come first and so take precedence */
+    char pat[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\profiles\\*.ini", host_exe_dir());
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (nprofiles >= MAX_PROFILES) break;
+        char f[MAX_PATH], buf[32];
+        snprintf(f, sizeof f, "%s\\profiles\\%s", host_exe_dir(), fd.cFileName);
+        Profile *p = &profiles[nprofiles];
+        GetPrivateProfileStringA("game", "exe_sha1", "", p->sha1, sizeof p->sha1, f);
+        if (!p->sha1[0]) continue;
+        GetPrivateProfileStringA("game", "id", "", p->id, sizeof p->id, f);
+        GetPrivateProfileStringA("game", "title", "", p->title, sizeof p->title, f);
+        GetPrivateProfileStringA("game", "release", "", p->release, sizeof p->release, f);
+        GetPrivateProfileStringA("game", "require_sbi", "no", buf, sizeof buf, f);
+        p->need_sbi = !_stricmp(buf, "yes") || !strcmp(buf, "1") || !_stricmp(buf, "true");
+        nprofiles++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static void use_profile(GameInfo *g, const char *id, const char *title, const char *release, int need_sbi) {
+    snprintf(g->profile_id, sizeof g->profile_id, "%s", id);
+    snprintf(g->title, sizeof g->title, "%s", title[0] ? title : g->serial);
+    snprintf(g->release, sizeof g->release, "%s", release);
+    g->need_sbi = need_sbi;
+}
+
+static void apply_profile(GameInfo *g, const char *image) {
+    for (int i = 0; i < nprofiles; i++)                         /* profiles\*.ini override */
+        if (!_stricmp(profiles[i].sha1, g->sha1)) {
+            use_profile(g, profiles[i].id, profiles[i].title, profiles[i].release, profiles[i].need_sbi);
+            return;
+        }
+    for (int i = 0; i < g_embedded_profile_count; i++) {         /* compiled into the exe */
+        const EmbeddedProfile *e = &g_embedded_profiles[i];
+        if (!_stricmp(e->sha1, g->sha1)) { use_profile(g, e->id, e->title, e->release, e->need_sbi); return; }
+    }
+    /* no profile: the image's file name is the best title we have */
+    const char *f = strrchr(image, '\\');
+    f = f ? f + 1 : image;
+    snprintf(g->title, sizeof g->title, "%s", f);
+    char *dot = strrchr(g->title, '.');
+    if (dot) *dot = 0;
+    snprintf(g->release, sizeof g->release, "%s", g->serial);
+}
+
+/* ----------------------------------------------------- PS1 disc reading */
+static int read_user(FILE *f, uint32_t lba, uint8_t *out) {
+    uint8_t raw[2352];
+    if (_fseeki64(f, (int64_t)lba * 2352, SEEK_SET) || fread(raw, 1, 2352, f) != 2352) return 0;
+    memcpy(out, raw + (raw[15] == 2 ? 24 : 16), 2048);
+    return 1;
+}
+
+/* find a file (path with \ separated folders) in the ISO9660 tree */
+static int iso_lookup(FILE *f, const char *path, uint32_t *lba, uint32_t *size) {
+    uint8_t s[2048];
+    if (!read_user(f, 16, s) || memcmp(s + 1, "CD001", 5)) return 0;
+    uint32_t dl, ds;
+    memcpy(&dl, s + 158, 4); memcpy(&ds, s + 166, 4);
+    char part[64];
+    while (*path) {
+        int n = 0;
+        while (*path && *path != '\\' && n < 63) part[n++] = *path++;
+        part[n] = 0;
+        if (*path == '\\') path++;
+        int found = 0;
+        for (uint32_t k = 0; k < (ds + 2047) / 2048 && !found; k++) {
+            if (!read_user(f, dl + k, s)) return 0;
+            for (int i = 0; i < 2048 && s[i];) {
+                int len = s[i], nl = s[i + 32];
+                char nm[64];
+                memcpy(nm, s + i + 33, nl < 63 ? nl : 63); nm[nl < 63 ? nl : 63] = 0;
+                char *semi = strchr(nm, ';'); if (semi) *semi = 0;
+                if (!_stricmp(nm, part)) {
+                    memcpy(&dl, s + i + 2, 4); memcpy(&ds, s + i + 10, 4);
+                    found = 1; break;
+                }
+                i += len;
+            }
+        }
+        if (!found) return 0;
+    }
+    *lba = dl; *size = ds;
+    return 1;
+}
+
+static uint8_t *iso_read(FILE *f, uint32_t lba, uint32_t size) {
+    uint8_t *b = malloc(size + 2048);
+    for (uint32_t k = 0; k * 2048 < size; k++)
+        if (!read_user(f, lba + k, b + k * 2048)) { free(b); return NULL; }
+    return b;
+}
+
+static void sha1_hex(const uint8_t *d, uint32_t n, char out[41]) {
+    BCRYPT_ALG_HANDLE alg;
+    uint8_t h[20] = { 0 };
+    out[0] = 0;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, 0)) return;
+    BCryptHash(alg, NULL, 0, (PUCHAR)d, n, h, 20);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    for (int i = 0; i < 20; i++) sprintf(out + i * 2, "%02x", h[i]);
+}
+
+/* the data track's file: first FILE of a cue sheet, or the image itself */
+static int data_file(const char *image, char *bin, int n) {
+    const char *ext = strrchr(image, '.');
+    if (!ext || _stricmp(ext, ".cue")) { snprintf(bin, n, "%s", image); return 1; }
+    FILE *c = fopen(image, "r");
+    char line[1024];
+    if (!c) return 0;
+    int ok = 0;
+    while (fgets(line, sizeof line, c)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *q1 = strchr(s, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+        if (!strncmp(s, "FILE", 4) && q1 && q2) {
+            *q2 = 0;
+            snprintf(bin, n, "%s", image);
+            char *sl = strrchr(bin, '\\');
+            snprintf(sl ? sl + 1 : bin, n - (sl ? (int)(sl + 1 - bin) : 0), "%s", q1 + 1);
+            ok = 1;
+            break;
+        }
+    }
+    fclose(c);
+    return ok;
+}
+
+/* SCES_021.04 -> SCES-02104; anything else -> its name without dots */
+static void make_serial(const char *boot, const char *sha1, char *out, int n) {
+    const char *b = strrchr(boot, '\\');
+    b = b ? b + 1 : boot;
+    char letters[16] = "", digits[16] = "";
+    int nl = 0, nd = 0;
+    for (const char *p = b; *p && nl < 15 && nd < 15; p++) {
+        if (isalpha((unsigned char)*p) && !nd) letters[nl++] = (char)toupper((unsigned char)*p);
+        else if (isdigit((unsigned char)*p)) digits[nd++] = *p;
+    }
+    letters[nl] = 0; digits[nd] = 0;
+    if (nl >= 3 && nd >= 4 && _stricmp(b, "PSX.EXE")) snprintf(out, n, "%s-%s", letters, digits);
+    else snprintf(out, n, "PSX-%.8s", sha1);          /* PSX.EXE and other unnamed boot files */
+}
+
+/* PS1 identification: boot path, SHA-1, serial, stack */
+static int identify_ps1(const char *image, GameInfo *g) {
+    char bin[MAX_PATH];
+    memset(g, 0, sizeof *g);
+    g->platform = PLATFORM_PS1;
+    if (!data_file(image, bin, sizeof bin)) return 0;
+    FILE *f = fopen(bin, "rb");
+    if (!f) return 0;
+    uint32_t lba, size;
+    int ok = 0;
+    if (iso_lookup(f, "SYSTEM.CNF", &lba, &size) && size < 4096) {
+        uint8_t *cnf = iso_read(f, lba, size);
+        if (cnf) {
+            cnf[size] = 0;
+            char *b = strstr((char *)cnf, "BOOT");
+            if (b) {
+                char *p = strchr(b, ':');                    /* cdrom:\DIR\NAME.EXE;1 */
+                p = p ? p + 1 : b + 4;
+                while (*p == '\\' || *p == ' ' || *p == '=') p++;
+                int n = 0;
+                while (p[n] && p[n] != ';' && p[n] != '\r' && p[n] != '\n' && p[n] != ' ' && n < (int)sizeof g->boot - 1) { g->boot[n] = p[n]; n++; }
+                g->boot[n] = 0;
+            }
+            char *st = strstr((char *)cnf, "STACK");
+            if (st && (st = strchr(st, '=')) != NULL) g->stack = (uint32_t)strtoul(st + 1, NULL, 16);
+            free(cnf);
+        }
+    } else if (iso_lookup(f, "PSX.EXE", &lba, &size)) {
+        strcpy(g->boot, "PSX.EXE");
+    }
+    uint32_t el, es;
+    if (g->boot[0] && iso_lookup(f, g->boot, &el, &es)) {
+        uint8_t *exe = iso_read(f, el, es);
+        if (exe) {
+            if (es >= 0x800 && !memcmp(exe, "PS-X EXE", 8)) {
+                sha1_hex(exe, es, g->sha1);
+                make_serial(g->boot, g->sha1, g->serial, sizeof g->serial);
+                ok = 1;
+            }
+            free(exe);
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+int library_read_boot(const char *image, uint8_t **out, uint32_t *size) {
+    char bin[MAX_PATH];
+    uint32_t lba;
+    *out = NULL;
+    if (!data_file(image, bin, sizeof bin)) return 0;
+    FILE *f = fopen(bin, "rb");
+    if (!f) return 0;
+    if (iso_lookup(f, g_game->boot, &lba, size)) *out = iso_read(f, lba, *size);
+    fclose(f);
+    return *out != NULL;
+}
+
+/* ---------------------------------------------------------- scanning */
+/* cached identification: [discs] path = size,mtime,serial,stack,sha1,boot */
+static int identify_cached(const char *path, GameInfo *g) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    char key[64], cached[512];
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return 0;
+    snprintf(key, sizeof key, "%lu,%lu", a.nFileSizeLow, a.ftLastWriteTime.dwLowDateTime);
+    GetPrivateProfileStringA("discs", path, "", cached, sizeof cached, host_ini_path());
+    size_t kl = strlen(key);
+    int ok = 0;
+    if (!strncmp(cached, key, kl) && cached[kl] == ',') {
+        memset(g, 0, sizeof *g);
+        g->platform = PLATFORM_PS1;
+        char *s = cached + kl + 1;
+        if (!strcmp(s, "-")) return 0;                  /* known: not a PlayStation disc */
+        unsigned st = 0;
+        if (sscanf(s, "%23[^,],%x,%40[^,],%95[^\n]", g->serial, &st, g->sha1, g->boot) == 4) { g->stack = st; ok = 1; }
+    }
+    if (!ok) {
+        ok = identify_ps1(path, g);
+        char val[512];
+        if (ok) snprintf(val, sizeof val, "%s,%s,%X,%s,%s", key, g->serial, g->stack, g->sha1, g->boot);
+        else snprintf(val, sizeof val, "%s,-", key);
+        WritePrivateProfileStringA("discs", path, val, host_ini_path());
+    }
+    if (ok) apply_profile(g, path);
+    return ok;
+}
+
+static int listed_by_cue(const char *bin) {
+    char dir[MAX_PATH], pat[MAX_PATH], other[MAX_PATH];
+    snprintf(dir, sizeof dir, "%s", bin);
+    char *sl = strrchr(dir, '\\');
+    if (!sl) return 0;
+    *sl = 0;
+    snprintf(pat, sizeof pat, "%s\\*.cue", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    do {
+        char cue[MAX_PATH], line[1024];
+        snprintf(cue, sizeof cue, "%s\\%s", dir, fd.cFileName);
+        FILE *c = fopen(cue, "r");
+        if (!c) continue;
+        while (!found && fgets(line, sizeof line, c)) {
+            char *q1 = strchr(line, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+            if (q1 && q2) { *q2 = 0; snprintf(other, sizeof other, "%s\\%s", dir, q1 + 1); if (!_stricmp(other, bin)) found = 1; }
+        }
+        fclose(c);
+    } while (!found && FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+static void add_disc(const char *path) {
+    if (ndiscs >= MAX_DISCS) return;
+    for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].path, path)) return;
+    Disc *d = &discs[ndiscs];
+    snprintf(d->path, sizeof d->path, "%s", path);
+    if (identify_cached(path, &d->info)) ndiscs++;   /* PlayStation discs only */
+}
+
+static void scan_dir(const char *dir, int depth) {
+    char pat[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        char full[MAX_PATH];
+        snprintf(full, sizeof full, "%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth > 0) scan_dir(full, depth - 1);
+            continue;
+        }
+        const char *ext = strrchr(fd.cFileName, '.');
+        if (!ext) continue;
+        if (!_stricmp(ext, ".cue") || (!_stricmp(ext, ".bin") && !listed_by_cue(full))) add_disc(full);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static void scan_library(void) {
+    char folders[2048], gdir[MAX_PATH], sections[8192];
+    /* games\<platform>\ next to the exe; the folder decides the platform
+     * (games\ps1 for now, games\ps2 is reserved for later) */
+    snprintf(gdir, sizeof gdir, "%s\\games\\ps1", host_exe_dir());
+    scan_dir(gdir, 2);
+    /* optional extra folders, [library] folders = a;b;c */
+    GetPrivateProfileStringA("library", "folders", "", folders, sizeof folders, host_ini_path());
+    for (char *tok = strtok(folders, ";"); tok; tok = strtok(NULL, ";")) {
+        while (*tok == ' ') tok++;
+        if (*tok) scan_dir(tok, 2);
+    }
+    /* discs remembered from earlier runs or builds ([game.<x>] disc) */
+    GetPrivateProfileSectionNamesA(sections, sizeof sections, host_ini_path());
+    for (char *s = sections; *s; s += strlen(s) + 1) {
+        if (_strnicmp(s, "game.", 5)) continue;
+        char p[MAX_PATH];
+        GetPrivateProfileStringA(s, "disc", "", p, sizeof p, host_ini_path());
+        if (p[0] && GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) add_disc(p);
+    }
+}
+
+/* ------------------------------------------------------------ picker */
+static int pick_result = -1;
+static HWND pick_list;
+static int pick_map[MAX_DISCS];
+
+static void pick_start(HWND w) {
+    int sel = (int)SendMessageA(pick_list, LB_GETCURSEL, 0, 0);
+    if (sel < 0) return;
+    pick_result = pick_map[sel];
+    DestroyWindow(w);
+}
+
+static LRESULT CALLBACK pick_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == 1 && HIWORD(wp) == LBN_DBLCLK) pick_start(w);
+        if (LOWORD(wp) == 2) pick_start(w);
+        return 0;
+    case WM_CLOSE: DestroyWindow(w); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcA(w, m, wp, lp);
+}
+
+static int cmp_disc(const void *a, const void *b) {
+    return _stricmp(discs[*(const int *)a].info.title, discs[*(const int *)b].info.title);
+}
+
+static int picker(int preselect) {
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = pick_proc; wc.hInstance = GetModuleHandleA(NULL);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = "PCXPicker";
+    RegisterClassA(&wc);
+    DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX) | WS_VISIBLE;
+    RECT r = { 0, 0, 560, 340 };
+    AdjustWindowRect(&r, style, FALSE);
+    HWND w = CreateWindowA("PCXPicker", "PCX - choose a game", style,
+                           CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    pick_list = CreateWindowA("LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                              10, 10, 540, 280, w, (HMENU)1, wc.hInstance, NULL);
+    HWND btn = CreateWindowA("BUTTON", "Play", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 450, 300, 100, 28, w, (HMENU)2, wc.hInstance, NULL);
+    SendMessageA(pick_list, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageA(btn, WM_SETFONT, (WPARAM)font, TRUE);
+    int order[MAX_DISCS], sel = 0;
+    for (int i = 0; i < ndiscs; i++) order[i] = i;
+    qsort(order, ndiscs, sizeof order[0], cmp_disc);
+    for (int k = 0; k < ndiscs; k++) {
+        const GameInfo *g = &discs[order[k]].info;
+        char text[512];
+        if (g->release[0] && strcmp(g->release, g->serial)) snprintf(text, sizeof text, "%s  -  %s", g->title, g->release);
+        else snprintf(text, sizeof text, "%s  -  %s", g->title, g->serial);
+        SendMessageA(pick_list, LB_ADDSTRING, 0, (LPARAM)text);
+        if (order[k] == preselect) sel = k;
+        pick_map[k] = order[k];
+    }
+    SendMessageA(pick_list, LB_SETCURSEL, sel, 0);
+    SetFocus(pick_list);
+    MSG msg;
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) { pick_start(w); continue; }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { DestroyWindow(w); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    return pick_result;
+}
+
+/* ------------------------------------------------------------- choose */
+static int use(int i, char *disc_out, int n) {
+    g_running = discs[i].info;
+    g_game = &g_running;
+    snprintf(disc_out, n, "%s", discs[i].path);
+    char sec[96];
+    snprintf(sec, sizeof sec, "game.%s", g_game->serial);
+    WritePrivateProfileStringA(sec, "disc", disc_out, host_ini_path());
+    WritePrivateProfileStringA("library", "last", g_game->serial, host_ini_path());
+    return 1;
+}
+
+int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n) {
+    load_profiles();
+    if (disc_arg) {                                   /* a disc on the command line */
+        char full[MAX_PATH];
+        GetFullPathNameA(disc_arg, sizeof full, full, NULL);
+        add_disc(full);
+        for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].path, full)) return use(i, disc_out, n);
+        char msg[512];
+        snprintf(msg, sizeof msg, "%s\n\nis not a PlayStation disc image this program can read (.cue/.bin, raw 2352-byte sectors).", full);
+        MessageBoxA(NULL, msg, "PCX", MB_ICONERROR);
+        return 0;
+    }
+    scan_library();
+    if (game_arg) {                                   /* --game <serial or profile id> */
+        for (int i = 0; i < ndiscs; i++)
+            if (!_stricmp(discs[i].info.serial, game_arg) || (discs[i].info.profile_id[0] && !_stricmp(discs[i].info.profile_id, game_arg)))
+                return use(i, disc_out, n);
+        char msg[256];
+        snprintf(msg, sizeof msg, "No disc image for \"%s\" was found in the library folders.", game_arg);
+        MessageBoxA(NULL, msg, "PCX", MB_ICONERROR);
+        return 0;
+    }
+    if (ndiscs == 0) {
+        char msg[1600];
+        snprintf(msg, sizeof msg,
+                 "No PlayStation disc image was found.\n\n"
+                 "Put your disc images (.cue + .bin, and the .sbi for discs that need one) in\n  %s\\games\\ps1\\\n"
+                 "one folder per game, e.g. games\\ps1\\Tekken 3\\. Other folders can be added\n"
+                 "under [library] folders in pcx.ini.",
+                 host_exe_dir());
+        MessageBoxA(NULL, msg, "PCX", MB_ICONINFORMATION);
+        return 0;
+    }
+    if (ndiscs == 1) return use(0, disc_out, n);
+    char last[64];
+    int pre = 0;
+    GetPrivateProfileStringA("library", "last", "", last, sizeof last, host_ini_path());
+    for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].info.serial, last)) pre = i;
+    int i = picker(pre);
+    return i >= 0 ? use(i, disc_out, n) : 0;
+}

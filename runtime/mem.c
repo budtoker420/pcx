@@ -1,0 +1,323 @@
+/* Memory bus: RAM, scratchpad, I/O register dispatch and the DMA controller. */
+#include "psx.h"
+
+uint8_t g_ram[0x200000];
+uint8_t g_scratch[0x400];
+int g_cache_isolated;
+
+static uint32_t memctrl[0x40 / 4];
+static uint32_t ram_size_reg = 0x00000B88;
+static uint32_t cache_ctrl;
+
+/* ------------------------------------------------------------------ DMA */
+static uint32_t dma_madr[7], dma_bcr[7], dma_chcr[7];
+static uint32_t dma_dpcr = 0x07654321, dma_dicr;
+static uint64_t dma_done_at[7];
+
+static void dicr_update_master(void) {
+    uint32_t old = dma_dicr & 0x80000000u;
+    int force = (dma_dicr >> 15) & 1;
+    int en = (dma_dicr >> 23) & 1;
+    uint32_t flags = (dma_dicr >> 24) & 0x7F, masks = (dma_dicr >> 16) & 0x7F;
+    uint32_t m = (force || (en && (flags & masks))) ? 0x80000000u : 0;
+    dma_dicr = (dma_dicr & 0x7FFFFFFFu) | m;
+    if (m && !old) irq_raise(IRQ_DMA);
+}
+
+static void dma_complete(int ch) {
+    LOGN(3, "DMA%d done (DICR %08X)", ch, dma_dicr);
+    dma_chcr[ch] &= ~0x11000000u;
+    if (dma_dicr & (1u << (16 + ch))) dma_dicr |= 1u << (24 + ch);
+    dicr_update_master();
+}
+
+static void dma_event(uint64_t when) {
+    uint64_t next = UINT64_MAX;
+    for (int ch = 0; ch < 7; ch++) {
+        if (!dma_done_at[ch]) continue;
+        if (dma_done_at[ch] <= when) { dma_done_at[ch] = 0; dma_complete(ch); }
+        else if (dma_done_at[ch] < next) next = dma_done_at[ch];
+    }
+    if (next != UINT64_MAX) sched_set(EV_DMA, next, dma_event);
+}
+
+static void dma_schedule_done_at(int ch, uint64_t t) {
+    dma_done_at[ch] = t;
+    sched_set(EV_DMA, t, dma_event);
+    /* make sure an earlier pending channel still fires */
+    for (int i = 0; i < 7; i++)
+        if (dma_done_at[i] && dma_done_at[i] < t) sched_set(EV_DMA, dma_done_at[i], dma_event);
+}
+static void dma_schedule_done(int ch, uint32_t words) { dma_schedule_done_at(ch, g_cpu.cyc + 16 + words); }
+uint64_t mdec_out_finish(uint32_t n);
+
+static uint32_t ram_rd(uint32_t a) { uint32_t v; memcpy(&v, g_ram + (a & 0x1FFFFC), 4); return v; }
+static void ram_wr(uint32_t a, uint32_t v) { memcpy(g_ram + (a & 0x1FFFFC), &v, 4); WATCH(a & 0x1FFFFC); }
+
+static void dma_run(int ch);
+static int mdec_out_pending;
+static int dma_looping;          /* channel 2 is walking an endless linked list */
+int g_gpu_dma_looping;           /* gpu.c: the GPU is being fed without end */
+uint32_t g_gpu_packet_addr;
+int mdec_out_ready(void);
+
+/* Called by the MDEC when decoded data is available. */
+void dma_mdec_out_ready(void) {
+    if (mdec_out_pending && (dma_chcr[1] & 0x01000000u)) { mdec_out_pending = 0; dma_run(1); }
+}
+
+static void dma_run(int ch) {
+    uint32_t chcr = dma_chcr[ch];
+    int sync = (chcr >> 9) & 3;
+    int from_ram = chcr & 1;
+    int step = (chcr & 2) ? -4 : 4;
+    uint32_t addr = dma_madr[ch] & 0x1FFFFC;
+    uint32_t words;
+
+    if (sync == 2) {
+        /* Linked list (GPU). A list whose links form a cycle is not an error
+         * on the console: the channel stays busy, walking the loop, until the
+         * CPU stops it by writing CHCR with the start bit clear (no DMA error,
+         * no completion interrupt). Some games build such lists (Tekken 3 when
+         * the winner's pose takes over); the walk is done once here and the
+         * channel is left busy. */
+        static uint16_t visit[0x80000];   /* walk number that last visited each word */
+        static uint16_t walk;
+        if (++walk == 0) { memset(visit, 0, sizeof visit); walk = 1; }
+        uint32_t n = 0, guard = 0;
+        for (;;) {
+            if (visit[addr >> 2] == walk) {          /* back at a visited node: endless list */
+                dma_madr[ch] = addr;
+                dma_looping = 1;
+                g_gpu_dma_looping = 1;
+                dma_done_at[ch] = 0;
+                LOGN(1, "GPU DMA: linked list loops at %06X; channel stays busy until stopped", addr);
+                return;
+            }
+            visit[addr >> 2] = walk;
+            uint32_t hdr = ram_rd(addr);
+            uint32_t cnt = hdr >> 24;
+            g_gpu_packet_addr = addr;   /* for debugging: where the current packet lives */
+            for (uint32_t i = 0; i < cnt; i++) gpu_gp0(ram_rd(addr + 4 + i * 4));
+            n += cnt + 1;
+            if ((hdr & 0x800000) || ++guard > 0x100000) break;
+            addr = hdr & 0x1FFFFC;
+        }
+        dma_madr[ch] = 0x00FFFFFF;
+        {
+            extern uint64_t g_gpu_busy_until;
+            uint64_t now = g_cpu.cyc;
+            uint32_t wait = g_gpu_busy_until > now + n ? (uint32_t)(g_gpu_busy_until - now) : n;
+            dma_schedule_done(ch, wait);
+        }
+        return;
+    }
+    if (sync == 0) {
+        words = dma_bcr[ch] & 0xFFFF;
+        if (!words) words = 0x10000;
+    } else {
+        uint32_t bs = dma_bcr[ch] & 0xFFFF, bc = dma_bcr[ch] >> 16;
+        words = bs * bc;
+    }
+    if (ch == 6) {
+        /* OTC: reverse-clear ordering table. */
+        for (uint32_t i = 0; i < words; i++) {
+            ram_wr(addr, (i == words - 1) ? 0x00FFFFFF : ((addr - 4) & 0x1FFFFF));
+            addr -= 4;
+        }
+        dma_schedule_done(ch, words);
+        return;
+    }
+    for (uint32_t i = 0; i < words; i++) {
+        switch (ch) {
+        case 0: mdec_write(0x820, ram_rd(addr)); break;
+        case 1: ram_wr(addr, mdec_read(0x820)); break;
+        case 2: if (from_ram) gpu_gp0(ram_rd(addr)); else ram_wr(addr, gpu_read()); break;
+        case 3: ram_wr(addr, cdrom_dma_read()); break;
+        case 4: if (from_ram) spu_dma_write(ram_rd(addr)); else ram_wr(addr, spu_dma_read()); break;
+        default: break;
+        }
+        addr = (addr + step) & 0x1FFFFC;
+    }
+    if (sync == 1) {
+        dma_madr[ch] = addr;
+        dma_bcr[ch] &= 0xFFFF;
+    }
+    if (ch == 1) {   /* paced by the MDEC's decode speed */
+        uint64_t t = mdec_out_finish(words), m = g_cpu.cyc + 16 + words;
+        dma_schedule_done_at(ch, t > m ? t : m);
+        return;
+    }
+    dma_schedule_done(ch, words);
+}
+
+uint32_t dma_read(uint32_t r) {
+    if (r == 0xF0) return dma_dpcr;
+    if (r == 0xF4) return dma_dicr;
+    int ch = (r - 0x80) >> 4;
+    switch (r & 0xC) {
+    case 0x0: return dma_madr[ch];
+    case 0x4: return dma_bcr[ch];
+    case 0x8: return dma_chcr[ch];
+    }
+    return 0;
+}
+
+void dma_write(uint32_t r, uint32_t v) {
+    if (r == 0xF0) { dma_dpcr = v; return; }
+    if (r == 0xF4) {
+        uint32_t ack = v & 0x7F000000u;
+        dma_dicr = (dma_dicr & 0x7F000000u & ~ack) | (v & 0x00FF803Fu);
+        dicr_update_master();
+        LOGN(3, "DICR write %08X -> %08X (ra %08X)", v, dma_dicr, g_cpu.r[31]);
+        return;
+    }
+    int ch = (r - 0x80) >> 4;
+    switch (r & 0xC) {
+    case 0x0: dma_madr[ch] = v & 0xFFFFFF; break;
+    case 0x4: dma_bcr[ch] = v; break;
+    case 0x8:
+        if (ch == 6) v = (v & 0x51000000u) | 2;
+        dma_chcr[ch] = v;
+        if (ch == 2 && dma_looping) {            /* CPU stops (or restarts) the endless walk */
+            dma_looping = 0;
+            g_gpu_dma_looping = 0;
+            LOGN(1, "GPU DMA: endless linked list stopped by CHCR write %08X", v);
+        }
+        if (v & 0x01000000u) {
+            int sync = (v >> 9) & 3;
+            /* MDEC out waits for decoded data, as the hardware does */
+            if (ch == 1) LOGN(3, "MDEC out DMA start: %u words, output %s", (dma_bcr[1] & 0xFFFF) * (dma_bcr[1] >> 16),
+                              mdec_out_ready() ? "ready" : "not ready (waits)");
+            if (ch == 1 && !mdec_out_ready()) { mdec_out_pending = 1; break; }
+            if (sync != 0 || (v & 0x10000000u) || ch == 6) dma_run(ch);
+        }
+        break;
+    }
+}
+
+/* ------------------------------------------------------------ I/O bus */
+
+
+/* PSX_IO_TRACE=from-to: per-frame counts of I/O register reads (with the
+ * last value and the reader's return address) in that frame range, to find what a game waits on. */
+static int iot_on = -1, iot_from, iot_to;
+int iot_from_ = 1 << 30, iot_to_ = -1;   /* copies for other debug logs */
+static struct { uint32_t addr, n, val, pc; } iot[64];
+static int iot_n;
+static uint32_t io_read_(uint32_t p, int size);
+uint32_t io_read(uint32_t p, int size) {
+    uint32_t v = io_read_(p, size);
+    if (iot_on) {
+        extern int g_frame_no;
+        if (iot_on < 0) {
+            const char *e = getenv("PSX_IO_TRACE");
+            iot_on = e && sscanf(e, "%d-%d", &iot_from, &iot_to) == 2;
+            if (iot_on) { iot_from_ = iot_from; iot_to_ = iot_to; }
+            if (!iot_on) return v;
+        }
+        if (g_frame_no >= iot_from && g_frame_no <= iot_to && !(p >= 0x1F801C00 && p < 0x1F802000)) {   /* not SPU */
+            int i;
+            for (i = 0; i < iot_n && iot[i].addr != p; i++) {}
+            if (i == iot_n && iot_n < 64) { iot[iot_n].addr = p; iot[iot_n].n = 0; iot_n++; }
+            if (i < iot_n) { iot[i].n++; iot[i].val = v; iot[i].pc = g_cpu.r[31]; }
+        }
+    }
+    return v;
+}
+void io_trace_frame(int frame) {
+    if (iot_on <= 0 || !iot_n) return;
+    char line[2048]; int o = 0;
+    for (int i = 0; i < iot_n && o < 1900; i++)
+        o += snprintf(line + o, sizeof line - o, " %X:%u=%X@%X", iot[i].addr & 0xFFFF, iot[i].n, iot[i].val, iot[i].pc);
+    extern uint64_t g_gpu_busy_until;
+    void gpu_trace_frame(char *out, int n);
+    char ops[512]; ops[0] = 0; gpu_trace_frame(ops, sizeof ops);
+    extern uint32_t g_event_pc;
+    {   uint32_t sp = g_cpu.r[29] & 0x1FFFFC; char st[400]; int o = 0;
+        for (int i = 0; i < 64 && o < 380; i++) {
+            uint32_t w = ram_rd(sp + i * 4);
+            if ((w >> 24) == 0x80 && w < 0x800A0000 && w >= 0x80010000) o += snprintf(st + o, sizeof st - o, " %X=%08X", i * 4, w);
+        }
+        LOG("io f%d: stack %08X:%s", frame, g_cpu.r[29], st); }
+    { void cdrom_state(char *, int); char cs[200]; cdrom_state(cs, sizeof cs); LOG("io f%d: %s", frame, cs); }
+    LOG("io f%d: pc %08X ra %08X; gpu backlog %lld cycles, time by op:%s;%s", frame, g_event_pc, g_cpu.r[31],
+        (long long)(g_gpu_busy_until - g_cpu.cyc), ops, line);
+    iot_n = 0;
+}
+static uint32_t io_read_(uint32_t p, int size) {
+    if (p >= 0x1F801000 && p < 0x1F803000) {
+        uint32_t r = p - 0x1F801000;
+        uint32_t sh = (p & 3) * 8;
+        if (r < 0x40) return memctrl[r >> 2] >> sh;
+        if (r >= 0x40 && r < 0x50) return sio_read(r, size);
+        if (r >= 0x50 && r < 0x60) return (r == 0x54) ? 0x5 : 0;
+        if (r == 0x60) return ram_size_reg;
+        if ((r & ~3u) == 0x70) {
+            extern int g_frame_no;
+            if (g_frame_no >= iot_from_ && g_frame_no <= iot_to_)
+                LOG("I_STAT read %03X (ra %08X, imask %03X)", g_istat, g_cpu.r[31], g_imask);
+            return g_istat >> sh;
+        }
+        if ((r & ~3u) == 0x74) return g_imask >> sh;
+        if (r >= 0x80 && r < 0x100) return dma_read(r & ~3u) >> sh;
+        if (r >= 0x100 && r < 0x130) return timers_read(r & ~3u) >> sh;
+        if (r >= 0x800 && r < 0x804) {
+            uint32_t v = cdrom_read(r & 3);
+            if (size >= 2) v |= (uint32_t)cdrom_read(r & 3) << 8;
+            if (size == 4) { v |= (uint32_t)cdrom_read(r & 3) << 16; v |= (uint32_t)cdrom_read(r & 3) << 24; }
+            return v;
+        }
+        if (r == 0x810) return gpu_read();
+        if (r == 0x814) return gpu_stat();
+        if (r == 0x820 || r == 0x824) return mdec_read(r);
+        if (r >= 0xC00 && r < 0x1000) {
+            uint32_t v = spu_read(r & ~1u);
+            if (size == 4) v |= (uint32_t)spu_read((r & ~1u) + 2) << 16;
+            return v;
+        }
+        return 0;
+    }
+    if (p >= 0x1FC00000 && p < 0x1FC80000) return 0;       /* BIOS ROM not present */
+    if (p >= 0x1F000000 && p < 0x1F800000) return 0xFFFFFFFFu; /* expansion 1 */
+    if (p == 0x1FFE0130) return cache_ctrl;
+    return 0;
+}
+
+void io_write(uint32_t p, uint32_t v, int size) {
+    if (p >= 0x1F801000 && p < 0x1F803000) {
+        uint32_t r = p - 0x1F801000;
+        if (r < 0x40) { memctrl[r >> 2] = v; return; }
+        if (r >= 0x40 && r < 0x50) { sio_write(r, v, size); return; }
+        if (r >= 0x50 && r < 0x60) return;
+        if (r == 0x60) { ram_size_reg = v; return; }
+        if ((r & ~3u) == 0x70) { LOGN(4, "  I_STAT &= %03X", v & 0x7FF); g_istat &= v | ~0x7FFu; return; }
+        if ((r & ~3u) == 0x74) { LOGN(2, "I_MASK = %03X", v & 0x7FF); g_imask = v & 0x7FF; irq_check_soon(); return; }
+        if (r >= 0x80 && r < 0x100) {
+            if (size < 4) {
+                /* byte/halfword write: merge into the 32-bit register. For
+                 * DICR, the old flag bits (write 1 to acknowledge) must not
+                 * be written back. */
+                uint32_t sh = (r & 3) * 8, m = (size == 1 ? 0xFFu : 0xFFFFu) << sh;
+                uint32_t cur = dma_read(r & ~3u);
+                if ((r & ~3u) == 0xF4) cur &= ~0xFF000000u;
+                v = (cur & ~m) | ((v << sh) & m);
+            }
+            LOGN(3, "DMA w %03X = %08X", r & ~3u, v);
+            dma_write(r & ~3u, v);
+            return;
+        }
+        if (r >= 0x100 && r < 0x130) { timers_write(r & ~3u, v); return; }
+        if (r >= 0x800 && r < 0x804) { cdrom_write(r & 3, (uint8_t)v); return; }
+        if (r == 0x810) { gpu_gp0(v); return; }
+        if (r == 0x814) { gpu_gp1(v); return; }
+        if (r == 0x820 || r == 0x824) { mdec_write(r, v); return; }
+        if (r >= 0xC00 && r < 0x1000) {
+            spu_write(r & ~1u, (uint16_t)v);
+            if (size == 4) spu_write((r & ~1u) + 2, (uint16_t)(v >> 16));
+            return;
+        }
+        return;
+    }
+    if (p == 0x1FFE0130) { cache_ctrl = v; return; }
+}

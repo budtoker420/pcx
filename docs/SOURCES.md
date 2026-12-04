@@ -1,0 +1,90 @@
+# Sources
+
+These are the public sources used to write `docs/hardware-coverage.md` and to
+check the runtime against the documented behaviour of the hardware.
+
+## Primary reference
+
+- **psx-spx, PlayStation specifications** (Martin "nocash" Korth, community
+  edition)
+  - Rendered: <https://psx-spx.consoledev.net/>
+  - Source (Markdown): <https://github.com/psx-spx/psx-spx.github.io>
+    (branch `stable`, folder `docs/`)
+  - Original single page: <https://problemkaputt.de/psx-spx.htm>
+  - Pages fetched and checked line by line in this pass: `kernelbios.md` (BIOS
+    function summary, events, SYSCALL/BREAK), `cdromdrive.md` (commands,
+    status, error codes), `interrupts.md`, `dmachannels.md`, `timers.md`.
+    Pages relied on for the other sections (same site; check them against
+    the matrix again when working on those areas):
+    `graphicsprocessingunitgpu.md`, `geometrytransformationenginegte.md`,
+    `soundprocessingunitspu.md`, `macroblockdecodermdec.md`,
+    `controllersandmemorycards.md`, `serialinterfacessio.md`,
+    `memorymap.md`, `iomap.md`, `memorycontrol.md`, `expansionportpio.md`.
+  - **Licence:** none stated. The GitHub repository has no licence file. Its
+    README says that no copyright or licence was obtained from the original
+    author, and that the edition is republished under a fair-use /
+    derivative-work rationale.
+  - **Provenance caveat:** the same README states that psx-spx "isn't a clean
+    room reverse engineering project". It says parts of it were copied or
+    summarised from confidential Sony code and documentation, and that work
+    derived from it "shouldn't be considered clean". For this reason `docs/LEGAL.md` does
+    not describe PCX as a clean-room implementation. The project relies on
+    psx-spx as published documentation of interfaces and behaviour, not as a
+    clean-room specification.
+
+## Public hardware test results
+
+- **ps1-tests** (Jakub Czekański): test programs with recorded results from real
+  hardware, for the GPU, GTE, SPU, DMA, timers, CD-ROM and CPU.
+  <https://github.com/JaCzekanski/ps1-tests>. Licence: MIT.
+  This suite is listed as the reference for checking behaviour. This
+  coverage pass did not run it against PCX.
+
+## Not used
+
+The following were **not** used, consulted or referenced, for these documents
+or for any status shown in them:
+
+- Sony SDKs, including Psy-Q / PsyQ libraries, headers, sample code and
+  manuals, and the "Net Yaroze" materials. This also covers copies that
+  third parties host, such as the archive linked from the psx-spx README.
+- Any BIOS ROM image, BIOS disassembly or decompilation.
+- Leaked or confidential Sony documents.
+- Source code of other emulators or replacement BIOSes.
+
+## Statement for this work
+
+The coverage matrix and this file were written from the public pages listed
+above and from reading PCX's own source in `runtime/`. No Sony SDK code,
+library, header or document was used, and no BIOS code, image or disassembly
+was used. Each entry in the matrix gives the behaviour of a function or
+register as documented publicly, plus where PCX implements it.
+
+Places where the existing runtime code uses names or knowledge that seem to
+come from somewhere other than psx-spx are listed for review in the
+"Provenance notes" below. They were left unchanged. This pass edited no code.
+
+## Provenance notes (for review)
+
+- `runtime/bios.c`, comment in `bios_vblank_pads`: "as in PsyQ's PAD* masks"
+  and "libapi's PadRead inverts it". These refer to the names and behaviour of
+  SDK libraries. Either confirm that this knowledge came from observing game
+  code, and reword the comment, or rewrite it from the psx-spx controller
+  documentation.
+- `runtime/bios.c`, comment in `bios_init`: "the Psy-Q exception-handler
+  patch" names an SDK library behaviour.
+- `runtime/bios.c`: several function names differ from psx-spx's names
+  (`OutdatedPadInitAndStart`/`OutdatedPadGetButtons` for B(15h)/B(16h),
+  `SetCustomExitFromException` for B(19h) HookEntryInt, `OpenThread`/
+  `ChangeThread` for OpenTh/ChangeTh, `SetMemSize`, `_card_async_load_directory`).
+  These names match conventions used in other emulator projects rather than
+  psx-spx or the SDK. They do not show that any code was copied, but the
+  record of where they came from should be kept, or the psx-spx names used.
+- `tools/recompile.py`: the comment "Psy-Q layout is .rdata .text .data"
+  describes executables built with the SDK. It is an observation of game
+  binaries, not SDK material, but it can be worded without naming the SDK.
+
+No code was found that looks transcribed from SDK source. The algorithms
+(GTE divide table, ADPCM filters, reverb, dither table, MDEC zigzag, card
+filesystem, event status values) match the formulas and tables published in
+psx-spx.

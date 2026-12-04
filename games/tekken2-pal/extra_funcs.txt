@@ -1,0 +1,3 @@
+# Extra function entry points (hex), for code the recompiler cannot find by
+# itself. Everything else is found automatically or recorded at runtime in
+# build/<id>/discovered.txt.

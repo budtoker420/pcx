@@ -1,0 +1,8 @@
+# Extra function entry points (hex), for code the recompiler cannot find by
+# itself. Everything else is found automatically or recorded at runtime in
+# build/<id>/discovered.txt.
+#
+# Code the game decrypts at runtime (e.g. 8006A140-8006A3C8, its copy
+# protection) is deliberately not listed: it stays in the interpreter.
+
+800596E4  # interrupt hook: the BIOS returns here (SetCustomExitFromException); not a call target

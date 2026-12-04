@@ -1,0 +1,584 @@
+/* CPU core: dispatch between recompiled functions, the fallback interpreter,
+ * BIOS HLE, the event scheduler and interrupt delivery. */
+#include "psx.h"
+#include <stdarg.h>
+
+void watch_init(void);
+static uint32_t ld_reg, ld_val, nl_reg, nl_val;   /* load delay slot (see LDSET) */
+static uint32_t g_wreg;                            /* register the current instruction wrote */
+static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt);
+
+CPU g_cpu;
+uint32_t g_cpi = 384;   /* 1.5 cycles per instruction: the R3000A runs from its instruction cache at
+                            1 cycle each, plus load/store and cache-miss stalls. 2.0 starved
+                            CPU-heavy games (Silent Hill dropped from 25 to 12 fps). */
+int g_log_level = 1;
+
+/* ---------------------------------------------------------------- logging */
+static FILE *g_logf;
+void log_msg(const char *fmt, ...) {
+    va_list ap;
+    if (!g_logf) g_logf = fopen(host_data_file(".log"), "w");
+    if (!g_logf) return;
+    va_start(ap, fmt);
+    vfprintf(g_logf, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_logf);
+    fflush(g_logf);
+}
+#define TR_N 64
+static struct { char kind; uint32_t from, to, ra, sp; } g_tr[TR_N];
+static unsigned g_tr_i;
+void trace_xfer(char kind, uint32_t from, uint32_t to) {
+    unsigned i = g_tr_i++ % TR_N;
+    g_tr[i].kind = kind; g_tr[i].from = from; g_tr[i].to = to; g_tr[i].ra = g_cpu.r[31]; g_tr[i].sp = g_cpu.r[29];
+}
+static void trace_dump(void) {
+    for (unsigned k = 0; k < TR_N; k++) {
+        unsigned i = (g_tr_i + k) % TR_N;
+        if (!g_tr[i].kind) continue;
+        log_msg("  %c %08X -> %08X  ra=%08X sp=%08X", g_tr[i].kind, g_tr[i].from, g_tr[i].to, g_tr[i].ra, g_tr[i].sp);
+    }
+}
+void cpu_crash_report(void) {
+    char ov[160];
+    overlay_stats(ov, sizeof ov);
+    log_msg("%s", ov);
+    log_msg("recent interpreter control transfers (oldest first):");
+    trace_dump();
+    log_msg("regs: v0=%08X a0=%08X a1=%08X s0=%08X ra=%08X sp=%08X",
+            g_cpu.r[2], g_cpu.r[4], g_cpu.r[5], g_cpu.r[16], g_cpu.r[31], g_cpu.r[29]);
+}
+
+void fatal(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    log_msg("FATAL: %s", buf);
+    { FILE *rf = fopen(host_data_path("crash_ram.bin"), "wb"); if (rf) { fwrite(g_ram, 1, sizeof g_ram, rf); fwrite(g_scratch, 1, sizeof g_scratch, rf); fclose(rf); } }
+    log_msg("recent control transfers (oldest first):");
+    trace_dump();
+    log_msg("regs: v0=%08X v1=%08X a0=%08X a1=%08X a2=%08X a3=%08X s0=%08X s1=%08X ra=%08X sp=%08X",
+            g_cpu.r[2], g_cpu.r[3], g_cpu.r[4], g_cpu.r[5], g_cpu.r[6], g_cpu.r[7], g_cpu.r[16], g_cpu.r[17], g_cpu.r[31], g_cpu.r[29]);
+    fprintf(stderr, "FATAL: %s\n", buf);
+    exit(1);
+}
+
+/* -------------------------------------------------------------- scheduler */
+static uint64_t ev_when[EV_COUNT];
+static EventFn ev_fn[EV_COUNT];
+
+static void sched_recalc(void) {
+    uint64_t m = UINT64_MAX;
+    for (int i = 0; i < EV_COUNT; i++) if (ev_when[i] < m) m = ev_when[i];
+    g_cpu.evt = m;
+}
+void sched_init(void) {
+    for (int i = 0; i < EV_COUNT; i++) ev_when[i] = UINT64_MAX;
+    sched_recalc();
+}
+void sched_set(int id, uint64_t when, EventFn fn) {
+    ev_when[id] = when;
+    ev_fn[id] = fn;
+    if (when < g_cpu.evt) g_cpu.evt = when;
+}
+void sched_cancel(int id) { ev_when[id] = UINT64_MAX; }
+
+/* -------------------------------------------------------------- interrupts */
+uint32_t g_istat, g_imask;
+static int irq_poll;
+
+void irq_raise(int n) { g_istat |= 1u << n; irq_poll = 1; g_cpu.evt = 0; }
+void irq_check_soon(void) { irq_poll = 1; g_cpu.evt = 0; }
+
+/* Debug sampling: which recompiled function polls for events most. */
+#include <intrin.h>
+static void *dbg_samples[256];
+static int dbg_n;
+
+static uint32_t guest_func_of(void *host_addr) {
+    uintptr_t a = (uintptr_t)host_addr, best = 0;
+    uint32_t g = 0;
+    for (int i = 0; i < g_func_count; i++) {
+        uintptr_t f = (uintptr_t)g_funcs[i].fn;
+        if (f <= a && f > best) { best = f; g = g_funcs[i].addr; }
+    }
+    return g;
+}
+
+void dbg_report_hot(void) {
+    if (g_log_level < 2 || !dbg_n) return;
+    uint32_t addrs[256]; int cnt[256], nu = 0;
+    for (int i = 0; i < dbg_n; i++) {
+        uint32_t g = guest_func_of(dbg_samples[i]);
+        int k = 0;
+        for (; k < nu; k++) if (addrs[k] == g) break;
+        if (k == nu) { addrs[nu] = g; cnt[nu++] = 0; }
+        cnt[k]++;
+    }
+    char buf[512]; int o = 0;
+    for (int k = 0; k < nu && o < 400; k++) o += snprintf(buf + o, sizeof buf - o, " %08X:%d", addrs[k], cnt[k]);
+    LOG("hot:%s  pc-sr=%08X istat=%03X imask=%03X", buf, g_cpu.cop0[12], g_istat, g_imask);
+    dbg_n = 0;
+}
+
+void run_events(CPU *c) {
+    if (dbg_n < 256) dbg_samples[dbg_n++] = _ReturnAddress();
+    for (;;) {
+        int fired = 0;
+        for (int i = 0; i < EV_COUNT; i++) {
+            if (ev_when[i] <= c->cyc) {
+                uint64_t w = ev_when[i];
+                ev_when[i] = UINT64_MAX;
+                ev_fn[i](w);
+                fired = 1;
+            }
+        }
+        if (!fired) break;
+    }
+    sched_recalc();
+    if (irq_poll || (g_istat & g_imask)) {
+        irq_poll = 0;
+        uint32_t sr = c->cop0[12];
+        if ((g_istat & g_imask) && (sr & 1) && (sr & 0x400))
+            exception_irq(c);
+    }
+}
+
+/* Guest registers are saved around the interrupt handler; the BIOS HLE may
+ * longjmp back here from ReturnFromException. */
+void exception_irq(CPU *c) {
+    uint32_t r[32], hi = c->hi, lo = c->lo, sr = c->cop0[12];
+    memcpy(r, c->r, sizeof r);
+    c->cop0[12] = (sr & ~0x3Fu) | ((sr << 2) & 0x3Cu);
+    c->cop0[13] = (c->cop0[13] & ~0x7Cu) | 0x400u;
+    bios_irq(c);
+    memcpy(c->r, r, sizeof r);
+    c->hi = hi; c->lo = lo;
+    c->cop0[12] = sr;
+    c->cop0[13] &= ~0x400u;
+    irq_check_soon();
+}
+
+/* ----------------------------------------------------------------- cop0 */
+void cop0_write(CPU *c, int reg, uint32_t v) {
+    c->cop0[reg] = v;
+    if (reg == 12) {
+        g_cache_isolated = (v >> 16) & 1;
+        irq_check_soon();
+    }
+}
+void op_rfe(CPU *c) {
+    uint32_t sr = c->cop0[12];
+    c->cop0[12] = (sr & ~0xFu) | ((sr >> 2) & 0xFu);
+    irq_check_soon();
+}
+void do_syscall(CPU *c, uint32_t pc) {
+    uint32_t sr = c->cop0[12];
+    switch (c->r[4]) {
+    /* The BIOS edits the pushed SR (IEp|IM2 = 0x404); after RFE that is
+     * IEc|IM2 = 0x401 from the caller's point of view. */
+    case 1: /* EnterCriticalSection */
+        c->r[2] = ((sr & 0x401) == 0x401) ? 1 : 0;
+        c->cop0[12] = sr & ~0x401u;
+        break;
+    case 2: /* ExitCriticalSection */
+        c->cop0[12] = sr | 0x401u;
+        irq_check_soon();
+        break;
+    default: {
+        static int n;
+        if (n++ < 20) LOG("syscall(%u) a1 %08X at %08X (ra %08X) not handled", c->r[4], c->r[5], pc, c->r[31]);
+        break;
+    }
+    }
+}
+void do_break(CPU *c, uint32_t pc) { LOG("break at %08X", pc); }
+void bad_insn(CPU *c, uint32_t pc, uint32_t insn) {
+    fatal("illegal instruction %08X at %08X", insn, pc);
+}
+
+/* ------------------------------------------------------------- dispatch */
+static RecompFn *g_ftab;   /* indexed by (addr & 0x1FFFFF) >> 2 */
+static uint8_t *g_interp_seen;
+uint64_t g_interp_insns;   /* instructions run by the interpreter */
+uint32_t g_event_pc;       /* interpreter pc when hardware events last ran (debugging) */
+
+/* ------------------------------------------------------------- overlays */
+/* Overlay modules are installed into g_ftab while RAM holds exactly the code
+ * they were compiled from. Writes into the installed code (or, with nothing
+ * installed, anywhere overlays can live) set g_ov_dirty; the next lookup in
+ * that range re-verifies by hash. Code that matches no module (not on the
+ * disc in this form, e.g. transformed after loading) runs in the interpreter. */
+uint32_t g_watch_lo, g_watch_len;
+int g_ov_dirty;
+static uint32_t ov_union_lo, ov_union_len;   /* RAM offsets */
+static const Overlay *ov_active;
+static uint64_t ov_last_sync;
+static int ov_matches, ov_misses;
+
+/* FNV-1a over 32-bit words; must match ov_hash() in tools/recompile.py. */
+static uint64_t ov_hash(const Overlay *o) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (int s = 0; s < o->nspans; s++)
+        for (uint32_t a = o->spans[s][0]; a < o->spans[s][1]; a += 4) {
+            uint32_t w;
+            memcpy(&w, g_ram + (a & 0x1FFFFC), 4);
+            h = (h ^ w) * 0x100000001B3ull;
+        }
+    return h;
+}
+
+static int ov_resident(const Overlay *o) {
+    for (int i = 0; i < 8; i++) {
+        uint32_t w;
+        memcpy(&w, g_ram + (o->probe_addr[i] & 0x1FFFFC), 4);
+        if (w != o->probe_val[i]) return 0;
+    }
+    return ov_hash(o) == o->hash;
+}
+
+static void ov_set(const Overlay *o, int install) {
+    /* PSX_OV_MASK=hex: debug aid, install only overlay functions whose index
+     * bit is set (functions 64+ follow bit 63). */
+    static int init; static unsigned long long mask = ~0ull;
+    if (!init) { const char *e = getenv("PSX_OV_MASK"); if (e) mask = strtoull(e, NULL, 16); init = 1; }
+    for (int i = 0; i < o->nfuncs; i++) {
+        uint32_t k = (o->funcs[i].addr & 0x1FFFFF) >> 2;
+        int on = install && ((mask >> (i < 63 ? i : 63)) & 1);
+        g_ftab[k] = on ? o->funcs[i].fn : 0;
+    }
+}
+
+static void ov_sync(void) {
+    g_ov_dirty = 0;
+    ov_last_sync = g_cpu.cyc;
+    if (ov_active) {
+        if (ov_resident(ov_active)) return;
+        LOG("overlay: %s unloaded", ov_active->name);
+        ov_set(ov_active, 0);
+        ov_active = NULL;
+        memset(g_interp_seen + (ov_union_lo >> 2), 0, ov_union_len >> 2);  /* new code may live here */
+    }
+    for (int i = 0; i < g_overlay_count; i++) {
+        const Overlay *o = g_overlays[i];
+        if (!ov_resident(o)) continue;
+        ov_set(o, 1);
+        ov_active = o;
+        g_watch_lo = o->lo & 0x1FFFFF;
+        g_watch_len = o->hi - o->lo;
+        ov_matches++;
+        LOG("overlay: %s installed (%08X-%08X, %d functions)", o->name, o->lo, o->hi, o->nfuncs);
+        return;
+    }
+    g_watch_lo = ov_union_lo;
+    g_watch_len = ov_union_len;
+}
+
+/* Called on FlushCache: PS1 programs flush the I-cache after loading code. */
+void overlay_flush(void) { if (ov_union_len) g_ov_dirty = 1; }
+
+void cpu_init(void) {
+    g_ftab = calloc(0x200000 / 4, sizeof(RecompFn));
+    g_interp_seen = calloc(0x200000 / 4, 1);
+    watch_init();
+    memset(&g_cpu, 0, sizeof g_cpu);
+    g_cpu.cop0[12] = 0x40000000u;  /* CU2 enabled, interrupts off */
+    g_cpu.cop0[15] = 0x00000002u;  /* PRId */
+    /* Debug/test aids:
+     *   PSX_INTERP_ONLY=1   run everything in the interpreter (reference run)
+     *   PSX_FUNC_RANGE=a-b  install only executable functions with index a..b
+     *                       (bisecting a difference against the reference) */
+    const char *e = getenv("PSX_INTERP_ONLY");
+    if (e && *e == '1') { LOG("cpu: interpreter only"); return; }
+    int f_lo = 0, f_hi = g_func_count - 1;
+    if ((e = getenv("PSX_FUNC_RANGE")) != NULL) { sscanf(e, "%d-%d", &f_lo, &f_hi); LOG("cpu: functions %d-%d only", f_lo, f_hi); }
+    for (int i = 0; i < g_func_count; i++)
+        if (i >= f_lo && i <= f_hi) g_ftab[(g_funcs[i].addr & 0x1FFFFF) >> 2] = g_funcs[i].fn;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    for (int i = 0; i < g_overlay_count; i++) {
+        const Overlay *o = g_overlays[i];
+        if ((o->lo & 0x1FFFFF) < lo) lo = o->lo & 0x1FFFFF;
+        if ((o->hi & 0x1FFFFF) > hi) hi = o->hi & 0x1FFFFF;
+        for (int k = 0; k < o->nfuncs; k++)   /* never shadow executable code */
+            if (g_ftab[(o->funcs[k].addr & 0x1FFFFF) >> 2]) fatal("overlay %s overlaps the executable", o->name);
+    }
+    if (g_overlay_count) {
+        ov_union_lo = lo; ov_union_len = hi - lo;
+        g_watch_lo = lo; g_watch_len = hi - lo;
+        g_ov_dirty = 1;
+    }
+}
+
+RecompFn func_lookup(uint32_t addr) {
+    if ((addr & 0x1FFFFFFF) >= 0x200000) return 0;
+    uint32_t q = addr & 0x1FFFFF;
+    if (g_ov_dirty && q - ov_union_lo < ov_union_len) {
+        /* With a module installed, re-verify at once (its entries could be
+         * stale). Without one, writes here are usually just data: check at
+         * most every ~1 ms; until then the interpreter runs the code. */
+        if (ov_active || g_cpu.cyc - ov_last_sync > 33868) ov_sync();
+    }
+    return g_ftab[q >> 2];
+}
+
+/* Records an interpreted entry point so the next build recompiles it. */
+static void note_discovered(uint32_t pc) {
+    char line[64];
+    if (!g_func_count) return;           /* nothing compiled: every entry is interpreted */
+    if (pc >= g_exe_text_lo && pc < g_exe_text_hi) snprintf(line, sizeof line, "exe %08X\n", pc);
+    else if (ov_active && pc >= ov_active->lo && pc < ov_active->hi) snprintf(line, sizeof line, "ov %s %08X\n", ov_active->name, pc);
+    else { ov_misses++; return; }
+    FILE *f = fopen(host_data_path("discovered.txt"), "a");
+    if (f) { fputs(line, f); fclose(f); }
+}
+
+void overlay_stats(char *out, int n) {
+    snprintf(out, n, "overlay %s, %d installs, interp %llu insns, %d entries outside known code",
+             ov_active ? ov_active->name : "none", ov_matches, (unsigned long long)g_interp_insns, ov_misses);
+}
+
+static void interp_call(CPU *c, uint32_t pc);
+
+void call_addr(CPU *c, uint32_t addr) {
+    uint32_t p = addr & 0x1FFFFFFF;
+    if (p == 0xA0 || p == 0xB0 || p == 0xC0) {
+        bios_call(c, p);
+        return;
+    }
+    RecompFn fn = func_lookup(addr);
+    if (fn) { fn(c); return; }
+    interp_call(c, addr);
+}
+
+/* A jump (not a call) to code the generated function could not follow, e.g.
+ * a switch whose table is unknown at build time. The target is a label inside
+ * the current function, so the interpreter continues that function until it
+ * returns to the function's own return address (entry_ra), and the target is
+ * never recorded as a function entry point. */
+static int g_entry_is_jump;
+static void interp_run(CPU *c, uint32_t pc, uint32_t ret);
+void jump_addr(CPU *c, uint32_t addr, uint32_t entry_ra) {
+    uint32_t p = addr & 0x1FFFFFFF;
+    if (p == 0xA0 || p == 0xB0 || p == 0xC0) {   /* BIOS stubs: li t2, vec; jr t2 */
+        bios_call(c, p);
+        return;
+    }
+    RecompFn fn = func_lookup(addr);
+    if (fn) { fn(c); return; }                    /* tail call to a function */
+    g_entry_is_jump = 1;
+    interp_run(c, addr, entry_ra);
+}
+
+void cpu_call(CPU *c, uint32_t addr) {
+    uint32_t ra = c->r[31];
+    c->r[31] = MAGIC_RET;
+    call_addr(c, addr);
+    c->r[31] = ra;
+}
+
+/* ---------------------------------------------------------- interpreter */
+/* One instruction with the load delay: commit the previous instruction's
+ * load after this one ran (unless this one overwrote the register). */
+static int step(CPU *c, uint32_t pc, uint32_t w, uint32_t *tgt) {
+    uint32_t pr = ld_reg, pv = ld_val;
+    nl_reg = 0; g_wreg = 0;
+    int k = exec_one(c, pc, w, tgt);
+    /* a write to the same register in the delay slot cancels the load */
+    if (pr && g_wreg != pr) c->r[pr] = pv;
+    ld_reg = nl_reg; ld_val = nl_val;
+    return k;
+}
+
+/* Runs guest code from RAM until it returns to the caller's return address.
+ * Used for code the static recompiler did not see (overlays loaded from the
+ * disc, computed jumps). Calls into recompiled code are made natively. */
+
+#define RS ((w >> 21) & 31)
+#define RT ((w >> 16) & 31)
+#define RD ((w >> 11) & 31)
+#define SA ((w >> 6) & 31)
+#define IMM (w & 0xFFFF)
+#define SIMM ((uint32_t)(int32_t)(int16_t)(w & 0xFFFF))
+#define SET(n, v) do { uint32_t _v = (v); if (n) { c->r[n] = _v; g_wreg = (n); } } while (0)
+
+/* Load delay slot: a value loaded from memory or moved from a coprocessor is
+ * not visible to the next instruction, which still sees the register's old
+ * value (games written in assembly rely on this). Loads go to a pending slot
+ * that step() commits after the next instruction, unless that instruction
+ * wrote the register itself. lwl/lwr merge with a pending value, as on the
+ * hardware, so lwl/lwr pairs work. */
+static uint32_t ld_reg, ld_val;   /* pending from the previous instruction */
+static uint32_t nl_reg, nl_val;   /* set by the current instruction */
+#define LDSET(n, v) do { uint32_t _v = (v); if (n) { nl_reg = (n); nl_val = _v; } } while (0)
+#define LDBASE(n) (ld_reg == (n) ? ld_val : c->r[n])
+static void ld_flush(CPU *c) { if (ld_reg) { c->r[ld_reg] = ld_val; ld_reg = 0; } }
+#define BR(cond) do { if (cond) { *tgt = cur + 4 + (SIMM << 2); return K_JUMP; } } while (0)
+
+enum { K_NONE, K_JR, K_JUMP, K_CALL };
+
+/* Execute one instruction. Control transfers return their kind and target;
+ * the caller runs the delay slot before transferring. */
+/* PSX_WATCH=addr[,from_frame]: log interpreter stores to one word (debugging;
+ * use with PSX_INTERP_ONLY=1 so every store passes through here). */
+void watch_init(void);
+static uint32_t g_watch_addr = 0xFFFFFFFFu;
+static int g_watch_from, g_watch_n;
+int g_dbg_frame;
+static void watch_store(CPU *c, uint32_t cur, uint32_t a, uint32_t v) {
+    if (((a ^ g_watch_addr) & 0x1FFFFFFC) || g_dbg_frame < g_watch_from || g_watch_n >= 300) return;
+    g_watch_n++;
+    LOG("watch: frame %d cyc %llu pc %08X stores %08X to %08X (ra %08X a0 %08X a1 %08X s0 %08X s1 %08X t0 %08X t1 %08X t2 %08X t6 %08X t7 %08X)",
+        g_dbg_frame, (unsigned long long)c->cyc, cur, v, a, c->r[31], c->r[4], c->r[5], c->r[16], c->r[17], c->r[8], c->r[9], c->r[10], c->r[14], c->r[15]);
+    {   uint32_t sp = c->r[29] & 0x1FFFFC; char st[400]; int o = 0;
+        for (int i = 0; i < 40 && o < 380; i++) {
+            uint32_t w; memcpy(&w, g_ram + ((sp + i * 4) & 0x1FFFFC), 4);
+            if ((w >> 24) == 0x80 && w < 0x800A0000) o += snprintf(st + o, sizeof st - o, " sp+%X=%08X", i * 4, w);
+        }
+        LOG("watch:   stack (code addresses):%s", st); }
+}
+#define WSTORE(a, v) do { if (g_watch_addr != 0xFFFFFFFFu) watch_store(c, cur, (a), (v)); } while (0)
+void watch_init(void) {
+    const char *e = getenv("PSX_WATCH");
+    if (e) { g_watch_addr = (uint32_t)strtoul(e, NULL, 16); const char *k = strchr(e, ','); if (k) g_watch_from = atoi(k + 1); }
+}
+
+static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
+    ADD_CYC(c, 1);
+    switch (w >> 26) {
+    case 0x00:
+        switch (w & 63) {
+        case 0x00: SET(RD, c->r[RT] << SA); break;
+        case 0x02: SET(RD, c->r[RT] >> SA); break;
+        case 0x03: SET(RD, (uint32_t)((int32_t)c->r[RT] >> SA)); break;
+        case 0x04: SET(RD, c->r[RT] << (c->r[RS] & 31)); break;
+        case 0x06: SET(RD, c->r[RT] >> (c->r[RS] & 31)); break;
+        case 0x07: SET(RD, (uint32_t)((int32_t)c->r[RT] >> (c->r[RS] & 31))); break;
+        case 0x08: *tgt = c->r[RS]; return K_JR;
+        case 0x09: *tgt = c->r[RS]; SET(RD, cur + 8); return K_CALL;
+        case 0x0C: do_syscall(c, cur); break;
+        case 0x0D: do_break(c, cur); break;
+        case 0x10: SET(RD, c->hi); break;
+        case 0x11: c->hi = c->r[RS]; break;
+        case 0x12: SET(RD, c->lo); break;
+        case 0x13: c->lo = c->r[RS]; break;
+        case 0x18: { int64_t m = (int64_t)(int32_t)c->r[RS] * (int32_t)c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
+        case 0x19: { uint64_t m = (uint64_t)c->r[RS] * c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
+        case 0x1A: op_div(c, c->r[RS], c->r[RT]); break;
+        case 0x1B: op_divu(c, c->r[RS], c->r[RT]); break;
+        case 0x20: case 0x21: SET(RD, c->r[RS] + c->r[RT]); break;
+        case 0x22: case 0x23: SET(RD, c->r[RS] - c->r[RT]); break;
+        case 0x24: SET(RD, c->r[RS] & c->r[RT]); break;
+        case 0x25: SET(RD, c->r[RS] | c->r[RT]); break;
+        case 0x26: SET(RD, c->r[RS] ^ c->r[RT]); break;
+        case 0x27: SET(RD, ~(c->r[RS] | c->r[RT])); break;
+        case 0x2A: SET(RD, (int32_t)c->r[RS] < (int32_t)c->r[RT]); break;
+        case 0x2B: SET(RD, c->r[RS] < c->r[RT]); break;
+        default: bad_insn(c, cur, w);
+        }
+        return K_NONE;
+    case 0x01: {
+        int taken = (w & 0x10000) ? ((int32_t)c->r[RS] >= 0) : ((int32_t)c->r[RS] < 0);
+        if ((RT & 0x1E) == 0x10) {
+            c->r[31] = cur + 8; g_wreg = 31;
+            if (taken) { *tgt = cur + 4 + (SIMM << 2); return K_CALL; }
+            *tgt = cur + 8; return K_JUMP;
+        }
+        BR(taken);
+        *tgt = cur + 8; return K_JUMP;
+    }
+    case 0x02: *tgt = ((cur + 4) & 0xF0000000) | ((w & 0x3FFFFFF) << 2); return K_JUMP;
+    case 0x03: c->r[31] = cur + 8; g_wreg = 31; *tgt = ((cur + 4) & 0xF0000000) | ((w & 0x3FFFFFF) << 2); return K_CALL;
+    case 0x04: BR(c->r[RS] == c->r[RT]); *tgt = cur + 8; return K_JUMP;
+    case 0x05: BR(c->r[RS] != c->r[RT]); *tgt = cur + 8; return K_JUMP;
+    case 0x06: BR((int32_t)c->r[RS] <= 0); *tgt = cur + 8; return K_JUMP;
+    case 0x07: BR((int32_t)c->r[RS] > 0); *tgt = cur + 8; return K_JUMP;
+    case 0x08: case 0x09: SET(RT, c->r[RS] + SIMM); return K_NONE;
+    case 0x0A: SET(RT, (int32_t)c->r[RS] < (int32_t)SIMM); return K_NONE;
+    case 0x0B: SET(RT, c->r[RS] < SIMM); return K_NONE;
+    case 0x0C: SET(RT, c->r[RS] & IMM); return K_NONE;
+    case 0x0D: SET(RT, c->r[RS] | IMM); return K_NONE;
+    case 0x0E: SET(RT, c->r[RS] ^ IMM); return K_NONE;
+    case 0x0F: SET(RT, IMM << 16); return K_NONE;
+    case 0x10:
+        if (RS == 0) LDSET(RT, c->cop0[RD]);
+        else if (RS == 4) cop0_write(c, RD, c->r[RT]);
+        else if (RS == 0x10 && (w & 63) == 0x10) op_rfe(c);
+        else bad_insn(c, cur, w);
+        return K_NONE;
+    case 0x12:
+        if (RS == 0) LDSET(RT, gte_read_data(RD));
+        else if (RS == 2) LDSET(RT, gte_read_ctrl(RD));
+        else if (RS == 4) gte_write_data(RD, c->r[RT]);
+        else if (RS == 6) gte_write_ctrl(RD, c->r[RT]);
+        else if (RS & 0x10) gte_command(w & 0x1FFFFFF);
+        else bad_insn(c, cur, w);
+        return K_NONE;
+    case 0x20: { uint32_t v = (uint32_t)(int8_t)mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
+    case 0x21: { uint32_t v = (uint32_t)(int16_t)mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
+    case 0x22: LDSET(RT, op_lwl(LDBASE(RT), c->r[RS] + SIMM)); return K_NONE;
+    case 0x23: { uint32_t v = mem_r32(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
+    case 0x24: { uint32_t v = mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
+    case 0x25: { uint32_t v = mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
+    case 0x26: LDSET(RT, op_lwr(LDBASE(RT), c->r[RS] + SIMM)); return K_NONE;
+    case 0x28: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFF); mem_w8(c->r[RS] + SIMM, (uint8_t)c->r[RT]); return K_NONE;
+    case 0x29: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFFFF); mem_w16(c->r[RS] + SIMM, (uint16_t)c->r[RT]); return K_NONE;
+    case 0x2A: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swl(c->r[RT], c->r[RS] + SIMM); return K_NONE;
+    case 0x2B: WSTORE(c->r[RS] + SIMM, c->r[RT]); mem_w32(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
+    case 0x2E: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swr(c->r[RT], c->r[RS] + SIMM); return K_NONE;
+    case 0x32: gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); return K_NONE;
+    case 0x3A: WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); return K_NONE;
+    default: bad_insn(c, cur, w);
+    }
+    return K_NONE;
+}
+
+/* Runs guest code from RAM until it returns to the caller's return address.
+ * Used for code the static recompiler did not see (overlays loaded from the
+ * disc, computed jumps). Calls into recompiled code are made natively. */
+static void interp_call(CPU *c, uint32_t pc) { interp_run(c, pc, c->r[31]); }
+
+/* Runs guest code from pc until a jump to `ret` with the stack at or above
+ * where it was (the end of the function being run). */
+static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
+    const uint32_t sp0 = c->r[29];
+    uint32_t p = pc & 0x1FFFFFFF;
+    if (p < 0x200000 && !g_interp_seen[p >> 2]) {
+        g_interp_seen[p >> 2] = 1;
+        LOG("interp: enter %08X (ra=%08X)%s", pc, ret, g_entry_is_jump ? " by jump" : "");
+        if (!g_entry_is_jump) note_discovered(pc);
+    }
+    g_entry_is_jump = 0;
+    for (;;) {
+        if (c->cyc >= c->evt) { g_event_pc = pc; ld_flush(c); run_events(c); }
+        g_interp_insns++;
+        uint32_t tgt = 0, t2 = 0;
+        int k = step(c, pc, mem_r32(pc), &tgt);
+        if (k == K_NONE) { pc += 4; continue; }
+        step(c, pc + 4, mem_r32(pc + 4), &t2);   /* delay slot */
+        trace_xfer(k == K_CALL ? 'c' : (k == K_JR ? 'r' : 'j'), pc, tgt);
+        uint32_t tp = tgt & 0x1FFFFFFF;
+        int bios = (tp == 0xA0 || tp == 0xB0 || tp == 0xC0);
+        if (k == K_CALL) {
+            uint32_t link = pc + 8;
+            ld_flush(c);
+            if (bios) bios_call(c, tp);
+            else { RecompFn fn = func_lookup(tgt); if (fn) fn(c); else interp_call(c, tgt); }
+            pc = link;
+        } else if (k == K_JR) {
+            if (tgt == ret && c->r[29] >= sp0) { ld_flush(c); return; }
+            RecompFn fn = func_lookup(tgt);
+            if (bios || fn) {
+                ld_flush(c);
+                if (bios) bios_call(c, tp); else fn(c);
+                pc = c->r[31];
+                if (pc == ret && c->r[29] >= sp0) return;
+            }
+            else pc = tgt;   /* a load in the delay slot stays pending for the target */
+        } else {
+            pc = tgt;
+        }
+    }
+}

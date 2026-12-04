@@ -1,0 +1,62 @@
+# Everything generated from the user's own disc: never commit or distribute.
+build/
+extracted/
+gen/
+obj/
+bin/
+*.bin
+*.cue
+*.sbi
+*.iso
+*.mcd
+*.exe
+*.map
+*.log
+*.bmp
+*.png
+discovered*.txt
+__pycache__/
+
+# Compiler, linker and debugger output
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.res
+*.pyc
+test/
+compat/
+
+# Other disc image, save and dump formats: the user's own files
+*.img
+*.ccd
+*.sub
+*.mds
+*.mdf
+*.chd
+*.pbp
+*.ecm
+*.mcr
+*.gme
+*.vmp
+*.psv
+*.srm
+*.sav
+*.dmp
+crash_ram*
+logs/
+saves/
+pcx.ini
+
+# Editor and local tool settings
+.vs/
+.vscode/
+*.user
+.claude/settings.local.json
+
+# Private list of names the release audit looks for
+tools/audit.local.txt
+# Release zips
+dist/
