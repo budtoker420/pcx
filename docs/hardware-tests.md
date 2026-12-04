@@ -21,16 +21,17 @@ pixel the test draws matches. Pixels the test never writes hold leftover data
 on the console, and those are ignored.
 
 Snapshot: December 2026, runtime after the EXE loader (`main.c`,
-`library.c`) and `--tty` (`bios.c`). 48 test programs:
-**7 pass, 31 fail, 10 cannot run headless.**
+`library.c`) and `--tty` (`bios.c`), updated after the GTE and CPU
+exception fixes (`gte.c`, `cpu.c`). 48 test programs:
+**11 pass, 27 fail, 10 cannot run headless.**
 
 | Area | Pass | Fail | Can't run |
 |---|---|---|---|
 | CD-ROM | 0 | 2 | 2 |
-| CPU | 0 | 4 | 0 |
+| CPU | 2 | 2 | 0 |
 | DMA | 0 | 4 | 0 |
 | GPU | 7 | 7 | 3 |
-| GTE | 0 | 2 | 0 |
+| GTE | 2 | 0 | 0 |
 | MDEC | 0 | 9 | 0 |
 | SPU | 0 | 2 | 3 |
 | Timers | 0 | 1 | 1 |
@@ -45,8 +46,8 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 | cdrom/terminal | can't run | Interactive UART terminal. |
 | cdrom/timing | fail | `cdrom.c` now uses the documented average response times: about 50440 cycles for a command (console: 24k-180k, average 46k-58k), 81136 for Init, and Init completes at about 400k (console average 476k). Pause completes after the documented 2.17M (single speed) / 1.10M (double) cycles. The test prints less, because it drops some 65536-cycle timer wraps during long waits. Lines still differ because the console varies from run to run and PCX does not. The first sector comes earlier than on the console (seek times are not documented). |
 | cpu/access-time | fail | Every load costs one cycle. Real RAM, BIOS, expansion and I/O wait states (5-56 cycles) are not modelled. `cpu.c` / `mem.c` timing. |
-| cpu/code-in-io | fail | Running code from the scratchpad and the MDEC ports should raise a bus error (instruction fetch). PCX runs the code instead and then stops with "illegal instruction" in the DMA registers. `cpu.c` instruction fetch. |
-| cpu/cop | fail | The run stops at the 3rd check: an invalid COP0 opcode (`43E00000`) should raise a reserved-instruction exception, but PCX treats it as fatal. `cpu.c` decoder. |
+| cpu/code-in-io | pass | Code in the scratchpad, the MDEC ports and the interrupt registers raises a bus error (IBE). Code in the DMA and SPU registers runs, as on the console. |
+| cpu/cop | pass | COP1-3 and LWC/SWC with the SR.CUn bit clear raise coprocessor unusable (LWC0/SWC0 need CU0 even in kernel mode). The invalid COP0 command `43E00000` does nothing on the console (no exception), and PCX does the same. Reserved instructions raise RI. The test's hook at kernel address 300h is called with the TCB holding EPC and Cause. |
 | cpu/io-access-bitwidth | fail | 8- and 16-bit writes to 32-bit I/O registers store only part of the value (the console writes the whole word), there is no BIOS ROM to read (HLE BIOS), expansion regions read 0 (console: open bus 0xFF), and the GPUSTAT/MDECSTAT idle values differ. `mem.c` I/O bus. |
 | dma/chain-looping | fail | An empty, terminated GPU linked list never completes and raises no IRQ, and the elapsed time is too short. `mem.c:dma_run` / `dma_write`. |
 | dma/chopping | fail | DMA takes the same time for every block size and chopping setting (about 2080 cycles, console 3400-22800). DMA time is not modelled. `mem.c:dma_schedule_done`. |
@@ -69,8 +70,8 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 | gpu/uv-interpolation | fail | In a 2-texel quad the console reaches texel 1 across about half the width. PCX never does. UV stepping lacks the console's rounding/precision. `gpu.c` triangle UV setup. |
 | gpu/version-detect | can't run | No reference. |
 | gpu/vram-to-vram-overlap | pass | |
-| gte/test-all | fail | Stops at test 201 (DPCS, sf=0). See gte-fuzz. |
-| gte-fuzz | fail | 99.5% of lines match. Wrong: every depth-cue command with sf=0 (DPCS, DPCT, INTPL, NCDS, NCDT, CDP, DCPL) gives wrong MAC/IR/RGB. The intermediate (FC - colour) should be cut to 32 bits like a MAC register before IR saturation. `gte.c:depth_cue`. Also MVMVA with tx=2 (the far-colour bug) and RTPT setting MAC0/IR0 flags from the first two vertices. `gte.c`. |
+| gte/test-all | pass | 1150 of 1150 tests pass. The PCX output has one more line ("Total tests") than the reference log, which comes from an older build of the test. |
+| gte-fuzz | pass | All 149475 lines match. Fixed: depth-cue commands with sf=0 now wrap (FC - colour) to 32 bits before IR saturation, RTPT computes MAC0/IR0 and their flags for the last vector only, and the MVMVA far-colour bug (tx=2) also applies with the garbage matrix (mx=3). |
 | input/pad | can't run | Interactive pad viewer. |
 | mdec/4bit, mdec/8bit | fail | The block is never read out: with block size 32 words and 8 words to read, BCR has 0 blocks, and PCX transfers nothing. `mem.c:dma_run` (words = bs * bc). The reference log comes from an older build of the test. |
 | mdec/frame (4 programs) | fail | The decoded picture is blocky noise in all four variants (DMA and PIO, 15/24-bit). Games' videos decode correctly, so the problem is specific to this setup. Suspects: the uploaded IDCT table or the PIO read order. `mdec.c`. |

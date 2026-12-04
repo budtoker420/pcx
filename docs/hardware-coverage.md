@@ -212,13 +212,13 @@ Snapshot: written against the runtime as of December 2026.
 | Memory card events F0000011h / F4000001h (4, 100h, 2000h, 8000h) | card I/O completion | partial (only 4 / 100h / 8000h; no 2000h eject, no 8001h) | bios.c:card_events_raise |
 | Hardware events F0000001h-F000000Bh | BIOS default IRQ handlers | missing | - |
 | CD events F0000003h (10h,20h,40h,80h,8000h) | BIOS CD driver | missing | - |
-| Exception event F0000010h | BRK / bad syscall / overflow | partial (BRK 1000h and SYS(04h+) 4000h; no overflow or address-error exceptions) | cpu.c:do_syscall, do_break |
+| Exception event F0000010h | BRK / bad syscall / overflow | partial (BRK 1000h, SYS(04h+) 4000h, unresolved RI/IBE 1000h; no overflow or address-error exceptions) | cpu.c:do_syscall, do_break, raise_exc |
 | EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | implemented (PCB, TCB and EvCB copied to kernel RAM on every change; writes by the game are not read back; no ExCB) | bios.c:ev_store, tcb_store |
 | Interrupt chain (4 priorities) with verifier/handler pairs | SysEnqIntRP structures | implemented | bios.c:bios_irq |
 | Auto-acknowledge of VBlank/timer IRQs (ChangeClearPAD/RCnt) | | implemented | bios.c:bios_irq |
 | Exception vector 80000080h, games patching it | custom low-level handler | implemented for IRQs (a changed vector runs in the interpreter; C(06h) passes on to the BIOS chain; syscalls stay native) | cpu.c:exception_irq |
-| COP0 EPC/Cause/BadVaddr on exceptions | | partial (Cause.IP2 only; EPC not written) | cpu.c:exception_irq |
-| CPU exceptions: overflow (ADD/ADDI/SUB), address error, bus error, COP unusable | | missing (overflow treated as ADDU; RI is fatal) | cpu.c:exec_one |
+| COP0 EPC/Cause/BadVaddr on exceptions | | partial (RI, CpU and IBE set EPC, Cause (code, CE, BD) and BadVaddr for IBE; IRQs set Cause.IP2 only, EPC not written) | cpu.c:raise_exc, exception_irq |
+| CPU exceptions: overflow (ADD/ADDI/SUB), address error, bus error, COP unusable, reserved instruction | | partial (interpreter: reserved instructions raise RI; COP1-3 and LWC/SWC with SR.CUn clear raise CpU (LWC0/SWC0 need CU0 even in kernel mode); other COP0 commands than RFE do nothing, as on the console; instruction fetch from the scratchpad and I/O ports raises IBE, except in the DMA and SPU registers, where code runs as on the console. The exception goes to a game's own 80000080h handler, else the kernel saves the TCB and calls the hook at 300h; with neither, RI/IBE stop with an error and CpU runs the instruction. Overflow is treated as ADDU; no address-error or data bus-error exceptions; recompiled code still treats RI as fatal) | cpu.c:raise_exc, exec_one, interp_run |
 | COP0 debug registers (BPC, BDA, DCIC) | hardware breakpoints | missing | - |
 | Kernel RAM tables A0/B0/C0 at 200h/874h/674h | | partial (filled with a dummy address) | bios.c:bios_init |
 | PS-X EXE boot: header, t_addr, sp from header or SYSTEM.CNF | | implemented (BSS memfill in the header ignored, RAM starts zeroed) | main.c:main |
@@ -304,12 +304,12 @@ bit is reported in GPUSTAT bit 10.
 
 | Cmd | Spec summary | Status | Where |
 |---|---|---|---|
-| RTPS 01h / RTPT 30h | perspective transform (UNR divide, IR3 quirk, DQA/DQB for each vector) | implemented | gte.c:rtp |
+| RTPS 01h / RTPT 30h | perspective transform (UNR divide, IR3 quirk; RTPT computes DQA/DQB, MAC0/IR0 and their flags for the last vector only) | implemented | gte.c:rtp |
 | NCLIP 06h | normal clipping (MAC0) | implemented | gte.c:gte_command |
 | OP 0Ch | outer product | implemented | gte.c:gte_command |
-| DPCS 10h / DPCT 2Ah | depth cue single / triple | implemented | gte.c:depth_cue |
+| DPCS 10h / DPCT 2Ah | depth cue single / triple ((FC - colour) wraps to 32 bits in MAC before IR saturates) | implemented | gte.c:depth_cue |
 | INTPL 11h | interpolate IR to far colour | implemented | gte.c:gte_command |
-| MVMVA 12h | matrix x vector + translation (mx=3 garbage matrix, cv=2 FC bug) | implemented | gte.c:gte_command |
+| MVMVA 12h | matrix x vector + translation (mx=3 garbage matrix, cv=2 FC bug, also combined) | implemented | gte.c:gte_command |
 | NCDS 13h / NCDT 16h | normal colour depth cue | implemented | gte.c:ncd |
 | CDP 14h | colour depth cue | implemented | gte.c:gte_command |
 | NCCS 1Bh / NCCT 3Fh | normal colour colour | implemented | gte.c:ncc |
@@ -572,7 +572,7 @@ bit is reported in GPUSTAT bit 10.
 | Expansion 1 1F000000h | | implemented (reads FFh, no ROM header) | mem.c:io_read_ |
 | Expansion 2 1F802000h (DUART, POST 1F802041h) | | partial (writes ignored, reads 0) | mem.c:io_read_ |
 | Expansion 3 1FA00000h | | partial (reads 0) | mem.c:io_read_ |
-| Unaligned access / bus error exceptions | | missing | - |
+| Unaligned access / bus error exceptions | | partial (bus error on instruction fetch from the scratchpad and I/O ports, see 1; no address-error or data bus-error exceptions) | cpu.c:interp_run |
 | Load delay slot | | implemented (interpreter) | cpu.c:step |
 
 ---
@@ -635,5 +635,5 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 
 Lower priority: SIO1 link cable; mouse, GunCon and multitap; BIOS
 `cdrom:` device and the A(A4h)-A(A6h) CD functions (rarely used by retail
-games, which use libcd); CPU overflow and address-error exceptions; COP0
+games, which use libcd); CPU overflow, address-error and data bus-error exceptions; COP0
 breakpoints; expansion port devices.
