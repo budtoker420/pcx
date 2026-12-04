@@ -2,8 +2,25 @@
  * Includes XA-ADPCM decoding and LibCrypt subchannel data from the SBI file. */
 #include "psx.h"
 
-#define SECTOR_RATE_1X (CPU_HZ / 75)
-#define ACK_DELAY 25000
+#define SECTOR_RATE_1X (CPU_HZ / 75)   /* = CPU clock * 930h / 4 / 44100 Hz, as documented */
+
+/* Response timings in CPU cycles: the documented averages, measured on a
+ * PAL PSone. The first response (INT3) comes this long after the command
+ * is written; most commands answer like Getstat. */
+#define T_FIRST       0xC4E1     /* Getstat, motor on */
+#define T_FIRST_STOP  0x5CF4     /* Getstat, motor stopped */
+#define T_FIRST_INIT  0x13CCE    /* Init (and ReadTOC, documented as similar) initialise first */
+/* Second responses (INT2), counted from the first */
+#define T_GETID       0x4A00
+#define T_PAUSE_1X    0x21181C   /* about 5 sectors */
+#define T_PAUSE_2X    0x10BD93
+#define T_PAUSE_IDLE  0x1DF2     /* already paused */
+#define T_STOP_1X     0xD38ACA
+#define T_STOP_2X     0x18A6076
+#define T_STOP_IDLE   0x1D7B     /* already stopped */
+/* Init's second response depends on spin-up and seek time, which are not
+ * documented; the ps1-tests console averages about 400000 cycles. */
+#define T_INIT_DONE   400000
 
 static FILE *disc;
 static uint32_t disc_sectors;
@@ -633,18 +650,27 @@ static void exec_command(uint8_t c) {
         }
         break;
     case 0x07: resp1(3, stat); stat |= 0x02; second_response_later(50000); break; /* MotorOn */
-    case 0x08: have_last = 0; reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD); resp1(3, stat); stat &= ~0xE2; second_response_later(100000); break; /* Stop */
-    case 0x09:                                                          /* Pause */
+    case 0x08: {                                                        /* Stop */
+        int spinning = stat & 0x02;
+        have_last = 0; reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        resp1(3, stat);
+        stat &= ~0xE2;
+        second_response_later(!spinning ? T_STOP_IDLE : (mode & 0x80) ? T_STOP_2X : T_STOP_1X);
+        break;
+    }
+    case 0x09: {                                                        /* Pause */
+        int active = reading || playing;
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         stat &= ~0xE0;
-        second_response_later(30000);
+        second_response_later(!active ? T_PAUSE_IDLE : (mode & 0x80) ? T_PAUSE_2X : T_PAUSE_1X);
         break;
+    }
     case 0x0A:                                                          /* Init */
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         mode = 0x00; size_mode = 0; stat = shell_open ? 0x10 : (uint8_t)(0x02 | (stat & 0x10));
-        second_response_later(80000);
+        second_response_later(T_INIT_DONE);
         break;
     case 0x0B: muted = 1; LOGN(2, "CD mute"); resp1(3, stat); break;
     case 0x0C: muted = 0; resp1(3, stat); break;
@@ -696,7 +722,7 @@ static void exec_command(uint8_t c) {
         break;
     case 0x1A:                                                          /* GetID */
         if (shell_open) { b[0] = 0x11; b[1] = 0x80; push_resp(5, b, 2); break; }
-        resp1(3, stat); second_response_later(20000);
+        resp1(3, stat); second_response_later(T_GETID);
         break;
     case 0x1E: resp1(3, stat); second_response_later(200000); break;   /* ReadTOC */
     case 0x03: {                                                        /* Play [track] */
@@ -717,6 +743,12 @@ static void exec_command(uint8_t c) {
         resp_err(0x40);
         break;
     }
+}
+
+/* When the first response to a command arrives (see the timing table). */
+static uint64_t first_response_delay(uint8_t c) {
+    if (c == 0x0A || c == 0x1E) return T_FIRST_INIT;
+    return (stat & 0x02) ? T_FIRST : T_FIRST_STOP;
 }
 
 static void cmd_event(uint64_t when) {
@@ -838,7 +870,7 @@ void cdrom_write(uint32_t reg, uint8_t v) {
             busy = 1;
             cmd_stage = 1;
             nresp = resp_pos = 0;
-            sched_set(EV_CDROM, g_cpu.cyc + ACK_DELAY, cmd_event);
+            sched_set(EV_CDROM, g_cpu.cyc + first_response_delay(v), cmd_event);
             break;
         case 3: atv_pend[2] = v; break;   /* right -> right */
         }
