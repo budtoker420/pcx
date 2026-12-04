@@ -248,6 +248,42 @@ int library_read_boot(const char *image, uint8_t **out, uint32_t *size) {
     return *out != NULL;
 }
 
+/* A bare PS-X EXE (homebrew, test programs), run without a disc. The region
+ * text in the header ("... North America area", "... Europe area") picks
+ * NTSC or PAL timing; without one it is NTSC. Logs go to logs\<serial>\
+ * with serial SLUS-EXE, SLPS-EXE or SLES-EXE. Returns 0 if the file is not
+ * a PS-X EXE (it is then treated as a disc image). */
+int library_open_exe(const char *path, uint8_t **out, uint32_t *size) {
+    *out = NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *d = n >= 0x800 && n <= 0x200800 ? malloc((size_t)n) : NULL;
+    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
+    fclose(f);
+    if (!d || memcmp(d, "PS-X EXE", 8)) { free(d); return 0; }
+    char region[64];
+    memcpy(region, d + 0x4C, sizeof region - 1);
+    region[sizeof region - 1] = 0;
+    memset(&g_running, 0, sizeof g_running);
+    g_running.platform = PLATFORM_PS1;
+    snprintf(g_running.serial, sizeof g_running.serial, "%s",
+             strstr(region, "Europe") ? "SLES-EXE" : strstr(region, "Japan") ? "SLPS-EXE" : "SLUS-EXE");
+    const char *base = strrchr(path, '\\'), *base2 = strrchr(path, '/');
+    if (base2 > base) base = base2;
+    base = base ? base + 1 : path;
+    snprintf(g_running.title, sizeof g_running.title, "%s", base);
+    snprintf(g_running.release, sizeof g_running.release, "PS-X EXE");
+    snprintf(g_running.boot, sizeof g_running.boot, "%s", base);
+    sha1_hex(d, (uint32_t)n, g_running.sha1);
+    g_game = &g_running;
+    *out = d;
+    *size = (uint32_t)n;
+    return 1;
+}
+
 /* ---------------------------------------------------------- scanning */
 /* cached identification: [discs] path = size,mtime,serial,stack,sha1,boot */
 static int identify_cached(const char *path, GameInfo *g) {

@@ -36,6 +36,8 @@ static int g_keys[256];
 
 /* disc swap (F7, --disc2): cdrom.c opens and closes the shell, library.c
  * finds the other discs of the game */
+int library_open_exe(const char *path, uint8_t **out, uint32_t *size);   /* library.c: bare PS-X EXE */
+void bios_set_tty(const char *path);                                      /* bios.c: --tty */
 void cdrom_open_shell(void);
 int cdrom_close_shell(const char *path);
 int cdrom_shell_is_open(void);
@@ -662,7 +664,7 @@ int main(int argc, char **argv) {
     QueryPerformanceFrequency(&qpf);
     timeBeginPeriod(1);
 
-    const char *disc_arg = NULL, *game_arg = NULL;
+    const char *disc_arg = NULL, *game_arg = NULL, *tty_arg = NULL;
     load_settings();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) g_exit_after = atoi(argv[++i]);
@@ -676,20 +678,30 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--adapter") && i + 1 < argc) snprintf(g_adapter, sizeof g_adapter, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game_arg = argv[++i];
         else if (!strcmp(argv[i], "--disc2") && i + 1 < argc) g_disc2_arg = argv[++i];
+        else if (!strcmp(argv[i], "--tty") && i + 1 < argc) tty_arg = argv[++i];
         else disc_arg = argv[i];
     }
     extern int g_gpu_scale;
     int want_scale = g_gpu_scale;
     if (g_want_hw) g_gpu_scale = 1;   /* no software high-res buffer unless needed */
 
-    /* which game: a disc on the command line, --game <id>, or the picker */
+    /* which game: a PS-X EXE or a disc on the command line, --game <id>, or
+     * the picker. A bare PS-X EXE runs with an empty drive. */
     char disc_path[MAX_PATH];
-    if (!library_choose(disc_arg, game_arg, disc_path, sizeof disc_path)) return 0;
-    prof_start();
-    migrate_saves();
-    LOG("game: %s (%s), disc %s", g_game_title, g_game->release, disc_path);
-    if (!cdrom_open(disc_path)) msgbox_fatal("Could not open the disc image.");
-    snprintf(g_disc_path, sizeof g_disc_path, "%s", disc_path);
+    uint8_t *exe = NULL;
+    uint32_t size = 0;
+    if (disc_arg && library_open_exe(disc_arg, &exe, &size)) {
+        prof_start();
+        LOG("game: %s (%s), no disc", g_game_title, g_game->release);
+    } else {
+        if (!library_choose(disc_arg, game_arg, disc_path, sizeof disc_path)) return 0;
+        prof_start();
+        migrate_saves();
+        LOG("game: %s (%s), disc %s", g_game_title, g_game->release, disc_path);
+        if (!cdrom_open(disc_path)) msgbox_fatal("Could not open the disc image.");
+        snprintf(g_disc_path, sizeof g_disc_path, "%s", disc_path);
+    }
+    if (tty_arg) bios_set_tty(tty_arg);
 
     g_frame = calloc((size_t)4096 * 2048, 4);
     cpu_init();
@@ -702,19 +714,22 @@ int main(int argc, char **argv) {
     bios_init();
 
     /* boot executable named in SYSTEM.CNF (PS-X EXE: 2 KB header + text) */
-    uint8_t *exe;
-    uint32_t size;
-    if (!library_read_boot(disc_path, &exe, &size) || size < 0x800 || memcmp(exe, "PS-X EXE", 8))
+    if (!exe && (!library_read_boot(disc_path, &exe, &size) || size < 0x800 || memcmp(exe, "PS-X EXE", 8)))
         msgbox_fatal("The disc's boot executable could not be read.");
-    uint32_t pc, gp, taddr, tsize, saddr, ssize;
+    uint32_t pc, gp, taddr, tsize, baddr, bsize, saddr, ssize;
     memcpy(&pc, exe + 0x10, 4);
     memcpy(&gp, exe + 0x14, 4);
     memcpy(&taddr, exe + 0x18, 4);
     memcpy(&tsize, exe + 0x1C, 4);
+    memcpy(&baddr, exe + 0x28, 4);
+    memcpy(&bsize, exe + 0x2C, 4);
     memcpy(&saddr, exe + 0x30, 4);
     memcpy(&ssize, exe + 0x34, 4);
     if (tsize > size - 0x800) tsize = size - 0x800;
+    if ((taddr & 0x1FFFFF) + tsize > 0x200000) tsize = 0x200000 - (taddr & 0x1FFFFF);
     memcpy(g_ram + (taddr & 0x1FFFFF), exe + 0x800, tsize);
+    /* memfill (b_addr, b_size): zeroed before the program starts */
+    if (bsize && (baddr & 0x1FFFFF) + bsize <= 0x200000) memset(g_ram + (baddr & 0x1FFFFF), 0, bsize);
     free(exe);
     g_game->entry = pc; g_game->gp = gp;
     g_game->text_lo = taddr; g_game->text_hi = taddr + tsize;

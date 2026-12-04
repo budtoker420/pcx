@@ -650,14 +650,27 @@ static void heap_free(uint32_t a) {
 #define RET(v) (c->r[2] = (uint32_t)(v))
 
 /* BIOS console (TTY): games print debug text through putchar/puts/printf.
- * Output is collected per line and written to the game's log. */
+ * Output is collected per line and written to the game's log, and with
+ * --tty also to a file, unchanged. */
 static char tty_line[256];
 static int tty_len;
+static FILE *tty_file;
+static uint32_t tty_bytes, tty_lines;   /* a runaway program stops at 64 MB / 20000 log lines */
+void bios_set_tty(const char *path) {
+    if (tty_file) fclose(tty_file);
+    tty_file = path ? fopen(path, "wb") : NULL;
+    if (path && !tty_file) LOG("--tty: cannot write %s", path);
+}
 static void tty_putc(int ch) {
     ch &= 0xFF;
+    if (tty_file) {
+        if (++tty_bytes <= (64u << 20)) { fputc(ch, tty_file); if (ch == '\n') fflush(tty_file); }
+        else { fputs("\n[--tty: output stopped at 64 MB]\n", tty_file); fclose(tty_file); tty_file = NULL; }
+    }
     if (ch == '\n' || tty_len >= (int)sizeof tty_line - 1) {
         tty_line[tty_len] = 0;
-        if (tty_len) LOG("console: %s", tty_line);
+        if (tty_len && ++tty_lines <= 20000) LOG("console: %s", tty_line);
+        else if (tty_len && tty_lines == 20001) LOG("console: further output is not logged");
         tty_len = 0;
         if (ch == '\n') return;
     }
@@ -1030,7 +1043,9 @@ int bios_call(CPU *c, uint32_t vec) {
             RET(fh[fd].pos); return 1;
         }
         case 0x34: RET(file_rw(c, (int)A0, A1, (int)A2, 0)); return 1;
-        case 0x35: RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
+        case 0x35:                                             /* write(fd, buf, len); fd 1 is the console */
+            if (A0 == 1) { for (uint32_t i = 0; i < A2; i++) tty_putc((int)mem_r8(A1 + i)); RET(A2); return 1; }
+            RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
         case 0x36: if ((int)A0 >= 2 && (int)A0 < 16) fh[A0].used = 0; RET(A0); return 1;
         case 0x42:
             read_guest_str(A0, path, sizeof path);
