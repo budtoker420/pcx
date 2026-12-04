@@ -362,12 +362,12 @@ bit is reported in GPUSTAT bit 10.
 | CD audio input (vol 1B0h/1B2h, enable, reverb) | | implemented | spu.c:gen_sample |
 | External audio input (bits 1/3, vol 1B4h) | | missing (no device) | - |
 | Capture buffers (CD L/R, voice 1/3 at 0-FFFh) | | implemented | spu.c:capture |
-| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | partial (manual-write FIFO follows the mode; DMA data is accepted in any mode) | spu.c:spu_write, fifo_flush |
+| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | implemented (manual-write FIFO and DMA4 follow the mode: DMA4 block transfers wait for DMA-write/DMA-read mode; a sync-mode-0 transfer in another mode is ignored, reads give 0) | spu.c:spu_write, fifo_flush, spu_dma_request; mem.c:dma_run |
 | Transfer control 1ACh | | partial (bits 2-3 gate capture IRQs and STATX bit 11; other bits ignored) | spu.c:capture |
 | Manual FIFO 1A8h | | implemented (32 halfwords, written in manual-write mode; no delay) | spu.c:spu_write |
-| DMA4 read/write | | implemented | spu.c:spu_dma_write/read |
+| DMA4 read/write | | implemented (only in the matching transfer mode) | spu.c:spu_dma_write/read |
 | SPUSTAT bits 0-5 mirror, 6 IRQ | | implemented | spu.c:spu_read |
-| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | implemented (bit 10 always 0: transfers finish at once) | spu.c:spu_read |
+| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | implemented (bit 10 set while DMA4 moves data in a DMA mode; manual-FIFO writes finish at once, bit 10 stays 0 for them) | spu.c:spu_read |
 | Mute / enable (SPUCNT bits 14/15) | | implemented | spu.c:gen_sample |
 
 ---
@@ -603,8 +603,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 10. ~~**(D) Timer 0/1 sync modes and dot-clock rate.**~~ Done (blanking
     windows approximated, not taken from GP1(06h)/GP1(07h)).
 11. ~~**(E) SPU volume sweep.**~~ Done (shared envelope generator with ADSR).
-12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA
-    data is still accepted in any mode).
+12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA4
+    follows the transfer mode; STATX bit 10 during DMA4).
 13. ~~**(E) SPU capture buffers and IRQ on capture/reverb.**~~ Done.
 14. **(D) Krom2RawAdd / BIOS ROM contents.** Will stay "not available" (-1):
     PCX must not ship Sony's Kanji font or ROM data. Japanese games that draw

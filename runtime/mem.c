@@ -56,12 +56,20 @@ static void ram_wr(uint32_t a, uint32_t v) { memcpy(g_ram + (a & 0x1FFFFC), &v, 
 
 static void dma_run(int ch);
 static int mdec_out_pending;
+static int spu_pending;          /* DMA4 waits for the SPU's DMA request (transfer mode) */
 static int dma_looping;          /* channel 2 is walking an endless linked list */
 int g_gpu_dma_looping;           /* gpu.c: the GPU is being fed without end */
 uint32_t g_gpu_packet_addr;
 int mdec_out_ready(void);
 
 /* Called by the MDEC when decoded data is available. */
+int dma_busy(int ch) { return (dma_chcr[ch] & 0x01000000u) && !(ch == 4 && spu_pending); }   /* moving data */
+
+/* Called by the SPU when its transfer mode changes. */
+void dma_spu_request(void) {
+    if (spu_pending && (dma_chcr[4] & 0x01000000u) && spu_dma_request(dma_chcr[4] & 1)) { spu_pending = 0; dma_run(4); }
+}
+
 void dma_mdec_out_ready(void) {
     if (mdec_out_pending && (dma_chcr[1] & 0x01000000u)) { mdec_out_pending = 0; dma_run(1); }
 }
@@ -110,6 +118,14 @@ static void dma_run(int ch) {
             uint32_t wait = g_gpu_busy_until > now + n ? (uint32_t)(g_gpu_busy_until - now) : n;
             dma_schedule_done(ch, wait);
         }
+        return;
+    }
+    if (ch == 4 && sync == 1 && !spu_dma_request(from_ram)) {
+        /* SPU block transfers move only on the SPU's request, which it gives
+         * in the matching transfer mode (SPUCNT bits 4-5: 2 = DMA write,
+         * 3 = DMA read): until then the channel stays busy and waits */
+        spu_pending = 1;
+        LOGN(2, "DMA4 %s waits for the SPU transfer mode", from_ram ? "write" : "read");
         return;
     }
     if (sync == 0) {
@@ -179,6 +195,7 @@ void dma_write(uint32_t r, uint32_t v) {
     case 0x8:
         if (ch == 6) v = (v & 0x51000000u) | 2;
         dma_chcr[ch] = v;
+        if (ch == 4) spu_pending = 0;
         if (ch == 2 && dma_looping) {            /* CPU stops (or restarts) the endless walk */
             dma_looping = 0;
             g_gpu_dma_looping = 0;
