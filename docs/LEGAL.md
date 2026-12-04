@@ -24,7 +24,7 @@ documentation of interfaces and behaviour. See `docs/SOURCES.md`.
 ## What PCX contains
 
 PCX contains no game code, game data, game assets or BIOS code. The files under
-`games/` hold only facts about particular releases (titles, serial numbers,
+`profiles/` hold only facts about particular releases (titles, serial numbers,
 SHA-1 hashes of boot executables, and memory addresses used as hints) so that a
 disc can be recognised. Everything PCX runs is read at run time, or at build
 time on your own machine, from disc images you provide.

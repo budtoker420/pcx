@@ -1,6 +1,6 @@
 """Static recompiler: PS-X EXE and its overlays (MIPS R3000A) -> C.
 
-Usage: python recompile.py <games/ID> <build/ID>
+Usage: python recompile.py <profiles/ID> <build/ID>
 (after prepare_disc.py has extracted the executable into build/ID/extracted)
 
 Each guest function becomes `void f_XXXXXXXX(CPU *c)` (overlay functions:
@@ -892,7 +892,7 @@ def c_str(s):
 
 
 def main():
-    """Usage: recompile.py <games/ID> <build/ID>"""
+    """Usage: recompile.py <profiles/ID> <build/ID>"""
     import configparser
     game_dir, build_dir = sys.argv[1], sys.argv[2]
     prof = configparser.ConfigParser(inline_comment_prefixes=(';', '#'))

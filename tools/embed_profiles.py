@@ -1,6 +1,6 @@
-"""Compile the game profiles (games/*/profile.ini) into the exe.
+"""Compile the game profiles (profiles/*/profile.ini) into the exe.
 
-Usage: python embed_profiles.py <games dir> <output .c>
+Usage: python embed_profiles.py <profiles dir> <output .c>
 Profiles hold only facts about a release (id, title, release text, SHA-1 of
 the boot executable, whether an .sbi is required) -- no game code or data.
 """

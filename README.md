@@ -114,15 +114,15 @@ empty.
 
 ## Profiles (optional)
 
-`games/<id>/profile.ini` can describe a release: title, release text, whether
+`profiles/<id>/profile.ini` can describe a release: title, release text, whether
 an `.sbi` is required, and analysis hints (overlays, entry points) for the
 translator. A profile is matched by the SHA-1 of the disc's boot executable.
 Games run without one.
 
 | Profile | Game | Release |
 |---|---|---|
-| `games/spyro2-pal` | Spyro 2: Gateway to Glimmer | Europe (En,Fr,De,Es,It), SCES-02104 |
-| `games/tekken2-pal` | Tekken 2 | Europe, SCES-00255 |
+| `profiles/spyro2-pal` | Spyro 2: Gateway to Glimmer | Europe (En,Fr,De,Es,It), SCES-02104 |
+| `profiles/tekken2-pal` | Tekken 2 | Europe, SCES-00255 |
 
 Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
 
@@ -131,7 +131,7 @@ Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
 | Path | Contents |
 |---|---|
 | `runtime/` | the program: CPU interpreter, BIOS, GPU (software and Direct3D 11), GTE, SPU, CD-ROM, MDEC, SIO, library and picker, Windows host |
-| `games/` | optional per-release profiles |
+| `profiles/` | optional per-release profiles |
 | `tools/` | developer tools: disc reader, the MIPS-to-C reference recompiler and analysis (basis for the translator), test and profiling helpers |
 | `build/` | the program and your games, saves and settings (never commit or share) |
 | `obj/` | compiler output |

@@ -44,7 +44,7 @@ del /q obj\*.obj 2>nul
 
 rem ---- game profiles (titles, hints) are compiled into the exe
 where python >nul 2>nul && (
-  python -I tools\embed_profiles.py games obj\profiles.c || goto :err
+  python -I tools\embed_profiles.py profiles obj\profiles.c || goto :err
 ) || (
   echo note: Python not found, building without game profiles
   > obj\profiles.c echo #include "psx.h"

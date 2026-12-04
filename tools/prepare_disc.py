@@ -5,7 +5,7 @@ boot executable and the overlay entries the recompiler needs into the build
 folder (never part of the project), and records the disc location in the
 runtime's ini file.
 
-Usage: python prepare_disc.py <games/ID> <image.cue|image.bin> <build/ID>
+Usage: python prepare_disc.py <profiles/ID> <image.cue|image.bin> <build/ID>
 """
 import configparser
 import hashlib
