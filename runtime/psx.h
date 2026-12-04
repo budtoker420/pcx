@@ -8,6 +8,10 @@
 #define PAL_LINES 314
 #define PAL_CYCLES_PER_LINE 2157           /* 33868800 / (50 * 314) */
 #define PAL_CYCLES_PER_FRAME (PAL_LINES * PAL_CYCLES_PER_LINE)
+/* NTSC: 263 lines of 3413 video clocks (53.693175 MHz), i.e. about 2153 CPU
+ * cycles per line and 59.8 frames per second. */
+#define NTSC_LINES 263
+#define NTSC_CYCLES_PER_LINE 2153
 
 #define MAGIC_RET 0xBFC0FFF0u              /* return address for host->guest calls */
 
@@ -36,6 +40,7 @@ void irq_check_soon(void);
 void cpu_init(void);
 void cpu_call(CPU *c, uint32_t addr);     /* host calls guest function */
 RecompFn func_lookup(uint32_t addr);
+void cpu_code_loaded(uint32_t addr, uint32_t len);   /* new code in RAM (Load/LoadExec) */
 void exception_irq(CPU *c);
 
 /* bios.c */
@@ -43,6 +48,11 @@ void bios_init(void);
 int bios_call(CPU *c, uint32_t vec);      /* vec = 0xA0/0xB0/0xC0 */
 void bios_irq(CPU *c);                    /* runs chain + hooks; may longjmp */
 void bios_vblank_pads(void);
+int bios_vector_patched(void);            /* game installed its own 80000080h handler */
+void bios_change_thread_tcb(CPU *c, uint32_t tcb);
+void bios_deliver_event(uint32_t cls, uint32_t spec);
+int cpu_in_custom_exception(void);
+void cpu_exception_return(CPU *c);        /* leave the game's handler (longjmp) */
 
 /* dma.c / mem.c */
 void dma_write(uint32_t reg, uint32_t v);
@@ -54,6 +64,9 @@ uint32_t timers_read(uint32_t reg);
 void timers_write(uint32_t reg, uint32_t v);
 int video_line(void);
 uint64_t video_frame(void);
+int video_pal(void);                      /* 1 = PAL 50 Hz timing, 0 = NTSC 60 Hz */
+uint32_t video_frame_cycles(void);        /* CPU cycles per video frame */
+void video_set_mode(uint32_t gp1_08);     /* GP1(08h) written: PAL/NTSC, dot clock */
 
 /* gpu.c */
 void gpu_init(void);
@@ -99,6 +112,7 @@ void mdec_write(uint32_t reg, uint32_t v);
 
 /* host platform (main.c) */
 typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; } PadState;
+int sio_pad2_poll(PadState *p);           /* controller port 2 (XInput controller 2): 1 if connected */
 void host_poll(PadState *p0);
 void host_present(void);
 void host_audio_push(const int16_t *stereo, int frames);

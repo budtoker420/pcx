@@ -29,6 +29,14 @@ SHA-1 hashes of boot executables, and memory addresses used as hints) so that a
 disc can be recognised. Everything PCX runs is read at run time, or at build
 time on your own machine, from disc images you provide.
 
+### BIOS ROM contents
+
+The console's BIOS ROM also holds data that is not code: the Kanji font that
+`Krom2RawAdd` (B(51h)) and `Krom2Offset` (B(53h)) point into, and version
+strings. PCX does not ship this data and will not: those calls return -1 ("not
+available"), and reads from the ROM area (1FC00000h) return 0. Japanese games
+that draw text with the BIOS font show blanks there instead.
+
 ## What you must supply
 
 - **Your own disc images.** Make them yourself from PlayStation discs you own,

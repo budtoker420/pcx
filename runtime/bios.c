@@ -10,16 +10,42 @@
 static void card_events_raise(uint32_t spec);
 static void card_queue(uint32_t spec);
 
+/* Kernel RAM. The event and thread control blocks are kept on the host, and
+ * copied to kernel RAM in the documented layout whenever they change, for
+ * games that read them; the table of tables at 100h points to them. */
+#define KRAM_EVCB 0x0000A000u     /* NEVENTS x 1Ch: class, status, spec, mode, func */
+#define KRAM_TCB  0x0000A400u     /* NTHREADS x C0h: status, -, r0-r31, epc, hi, lo, sr, cause */
+#define KRAM_PCB  0x0000AA00u     /* pointer to the current TCB */
+#define KSEG0(a) (0x80000000u | (a))
+
+/* The exception vector at 80000080h: by default four opcodes that enter the
+ * BIOS handler (C(06h)). A game that writes its own handler there gets it
+ * called on interrupts (cpu.c:exception_irq). */
+static const uint32_t exc_vector[4] = {
+    0x241A00C0u,   /* addiu k0, zero, 0C0h */
+    0x03400008u,   /* jr k0 */
+    0x24090006u,   /* addiu t1, zero, 6   (C(06h) ExceptionHandler) */
+    0x00000000u,
+};
+#define KRAM_EXC_COPY 0x00000E80u /* the same opcodes, where C(06h) points */
+
 /* ------------------------------------------------------------- events */
 typedef struct Event { uint32_t cls, spec, mode, func, status; } Event;
 #define NEVENTS 32
 static Event ev[NEVENTS];
 enum { EvStFREE = 0, EvStDISABLED = 0x1000, EvStACTIVE = 0x2000, EvStALREADY = 0x4000 };
 
+static void ev_store(int i) {
+    uint32_t a = KRAM_EVCB + (uint32_t)i * 0x1C;
+    mem_w32(a + 0x00, ev[i].cls); mem_w32(a + 0x04, ev[i].status); mem_w32(a + 0x08, ev[i].spec);
+    mem_w32(a + 0x0C, ev[i].mode); mem_w32(a + 0x10, ev[i].func);
+}
+
 static uint32_t open_event(uint32_t cls, uint32_t spec, uint32_t mode, uint32_t func) {
     for (int i = 0; i < NEVENTS; i++) {
         if (ev[i].status == EvStFREE) {
             ev[i] = (Event){ cls, spec, mode, func, EvStDISABLED };
+            ev_store(i);
             LOG("OpenEvent(%08X,%04X,%04X,%08X) -> %d", cls, spec, mode, func, i);
             return 0xF1000000u | i;
         }
@@ -31,13 +57,44 @@ static void deliver_event(CPU *c, uint32_t cls, uint32_t spec) {
     for (int i = 0; i < NEVENTS; i++) {
         Event *e = &ev[i];
         if (e->status != EvStACTIVE || e->cls != cls || e->spec != spec) continue;
-        if (e->mode == 0x2000) e->status = EvStALREADY;
+        if (e->mode == 0x2000) { e->status = EvStALREADY; ev_store(i); }
         else if (e->mode == 0x1000 && e->func) {
             uint32_t save[32]; memcpy(save, c->r, sizeof save);
             cpu_call(c, e->func);
             memcpy(c->r, save, sizeof save);
         }
     }
+}
+
+/* WaitEvent B(0Ah): 0 if the event is disabled; otherwise waits until it is
+ * ready, returns 1 and sets it busy again. While waiting, time skips to the
+ * next hardware event (interrupts deliver the event). On the console a
+ * callback event (mode 1000h) never becomes ready and WaitEvent hangs;
+ * here it returns 0, as does a wait of over 10 seconds. */
+static int wait_event(CPU *c, int i) {
+    Event *e = &ev[i];
+    if (e->status != EvStACTIVE && e->status != EvStALREADY) return 0;
+    if (e->status != EvStALREADY) {
+        static int logged;
+        if (e->mode == 0x1000) {
+            if (!logged++) LOG("WaitEvent(%d) on a callback event would hang the console; returns 0", i);
+            return 0;
+        }
+        static int first = 1;
+        if (first) { first = 0; LOG("WaitEvent(%d, class %08X spec %04X): blocking until delivered", i, e->cls, e->spec); }
+        uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
+        while (e->status == EvStACTIVE && c->cyc < limit) {
+            if (c->evt > c->cyc) c->cyc = c->evt;
+            run_events(c);
+        }
+        if (e->status != EvStALREADY) {
+            if (!logged++) LOG("WaitEvent(%d, class %08X spec %04X): not delivered within 10 s; returns 0", i, e->cls, e->spec);
+            return 0;
+        }
+    }
+    e->status = EvStACTIVE;
+    ev_store(i);
+    return 1;
 }
 
 /* ------------------------------------------------------- interrupt chain */
@@ -110,30 +167,35 @@ void bios_vblank_pads(void) {
     memset(&ps, 0, sizeof ps);
     ps.buttons = 0xFFFF;
     host_poll(&ps);
+    PadState p2;
+    int have2 = sio_pad2_poll(&p2);
     /* B0:15's button word holds the pad data with 0 = pressed, the two button
      * bytes swapped (first byte in bits 8-15: Start = bit 11, Up = bit 12,
      * Cross = bit 6, as in PsyQ's PAD* masks), pad 2 in the upper half (none
      * connected: all 1s). libapi's PadRead inverts it. */
     uint32_t sw = ((uint32_t)(ps.buttons & 0xFF) << 8) | (ps.buttons >> 8);
-    pad_old_value = ~sw & 0xFFFF;                      /* 1 = pressed (B0:16's result) */
-    if (pad_old_dest) mem_w32(pad_old_dest, sw | 0xFFFF0000u);
+    uint32_t sw2 = have2 ? (((uint32_t)(p2.buttons & 0xFF) << 8) | (p2.buttons >> 8)) : 0xFFFF;
+    pad_old_value = (~sw & 0xFFFF) | ((~sw2 & 0xFFFF) << 16);   /* 1 = pressed (B0:16's result) */
+    if (pad_old_dest) mem_w32(pad_old_dest, sw | (sw2 << 16));
     if (!pad_started) return;
-    if (pad_buf[0]) {
-        uint32_t b = pad_buf[0];
+    for (int n = 0; n < 2; n++) {
+        const PadState *q = n ? &p2 : &ps;
+        uint32_t b = pad_buf[n];
+        if (!b) continue;
+        if (n && !have2) { mem_w8(b + 0, 0xFF); mem_w8(b + 1, 0x00); continue; }   /* no pad */
         mem_w8(b + 0, 0x00);
-        if (ps.analog && pad_siz[0] >= 8) {
+        if (q->analog && pad_siz[n] >= 8) {
             mem_w8(b + 1, 0x73);
-            mem_w8(b + 2, ps.buttons & 0xFF);
-            mem_w8(b + 3, ps.buttons >> 8);
-            mem_w8(b + 4, ps.rx); mem_w8(b + 5, ps.ry);
-            mem_w8(b + 6, ps.lx); mem_w8(b + 7, ps.ly);
+            mem_w8(b + 2, q->buttons & 0xFF);
+            mem_w8(b + 3, q->buttons >> 8);
+            mem_w8(b + 4, q->rx); mem_w8(b + 5, q->ry);
+            mem_w8(b + 6, q->lx); mem_w8(b + 7, q->ly);
         } else {
             mem_w8(b + 1, 0x41);
-            mem_w8(b + 2, ps.buttons & 0xFF);
-            mem_w8(b + 3, ps.buttons >> 8);
+            mem_w8(b + 2, q->buttons & 0xFF);
+            mem_w8(b + 3, q->buttons >> 8);
         }
     }
-    if (pad_buf[1]) { mem_w8(pad_buf[1] + 0, 0xFF); mem_w8(pad_buf[1] + 1, 0x00); }
 }
 
 /* ------------------------------------------------------------ threads */
@@ -146,6 +208,17 @@ void bios_vblank_pads(void) {
 typedef struct { int used, fresh; uint32_t r[32], hi, lo, pc, sr; void *fiber; } GThread;
 static GThread th[NTHREADS];
 static int th_cur;
+
+/* TCB in kernel RAM: 00h status (1000h free, 4000h used), 04h 1000h,
+ * 08h r0-r31, 88h epc, 8Ch hi, 90h lo, 94h sr */
+static void tcb_store(int i) {
+    uint32_t a = KRAM_TCB + (uint32_t)i * 0xC0;
+    mem_w32(a, th[i].used || i == 0 ? 0x4000 : 0x1000);
+    mem_w32(a + 4, 0x1000);
+    for (int k = 0; k < 32; k++) mem_w32(a + 8 + k * 4, th[i].r[k]);
+    mem_w32(a + 0x88, th[i].pc); mem_w32(a + 0x8C, th[i].hi); mem_w32(a + 0x90, th[i].lo); mem_w32(a + 0x94, th[i].sr);
+}
+static void pcb_store(void) { mem_w32(KRAM_PCB, KSEG0(KRAM_TCB + (uint32_t)th_cur * 0xC0)); }
 static void CALLBACK thread_entry(void *arg) {
     int i = (int)(intptr_t)arg;
     cpu_call(&g_cpu, th[i].pc);
@@ -158,6 +231,7 @@ static uint32_t open_thread(uint32_t pc, uint32_t sp, uint32_t gp) {
         th[i].used = 1; th[i].fresh = 1; th[i].pc = pc; th[i].hi = th[i].lo = 0;
         th[i].r[29] = th[i].r[30] = sp; th[i].r[28] = gp;
         if (th[i].fiber) { DeleteFiber(th[i].fiber); th[i].fiber = NULL; }
+        tcb_store(i);
         LOGN(2, "OpenThread(%08X, sp %08X, gp %08X) -> %d", pc, sp, gp, i);
         return 0xFF000000u | (uint32_t)i;
     }
@@ -174,6 +248,8 @@ static void change_thread(CPU *c, uint32_t h) {
     /* each thread has its own status register (interrupt enable); a new
      * thread starts with interrupts enabled, as the BIOS sets up its TCB */
     memcpy(from->r, c->r, sizeof c->r); from->hi = c->hi; from->lo = c->lo; from->sr = c->cop0[12];
+    from->pc = c->r[31];                     /* resumes where its ChangeThread returns */
+    tcb_store(th_cur);
     if (to->fresh) { to->sr = (c->cop0[12] & ~0x3Fu) | 0x401u; to->fresh = 0; }
     memcpy(c->r, to->r, sizeof c->r); c->hi = to->hi; c->lo = to->lo;
     cop0_write(c, 12, to->sr);
@@ -182,15 +258,28 @@ static void change_thread(CPU *c, uint32_t h) {
       LOGN(2, "ChangeThread %d -> %d (sr %08X -> %08X, imask %03X, istat %03X, ra %08X, frame %d)", th_cur, i,
            from->sr, to->sr, g_imask, g_istat, from->r[31], g_frame_no); }
     th_cur = i;
+    pcb_store();
     SwitchToFiber(to->fiber);
     /* switched back: our registers (with v0 = 1) were restored by the switcher */
 }
 
 /* --------------------------------------------------------- memory card */
 #define MC_SIZE 0x20000
-uint8_t g_mc[MC_SIZE];
-#define mc g_mc
-static int mc_loaded;
+/* Two card slots: bu00: / port 00h is slot 1 (saves\<serial>\memcard1.mcd),
+ * bu10: / port 10h slot 2 (memcard2.mcd). Slot 2 holds a card unless
+ * pcx.ini says [memcard] slot2 = 0. A card file is written only when the
+ * game writes to the card. */
+uint8_t g_mc[2][MC_SIZE];
+static int mc_slot;                       /* the card the current call works on */
+#define mc g_mc[mc_slot]
+static int mc_loaded[2];
+
+int mc_present(int slot) {
+    static int slot2 = -1;
+    if (slot2 < 0) slot2 = GetPrivateProfileIntA("memcard", "slot2", 1, host_ini_path()) != 0;
+    return slot == 0 || (slot == 1 && slot2);
+}
+static const char *mc_file(int slot) { return slot ? "memcard2.mcd" : "memcard1.mcd"; }
 
 static void mc_checksum(uint8_t *f) { uint8_t x = 0; for (int i = 0; i < 127; i++) x ^= f[i]; f[127] = x; }
 
@@ -207,17 +296,31 @@ static void mc_format(void) {
     }
     memcpy(mc + 63 * 128, mc, 128);
 }
-void mc_load(void) {
-    if (mc_loaded) return;
-    mc_loaded = 1;
-    FILE *f = fopen(host_save_path("memcard1.mcd"), "rb");
-    if (f && fread(mc, 1, MC_SIZE, f) == MC_SIZE && mc[0] == 'M' && mc[1] == 'C') { fclose(f); return; }
-    if (f) fclose(f);
-    mc_format();
+void mc_load_slot(int slot) {
+    if (mc_loaded[slot]) return;
+    mc_loaded[slot] = 1;
+    int keep = mc_slot;
+    mc_slot = slot;
+    FILE *f = fopen(host_save_path(mc_file(slot)), "rb");
+    if (f && fread(mc, 1, MC_SIZE, f) == MC_SIZE && mc[0] == 'M' && mc[1] == 'C') fclose(f);
+    else { if (f) fclose(f); mc_format(); }
+    mc_slot = keep;
 }
-void mc_save(void) {
-    FILE *f = fopen(host_save_path("memcard1.mcd"), "wb");
-    if (f) { fwrite(mc, 1, MC_SIZE, f); fclose(f); }
+void mc_save_slot(int slot) {
+    FILE *f = fopen(host_save_path(mc_file(slot)), "wb");
+    if (f) { fwrite(g_mc[slot], 1, MC_SIZE, f); fclose(f); }
+}
+static void mc_load(void) { mc_load_slot(mc_slot); }
+static void mc_save(void) { mc_save_slot(mc_slot); }
+
+/* "bu00:" -> slot 0, "bu10:" -> slot 1 (selected for the following calls);
+ * -1 for other devices or an empty slot */
+static int mc_select(const char *path) {
+    int slot = !strncmp(path, "bu00:", 5) ? 0 : !strncmp(path, "bu10:", 5) ? 1 : -1;
+    if (slot < 0 || !mc_present(slot)) return -1;
+    mc_slot = slot;
+    mc_load();
+    return slot;
 }
 static uint8_t *mc_dir(int blk) { return mc + (blk + 1) * 128; }   /* blk 0..14 */
 
@@ -238,7 +341,7 @@ static int wildcard_match(const char *pat, const char *s) {
     return *s == 0;
 }
 
-typedef struct FileH { int used, first_blk, pos, size, mode; } FileH;
+typedef struct FileH { int used, first_blk, pos, size, mode, slot; } FileH;
 static FileH fh[16];
 
 /* Card completion events are delivered on the next vblank, like the real
@@ -276,6 +379,14 @@ static void card_queue(uint32_t spec) {
     if (card_qn == 1) sched_set(EV_CARD, g_cpu.cyc + CARD_DELAY, card_event_fire);
 }
 
+/* _card_info(port): 0004h = card ready, 0100h = no card (timeout) */
+static uint32_t card_info(uint32_t port) {
+    int slot = (port >> 4) & 1;
+    if (!mc_present(slot)) return 0x0100;
+    mc_load_slot(slot);
+    return 0x0004;
+}
+
 static void read_guest_str(uint32_t a, char *out, int n) {
     int i = 0;
     for (; i < n - 1; i++) { out[i] = (char)mem_r8(a + i); if (!out[i]) break; }
@@ -288,8 +399,7 @@ static const char *strip_dev(const char *p) {
 }
 
 static int file_open(CPU *c, const char *path, uint32_t mode) {
-    mc_load();
-    if (strncmp(path, "bu00:", 5) != 0) { LOG("open: unsupported device %s", path); return -1; }
+    if (mc_select(path) < 0) { LOG("open: unsupported device or no card: %s", path); return -1; }
     const char *name = strip_dev(path);
     int b = mc_find(name);
     if (mode & 0x200) {
@@ -316,7 +426,7 @@ static int file_open(CPU *c, const char *path, uint32_t mode) {
     for (int i = 2; i < 16; i++) {
         if (!fh[i].used) {
             uint32_t sz; memcpy(&sz, mc_dir(b) + 4, 4);
-            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode };
+            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot };
             return i;
         }
     }
@@ -327,6 +437,7 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
     if (fd < 2 || fd >= 16 || !fh[fd].used) return -1;
     FileH *h = &fh[fd];
     int done = 0;
+    mc_slot = h->slot;
     while (done < len && h->pos < h->size) {
         int blk = h->first_blk;
         for (int k = h->pos / 8192; k > 0 && blk >= 0; k--) blk = mc_next_block(blk);
@@ -353,8 +464,10 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
 static uint32_t dir_iter_blk;
 static char dir_pattern[64];
 static uint32_t dir_entry_out;
+static int dir_slot;
 
 static uint32_t dir_next(void) {
+    mc_slot = dir_slot;
     for (; dir_iter_blk < 15; dir_iter_blk++) {
         uint8_t *d = mc_dir(dir_iter_blk);
         if (d[0] != 0x51) continue;
@@ -372,6 +485,115 @@ static uint32_t dir_next(void) {
         return o;
     }
     return 0;
+}
+
+/* ------------------------------------------------- executables on the disc */
+/* A(41h)/A(42h)/A(43h)/A(51h): PS-X EXE files are read from the disc's
+ * ISO 9660 file system. The header buffer holds bytes 10h-4Bh of the exe
+ * header: 00h pc0, 04h gp0, 08h t_addr, 0Ch t_size, 10h d_addr, 14h d_size,
+ * 18h b_addr, 1Ch b_size (memfill), 20h s_addr, 24h s_size (stack base and
+ * offset), 28h-3Bh registers saved by Exec (sp, fp, gp, ra, s0). */
+static int disc_user(uint32_t lba, uint8_t *out) {
+    uint8_t raw[2352];
+    if (!cdrom_read_raw_sector(lba, raw)) return 0;
+    memcpy(out, raw + 24, 2048);                       /* mode 2 form 1 user data */
+    return 1;
+}
+
+/* "cdrom:\DIR\NAME.EXE;1" -> LBA and size of the file; 0 if not found */
+static int disc_find(const char *path, uint32_t *lba, uint32_t *size) {
+    uint8_t s[2048];
+    const char *col = strchr(path, ':');
+    if (col) {
+        if (_strnicmp(path, "cdrom", 5) != 0) return 0;    /* cdrom: or cdrom0: only */
+        path = col + 1;
+    }
+    if (!disc_user(16, s) || memcmp(s + 1, "CD001", 5)) return 0;
+    uint32_t dl, ds;
+    memcpy(&dl, s + 158, 4); memcpy(&ds, s + 166, 4);
+    while (*path == '\\' || *path == '/') path++;
+    while (*path && *path != ';') {
+        char part[64];
+        int n = 0;
+        while (*path && *path != '\\' && *path != '/' && *path != ';' && n < 63) part[n++] = *path++;
+        part[n] = 0;
+        while (*path == '\\' || *path == '/') path++;
+        int found = 0;
+        for (uint32_t k = 0; k < (ds + 2047) / 2048 && !found; k++) {
+            if (!disc_user(dl + k, s)) return 0;
+            for (int i = 0; i < 2048 && s[i];) {
+                int len = s[i], nl = s[i + 32];
+                char nm[64];
+                memcpy(nm, s + i + 33, nl < 63 ? nl : 63); nm[nl < 63 ? nl : 63] = 0;
+                char *semi = strchr(nm, ';'); if (semi) *semi = 0;
+                if (!_stricmp(nm, part)) { memcpy(&dl, s + i + 2, 4); memcpy(&ds, s + i + 10, 4); found = 1; break; }
+                i += len;
+            }
+        }
+        if (!found) return 0;
+    }
+    *lba = dl; *size = ds;
+    return 1;
+}
+
+/* LoadTest (body = 0) / Load (body = 1): header to hdr, text to t_addr */
+static int exe_load(const char *path, uint32_t hdr, int body) {
+    uint32_t lba, size;
+    uint8_t s[2048];
+    if (!disc_find(path, &lba, &size) || size < 0x800 || !disc_user(lba, s) || memcmp(s, "PS-X EXE", 8)) {
+        LOG("Load(%s): not found or not a PS-X EXE", path);
+        return 0;
+    }
+    for (int i = 0; i < 0x3C; i += 4) { uint32_t w; memcpy(&w, s + 0x10 + i, 4); mem_w32(hdr + i, w); }
+    if (!body) return 1;
+    uint32_t taddr = mem_r32(hdr + 8), tsize = mem_r32(hdr + 12);
+    if (tsize > size - 0x800) tsize = size - 0x800;
+    for (uint32_t o = 0; o < tsize; o += 2048) {
+        if (!disc_user(lba + 1 + o / 2048, s)) return 0;
+        uint32_t n = tsize - o < 2048 ? tsize - o : 2048;
+        for (uint32_t i = 0; i < n; i++) mem_w8(taddr + o + i, s[i]);
+    }
+    cpu_code_loaded(taddr, tsize);                         /* Load ends with FlushCache */
+    LOG("Load(%s): pc %08X gp %08X text %08X+%X", path, mem_r32(hdr), mem_r32(hdr + 4), taddr, tsize);
+    return 1;
+}
+
+/* Exec(hdr, a0, a1): memfill, stack, gp, then call pc0; returns 1 if the
+ * program returns, with the caller's registers restored. */
+static void exe_exec(CPU *c, uint32_t hdr, uint32_t p1, uint32_t p2) {
+    uint32_t baddr = mem_r32(hdr + 0x18), bsize = mem_r32(hdr + 0x1C);
+    uint32_t saddr = mem_r32(hdr + 0x20), ssize = mem_r32(hdr + 0x24);
+    for (uint32_t i = 0; i + 4 <= bsize; i += 4) mem_w32(baddr + i, 0);
+    uint32_t sv_sp = c->r[29], sv_fp = c->r[30], sv_gp = c->r[28], sv_ra = c->r[31], sv_s0 = c->r[16];
+    mem_w32(hdr + 0x28, sv_sp); mem_w32(hdr + 0x2C, sv_fp); mem_w32(hdr + 0x30, sv_gp);
+    mem_w32(hdr + 0x34, sv_ra); mem_w32(hdr + 0x38, sv_s0);
+    if (saddr) c->r[29] = c->r[30] = saddr + ssize;
+    c->r[28] = mem_r32(hdr + 4);
+    c->r[4] = p1; c->r[5] = p2;
+    LOG("Exec(pc %08X, sp %08X, gp %08X)", mem_r32(hdr), c->r[29], c->r[28]);
+    cpu_call(c, mem_r32(hdr));
+    c->r[29] = sv_sp; c->r[30] = sv_fp; c->r[28] = sv_gp; c->r[31] = sv_ra; c->r[16] = sv_s0;
+    c->r[2] = 1;
+}
+
+/* LoadExec(file, stackbase, stackoffset). If the file cannot be loaded, or
+ * the program returns, the BIOS runs the boot executable again. */
+#define LOADEXEC_HDR 0x0000F000u      /* header buffer in unused kernel RAM */
+static void load_exec(CPU *c, const char *path, uint32_t sbase, uint32_t soff) {
+    char boot[128];
+    snprintf(boot, sizeof boot, "cdrom:\\%s", g_game->boot);
+    for (int tries = 0; tries < 8; tries++) {
+        LOG("LoadExec(%s, %08X, %X)", path, sbase, soff);
+        if (exe_load(path, LOADEXEC_HDR, 1)) {
+            mem_w32(LOADEXEC_HDR + 0x20, sbase);
+            mem_w32(LOADEXEC_HDR + 0x24, soff);
+            exe_exec(c, LOADEXEC_HDR, 1, 0);
+            LOG("LoadExec: %s returned; running the boot executable again", path);
+        }
+        path = boot;
+        sbase = 0x801FFF00u; soff = 0;
+    }
+    fatal("LoadExec: no executable could be run (last %s)", path);
 }
 
 /* ------------------------------------------------------------- heap */
@@ -560,6 +782,33 @@ static int guest_cmp(CPU *c, uint32_t fn, uint32_t x, uint32_t y) {   /* call a 
 }
 static int in_set(uint32_t ch, uint32_t set) { for (uint32_t k; (k = mem_r8(set)) != 0; set++) if (k == ch) return 1; return 0; }
 
+/* Table entries the BIOS fills with dummies (psx-spx): "return 0" functions,
+ * and SystemError entries, which only report an error. Neither ends the
+ * game here: both return 0, and each is logged once. */
+static int bios_dummy(CPU *c, uint32_t vec, uint32_t fn) {
+    static uint8_t logged[3][256];
+    int sys_err = 0, ret0 = 0;
+    if (vec == 0xA0) {
+        ret0 = (fn >= 0x57 && fn <= 0x5A) || (fn >= 0x73 && fn <= 0x77) || (fn >= 0x79 && fn <= 0x7B) || fn == 0x7D ||
+               fn == 0x7F || fn == 0x80 || (fn >= 0x82 && fn <= 0x8F) || fn == 0xB0 || fn == 0xB1 || fn == 0xB3;
+        sys_err = fn == 0x4F || fn == 0x50 || fn == 0x53 || fn == 0x9A || fn == 0x9B || fn == 0xA1;
+    } else if (vec == 0xB0) {
+        sys_err = (fn >= 0x1A && fn <= 0x1F) || (fn >= 0x21 && fn <= 0x23) || fn == 0x2A || fn == 0x2B || fn == 0x52 || fn == 0x5A;
+    } else if (vec == 0xC0) {
+        ret0 = (fn >= 0x0E && fn <= 0x11) || fn == 0x14;
+        sys_err = fn == 0x0B;
+    }
+    if (!ret0 && !sys_err) return 0;
+    uint8_t *l = &logged[(vec >> 4) - 0xA][fn & 0xFF];
+    if (!*l) {
+        *l = 1;
+        if (sys_err) LOG("BIOS %02X:%02X: SystemError (a0=%08X a1=%08X, ra=%08X); continuing", vec, fn, A0, A1, c->r[31]);
+        else LOG("BIOS %02X:%02X: dummy function, returns 0 (ra=%08X)", vec, fn, c->r[31]);
+    }
+    RET(0);
+    return 1;
+}
+
 static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
     uint32_t a = A0, b = A1, n = A2;
     if (vec == 0xA0) {
@@ -642,8 +891,8 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
             }
             RET(0); return 1;
         }
-        case 0x40: case 0x4F: case 0x50: case 0x53: case 0xA1:
-            fatal("game reported a system error (BIOS %02X:%02X, a0=%08X)", vec, fn, a); return 1;
+        case 0x40:                                                   /* SystemErrorUnresolvedException: the BIOS hangs */
+            fatal("game reported an unresolved exception (BIOS A0:40, ra=%08X)", c->r[31]); return 1;
         case 0x46: case 0x47: {                                      /* GPU_dw / gpu_send_dma(x, y, w, h, src) */
             uint32_t src = mem_r32(c->r[29] + 16), words = (n * A3 + 1) / 2;
             gpu_gp0(0xA0000000u); gpu_gp0((b << 16) | (a & 0xFFFF)); gpu_gp0((A3 << 16) | (n & 0xFFFF));
@@ -690,13 +939,13 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x0F: LOGN(2, "CloseThread(%08X) current %d", A0, th_cur);
                    /* a thread may close itself (it keeps running until it switches
                     * away); its slot is free for the next OpenThread from another thread */
-                   if ((A0 & 0xFFFF) && (A0 & 0xFFFF) < NTHREADS) th[A0 & 0xFFFF].used = 0;
+                   if ((A0 & 0xFFFF) && (A0 & 0xFFFF) < NTHREADS) { th[A0 & 0xFFFF].used = 0; tcb_store(A0 & 0xFFFF); }
                    RET(1); return 1;                                 /* CloseThread */
         case 0x10: change_thread(c, A0); return 1;                   /* ChangeThread */
         case 0x16: RET(pad_old_value); return 1;                     /* OutdatedPadGetButtons */
         case 0x20:                                                   /* UnDeliverEvent(class, spec) */
             for (int i = 0; i < NEVENTS; i++)
-                if (ev[i].status == EvStALREADY && ev[i].cls == a && ev[i].spec == b && ev[i].mode == 0x2000) ev[i].status = EvStACTIVE;
+                if (ev[i].status == EvStALREADY && ev[i].cls == a && ev[i].spec == b && ev[i].mode == 0x2000) { ev[i].status = EvStACTIVE; ev_store(i); }
             RET(0); return 1;
         case 0x37: RET(0); return 1;                                 /* ioctl */
         case 0x38: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
@@ -705,7 +954,8 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x40: RET(1); return 1;                                 /* cd */
         case 0x44: case 0x46: RET(0); return 1;                      /* rename / undelete: not supported, report failure */
         case 0x47: case 0x48: case 0x49: RET(0); return 1;           /* AddDrv / DelDrv / PrintInstalledDevices */
-        case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: no BIOS font ROM */
+        case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: -1, not available.
+                                                                      * PCX does not ship the BIOS ROM font (docs/LEGAL.md) */
         case 0x54: case 0x55: RET(0); return 1;                      /* GetLastError / GetLastFileError */
         case 0x58: RET(0); return 1;                                 /* get_bu_callback_port */
         }
@@ -716,7 +966,7 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
         }
     }
-    return 0;
+    return bios_dummy(c, vec, fn);
 }
 
 int bios_call(CPU *c, uint32_t vec) {
@@ -729,20 +979,26 @@ int bios_call(CPU *c, uint32_t vec) {
             for (int i = 0; i < 12; i++) mem_w32(A0 + i * 4, c->r[regs[i]]);
             RET(0); return 1;
         }
-        case 0x14:                                            /* longjmp(buf, val) */
-            fatal("longjmp (BIOS A0:14) is not supported yet (buf %08X, ra %08X)", A0, c->r[31]);
-            return 1;
+        case 0x14: {                                          /* longjmp(buf, val) */
+            /* restores ra, sp, fp, s0-s7, gp and "returns" from setjmp with
+             * val (not changed to 1 when 0, as in the BIOS). The interpreter
+             * continues at the restored ra. */
+            static const int regs[12] = { 31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28 };
+            uint32_t buf = A0, val = A1;
+            for (int i = 0; i < 12; i++) c->r[regs[i]] = mem_r32(buf + i * 4);
+            LOGN(2, "longjmp(%08X, %u) -> ra %08X sp %08X", buf, val, c->r[31], c->r[29]);
+            RET(val); return 1;
+        }
         case 0x39: heap_base = A0; heap_size = A1; heap_ready = 0; RET(0); return 1;
         case 0x44: overlay_flush(); RET(0); return 1;        /* FlushCache */
         case 0x49: gpu_gp1(0x04000000); gpu_gp0(A0); RET(0); return 1; /* GPU_cw */
-        case 0x51:
-            read_guest_str(A0, path, sizeof path);
-            fatal("LoadExec(%s) is not supported in the recompiled build", path);
-            return 1;
+        case 0x41: read_guest_str(A0, path, sizeof path); RET(exe_load(path, A1, 0) ? mem_r32(A1) : 0); return 1;  /* LoadTest */
+        case 0x42: read_guest_str(A0, path, sizeof path); RET(exe_load(path, A1, 1)); return 1;     /* Load */
+        case 0x43: exe_exec(c, A0, A1, A2); return 1;                                             /* Exec */
+        case 0x51: read_guest_str(A0, path, sizeof path); load_exec(c, path, A1, A2); return 1;   /* LoadExec */
         case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
         case 0xAB: case 0xAC:                                 /* _card_info / _card_async_load_directory */
-            mc_load();
-            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            card_queue(card_info(A0));
             RET(1); return 1;
         case 0xAD: RET(0); return 1;                         /* set_card_auto_format */
         }
@@ -750,11 +1006,11 @@ int bios_call(CPU *c, uint32_t vec) {
         switch (fn) {
         case 0x07: LOGN(3, "DeliverEvent(%08X, %04X)", A0, A1); deliver_event(c, A0, A1); RET(0); return 1;
         case 0x08: RET(open_event(A0, A1, A2, A3)); return 1;
-        case 0x09: if ((A0 & 0xFFFF) < NEVENTS) ev[A0 & 0xFFFF].status = EvStFREE; RET(1); return 1;
-        case 0x0A: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
-        case 0x0B: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
-        case 0x0C: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStACTIVE; RET(1); return 1; }
-        case 0x0D: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStDISABLED; RET(1); return 1; }
+        case 0x09: if ((A0 & 0xFFFF) < NEVENTS) { ev[A0 & 0xFFFF].status = EvStFREE; ev_store(A0 & 0xFFFF); } RET(1); return 1;
+        case 0x0A: RET(wait_event(c, A0 & 0xFFFF & (NEVENTS - 1))); return 1;
+        case 0x0B: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; ev_store(i); RET(1); } else RET(0); return 1; }
+        case 0x0C: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStACTIVE; ev_store(i); } RET(1); return 1; }
+        case 0x0D: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStDISABLED; ev_store(i); } RET(1); return 1; }
         case 0x12: LOG("BIOS InitPad(%08X, %u, %08X, %u)", A0, A1, A2, A3);
                    pad_buf[0] = A0; pad_siz[0] = A1; pad_buf[1] = A2; pad_siz[1] = A3; RET(2); return 1;
         case 0x13: pad_started = 1; RET(1); return 1;
@@ -777,9 +1033,8 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x35: RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
         case 0x36: if ((int)A0 >= 2 && (int)A0 < 16) fh[A0].used = 0; RET(A0); return 1;
         case 0x42:
-            mc_load();
             read_guest_str(A0, path, sizeof path);
-            if (strncmp(path, "bu00:", 5) != 0) { RET(0); return 1; }
+            if ((dir_slot = mc_select(path)) < 0) { dir_slot = 0; RET(0); return 1; }
             strncpy(dir_pattern, strip_dev(path), sizeof dir_pattern - 1);
             if (!dir_pattern[0]) strcpy(dir_pattern, "*");
             dir_iter_blk = 0; dir_entry_out = A1;
@@ -787,8 +1042,8 @@ int bios_call(CPU *c, uint32_t vec) {
             return 1;
         case 0x43: dir_entry_out = A0; RET(dir_next()); return 1;
         case 0x45: {
-            mc_load();
             read_guest_str(A0, path, sizeof path);
+            if (mc_select(path) < 0) { RET(0); return 1; }
             int b = mc_find(strip_dev(path));
             if (b < 0) { RET(0); return 1; }
             while (b >= 0) { uint8_t *d = mc_dir(b); int nx = mc_next_block(b); d[0] = 0xA0 | (d[0] & 0x0F); mc_checksum(d); b = nx; }
@@ -801,13 +1056,14 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x3F: tty_puts(A0); RET(A0); return 1;                /* std_out_puts */
         case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
         case 0x4D:                                               /* _card_info(port) */
-            mc_load();
-            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            card_queue(card_info(A0));
             RET(1); return 1;
         case 0x4E: case 0x4F: {                                  /* _card_write / _card_read */
-            mc_load();
             uint32_t port = A0, sec = A1, buf = A2;
-            if ((port & 0x10) || sec >= 1024) { card_queue((port & 0x10) ? 0x0100 : 0x8000); RET(0); return 1; }
+            int slot = (port >> 4) & 1;
+            if (!mc_present(slot)) { card_queue(0x0100); RET(0); return 1; }   /* no card: timeout */
+            mc_slot = slot; mc_load();
+            if (sec >= 1024) { card_queue(0x8000); RET(0); return 1; }
             uint8_t *p = mc + sec * 128;
             for (int i = 0; i < 128; i++) {
                 if (fn == 0x4E) p[i] = (uint8_t)mem_r8(buf + i);
@@ -821,13 +1077,22 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x50: RET(1); return 1;                             /* _new_card */
         case 0x5C: RET(1); return 1;                             /* _card_status */
         case 0x5D: RET(1); return 1;                             /* _card_wait */
-        case 0x41: mc_load(); mc_format(); mc_save(); RET(1); return 1; /* format */
+        case 0x41:                                               /* format(dev) */
+            read_guest_str(A0, path, sizeof path);
+            if (mc_select(path) < 0) { RET(0); return 1; }
+            mc_format(); mc_save(); RET(1); return 1;
         case 0x56: RET(0x00000674); return 1;   /* GetC0Table */
         case 0x57: RET(0x00000874); return 1;   /* GetB0Table */
         }
     } else if (vec == 0xC0) {
         switch (fn) {
         case 0x02: enq_int(A0, A1); RET(0); return 1;
+        case 0x06:                                            /* ExceptionHandler: the default handler, */
+            if (cpu_in_custom_exception()) {                  /* entered from a game's own 80000080h handler */
+                bios_irq(c);
+                cpu_exception_return(c);                      /* does not return */
+            }
+            RET(0); return 1;
         case 0x03: deq_int(A0, A1); RET(0); return 1;
         case 0x0A: { int n = A0 & 3; LOGN(1, "ChangeClearRCnt(%u, %u)", A0, A1); RET(clear_rcnt[n]); clear_rcnt[n] = A1 != 0; return 1; }
         }
@@ -847,4 +1112,33 @@ void bios_init(void) {
     for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, 0x00000E00);
     for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, 0x00000E00);
     for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, 0x00000E00);
+    /* exception vector, and C(06h) pointing at a copy of it, so a game's own
+     * handler can pass interrupts on to the BIOS */
+    for (int i = 0; i < 4; i++) { mem_w32(0x80 + i * 4, exc_vector[i]); mem_w32(KRAM_EXC_COPY + i * 4, exc_vector[i]); }
+    mem_w32(0x00000674 + 6 * 4, KSEG0(KRAM_EXC_COPY));
+    /* table of tables: (address, size) of the PCB, TCB and EvCB arrays */
+    mem_w32(0x108, KSEG0(KRAM_PCB)); mem_w32(0x10C, 4);
+    mem_w32(0x110, KSEG0(KRAM_TCB)); mem_w32(0x114, NTHREADS * 0xC0);
+    mem_w32(0x120, KSEG0(KRAM_EVCB)); mem_w32(0x124, NEVENTS * 0x1C);
+    for (int i = 0; i < NEVENTS; i++) ev_store(i);
+    th[0].used = 1;
+    for (int i = 0; i < NTHREADS; i++) tcb_store(i);
+    pcb_store();
 }
+
+/* 1 if the game replaced the exception vector at 80000080h */
+int bios_vector_patched(void) {
+    for (int i = 0; i < 4; i++) if (mem_r32(0x80 + i * 4) != exc_vector[i]) return 1;
+    return 0;
+}
+
+/* SYS(03h) ChangeThreadSubFunction(tcb): switch to the thread whose TCB
+ * is at that address */
+void bios_change_thread_tcb(CPU *c, uint32_t tcb) {
+    uint32_t o = (tcb & 0x1FFFFF) - KRAM_TCB;
+    if (o >= NTHREADS * 0xC0 || o % 0xC0) { LOG("ChangeThreadSubFunction(%08X): not a TCB", tcb); return; }
+    change_thread(c, 0xFF000000u | (o / 0xC0));
+}
+
+/* DeliverEvent for the CPU exception class (cpu.c: SYS(04h+), BREAK) */
+void bios_deliver_event(uint32_t cls, uint32_t spec) { deliver_event(&g_cpu, cls, spec); }

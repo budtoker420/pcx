@@ -25,7 +25,7 @@ Snapshot: written against the runtime as of December 2026.
 
 | Fn | Spec summary | Status | Where |
 |---|---|---|---|
-| A(00h)-A(04h) | open/lseek/read/write/close (same as B(32h)-B(36h)) | partial (only `bu00:`; `cdrom:` and `bu10:` fail) | bios.c:bios_more -> bios_call B32-B36 |
+| A(00h)-A(04h) | open/lseek/read/write/close (same as B(32h)-B(36h)) | partial (`bu00:` and `bu10:`; `cdrom:` fails) | bios.c:bios_more -> bios_call B32-B36 |
 | A(05h) | ioctl(fd,cmd,arg) | partial (returns 0) | bios.c:bios_more |
 | A(06h) | exit(code) | implemented (fatal, ends the program) | bios.c:bios_more |
 | A(07h) | isatty(fd) | missing | - |
@@ -38,7 +38,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(10h)/A(11h) | atoi / atol | implemented | bios.c:bios_libc |
 | A(12h) | atob(src,dst) | implemented | bios.c:bios_more |
 | A(13h) | setjmp(buf): saves ra,sp,fp,s0-s7,gp | implemented | bios.c:bios_call |
-| A(14h) | longjmp(buf,val) | **missing** (fatal) | bios.c:bios_call |
+| A(14h) | longjmp(buf,val) | implemented (interpreted code continues at the restored ra; val returned as is) | bios.c:bios_call, cpu.c:interp_run |
 | A(15h)-A(1Fh) | strcat, strncat, strcmp, strncmp, strcpy, strncpy, strlen, index, rindex, strchr, strrchr | implemented | bios.c:bios_libc |
 | A(20h)-A(23h) | strpbrk, strspn, strcspn, strtok | implemented | bios.c:bios_more |
 | A(24h) | strstr (bugged in the BIOS) | implemented (correct, not bug-compatible) | bios.c:bios_more |
@@ -58,10 +58,10 @@ Snapshot: written against the runtime as of December 2026.
 | A(3Ah) | _exit | implemented (fatal) | bios.c:bios_more |
 | A(3Bh)-A(3Eh) | getchar, putchar, gets, puts | partial (output goes to the log, no input) | bios.c:bios_libc |
 | A(3Fh) | printf | partial (%s %d %i %c %u %x %X %o %p only) | bios.c:tty_printf |
-| A(40h) | SystemErrorUnresolvedException | implemented (fatal) | bios.c:bios_more |
-| A(41h) | LoadTest(file,hdr) | missing | - |
-| A(42h) | Load(file,hdr) | missing | - |
-| A(43h) | Exec(hdr,p1,p2) | missing | - |
+| A(40h) | SystemErrorUnresolvedException | implemented (fatal: the BIOS hangs) | bios.c:bios_more |
+| A(41h) | LoadTest(file,hdr) | implemented (`cdrom:` files; returns pc0) | bios.c:exe_load |
+| A(42h) | Load(file,hdr) | implemented (header + text from the disc's ISO 9660 tree; drops stale compiled code) | bios.c:exe_load |
+| A(43h) | Exec(hdr,p1,p2) | implemented (memfill, stack, gp; saves/restores sp,fp,gp,ra,s0; returns 1) | bios.c:exe_exec |
 | A(44h) | FlushCache | implemented (re-verifies overlays) | bios.c:bios_call -> cpu.c:overlay_flush |
 | A(45h) | init_a0_b0_c0_vectors | missing | - |
 | A(46h)/A(47h) | GPU_dw / gpu_send_dma (CPU->VRAM rectangle) | implemented (synchronous) | bios.c:bios_more |
@@ -72,8 +72,8 @@ Snapshot: written against the runtime as of December 2026.
 | A(4Ch) | gpu_abort_dma | partial (no-op) | bios.c:bios_more |
 | A(4Dh) | GetGPUStatus | implemented | bios.c:bios_more |
 | A(4Eh) | gpu_sync | partial (returns at once) | bios.c:bios_more |
-| A(4Fh)/A(50h)/A(53h) | SystemError | implemented (fatal) | bios.c:bios_more |
-| A(51h) | LoadExec(file,sp,off) | **missing** (fatal: multi-exe games stop) | bios.c:bios_call |
+| A(4Fh)/A(50h)/A(53h) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
+| A(51h) | LoadExec(file,sp,off) | implemented (on a load failure or return, the boot executable runs again) | bios.c:load_exec |
 | A(52h) | GetSysSp | implemented (fixed 801FFFF0h) | bios.c:bios_more |
 | A(54h)-A(5Ah) | _96_init, _bu_init, _96_remove, return 0 x4 | implemented (stubs, like the hardware) | bios.c:bios_more |
 | A(5Bh) | dev_tty_init | partial (returns 0) | bios.c:bios_more |
@@ -82,9 +82,9 @@ Snapshot: written against the runtime as of December 2026.
 | A(65h)-A(6Eh) | dev_card_open/read/write/close/firstfile/nextfile/erase/undelete/format/rename | missing | - |
 | A(6Fh) | card_clear_error(fcb) | missing | - |
 | A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (stubs) | bios.c:bios_call |
-| A(73h)-A(77h) | return 0 | **missing** (fatal instead of 0) | - |
+| A(73h)-A(77h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(78h) | CdAsyncSeekL | missing | - |
-| A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | missing (fatal instead of 0) | - |
+| A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(7Ch) | CdAsyncGetStatus | missing | - |
 | A(7Eh) | CdAsyncReadSector | missing | - |
 | A(81h) | CdAsyncSetMode | missing | - |
@@ -92,23 +92,23 @@ Snapshot: written against the runtime as of December 2026.
 | A(94h) | CdromGetInt5errCode | missing | - |
 | A(95h) | CdInitSubFunc | missing | - |
 | A(96h)-A(99h) | AddCDROMDevice, AddMemCardDevice, AddDuartTtyDevice, add_nullcon_driver | missing | - |
-| A(9Ah)/A(9Bh) | SystemError | missing (fatal anyway) | - |
+| A(9Ah)/A(9Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(9Ch) | SetConf(EvCB,TCB,stacktop) | partial (ignored) | bios.c:bios_more |
 | A(9Dh) | GetConf | implemented (10h EvCB, 4 TCB, 801FFF00h) | bios.c:bios_more |
 | A(9Eh) | SetCdromIrqAutoAbort | missing | - |
 | A(9Fh) | SetMem(MB) | partial (ignored) | bios.c:bios_more |
 | A(A0h) | _boot | missing | - |
-| A(A1h) | SystemError(type,code) | implemented (fatal) | bios.c:bios_more |
+| A(A1h) | SystemError(type,code) | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(A2h)/A(A3h) | EnqueueCdIntr / DequeueCdIntr | partial (no BIOS CD handler installed) | bios.c:bios_more |
 | A(A4h) | CdGetLbn(filename) | missing | - |
 | A(A5h) | CdReadSector(count,sector,buf) | missing | - |
 | A(A6h) | CdGetStatus | missing | - |
 | A(A7h)-A(AAh), A(AEh) | bufs_cb_0..4 (card callbacks) | missing | - |
-| A(ABh) | _card_info(port) | implemented (event on the next tick; port 2 = timeout) | bios.c:bios_call |
+| A(ABh) | _card_info(port) | implemented (event shortly after; both slots, timeout if slot 2 is turned off) | bios.c:card_info |
 | A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_call |
 | A(ADh) | _card_auto(flag) | partial (ignored) | bios.c:bios_call |
 | A(AFh) | card_write_test | missing | - |
-| A(B0h), A(B1h), A(B3h) | return 0 | missing | - |
+| A(B0h), A(B1h), A(B3h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(B2h) | ioabort_raw | missing | - |
 | A(B4h) | GetSystemInfo(index) | partial (always 0) | bios.c:bios_more |
 | A(B5h)-A(BFh) | N/A (jump to 0) | missing (fatal) | - |
@@ -125,41 +125,41 @@ Snapshot: written against the runtime as of December 2026.
 | B(07h) | DeliverEvent(class,spec) | implemented | bios.c:deliver_event |
 | B(08h) | OpenEvent(class,spec,mode,func), handle F1000000h+n | implemented (32 slots) | bios.c:open_event |
 | B(09h) | CloseEvent | implemented | bios.c:bios_call |
-| B(0Ah) | WaitEvent (blocks until ready) | partial (does not block; behaves like TestEvent) | bios.c:bios_call |
+| B(0Ah) | WaitEvent (blocks until ready) | implemented (0 if disabled; blocks, skipping to the next hardware event; returns 0 for callback events and after 10 s instead of hanging) | bios.c:wait_event |
 | B(0Bh) | TestEvent | implemented | bios.c:bios_call |
 | B(0Ch)/B(0Dh) | EnableEvent / DisableEvent | implemented | bios.c:bios_call |
 | B(0Eh) | OpenTh(pc,sp,gp), handle FF000000h+n | implemented (8 slots, host fibers) | bios.c:open_thread |
 | B(0Fh) | CloseTh | implemented | bios.c:bios_more |
 | B(10h) | ChangeTh | partial (fatal inside an IRQ handler) | bios.c:change_thread |
 | B(11h), B(24h)-B(29h), B(2Ch)-B(31h) | jump to 0 | missing (fatal) | - |
-| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | partial (port 1 only; port 2 reported absent) | bios.c:bios_call |
+| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | implemented (port 2 = XInput controller 2 when connected, else absent) | bios.c:bios_call, bios_vblank_pads |
 | B(13h)/B(14h) | StartPAD2 / StopPAD2 | implemented | bios.c:bios_call |
 | B(15h) | PAD_init2(type,dest) | implemented | bios.c:bios_call |
 | B(16h) | PAD_dr | implemented | bios.c:bios_more |
 | B(17h) | ReturnFromException | implemented (longjmp out of the HLE IRQ) | bios.c:bios_call |
 | B(18h) | ResetEntryInt | implemented | bios.c:bios_call |
 | B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_call / bios_irq |
-| B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | missing (fatal anyway) | - |
+| B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(20h) | UnDeliverEvent | implemented | bios.c:bios_more |
-| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` only; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
+| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
 | B(37h) | ioctl | partial (returns 0) | bios.c:bios_more |
 | B(38h) | exit | implemented (fatal) | bios.c:bios_more |
 | B(39h) | isatty | missing | - |
 | B(3Ah)/B(3Bh) | getc / putc | partial | bios.c:bios_more |
 | B(3Ch)-B(3Fh) | getchar, putchar, gets, puts | partial (log only) | bios.c:bios_call |
 | B(40h) | cd(name) | partial (returns 1) | bios.c:bios_more |
-| B(41h) | format(dev) | partial (formats slot 1 whatever the device) | bios.c:bios_call |
-| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` only) | bios.c:dir_next |
+| B(41h) | format(dev) | implemented (`bu00:` / `bu10:`) | bios.c:bios_call |
+| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` and `bu10:`) | bios.c:dir_next |
 | B(44h) | rename | missing (returns failure) | bios.c:bios_more |
 | B(45h) | erase | implemented | bios.c:bios_call |
 | B(46h) | undelete | missing (returns failure) | bios.c:bios_more |
 | B(47h)-B(49h) | AddDrv, DelDrv, PrintInstalledDevices | partial (stubs) | bios.c:bios_more |
 | B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_call |
 | B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_call |
-| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (slot 1; completion event later) | bios.c:bios_call |
+| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; completion event later) | bios.c:bios_call |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_call |
-| B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | **missing** (returns -1: no font ROM) | bios.c:bios_more |
-| B(52h), B(5Ah) | SystemError | missing | - |
+| B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | partial by design (returns -1, "not available": PCX does not ship Sony's font or ROM data, see [LEGAL.md](LEGAL.md)) | bios.c:bios_more |
+| B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(54h)/B(55h) | _get_errno / _get_error | partial (always 0) | bios.c:bios_more |
 | B(56h)/B(57h) | GetC0Table / GetB0Table | implemented (674h / 874h) | bios.c:bios_call |
 | B(58h) | _card_chan | partial (returns 0) | bios.c:bios_more |
@@ -176,15 +176,15 @@ Snapshot: written against the runtime as of December 2026.
 | C(01h) | EnqueueSyscallHandler(prio) | implemented (syscalls are native) | bios.c:bios_more |
 | C(02h)/C(03h) | SysEnqIntRP / SysDeqIntRP(prio,struct) | implemented | bios.c:enq_int/deq_int |
 | C(04h)/C(05h) | get_free_EvCB_slot / get_free_TCB_slot | missing | - |
-| C(06h) | ExceptionHandler | missing | - |
+| C(06h) | ExceptionHandler | implemented (from a game's own 80000080h handler: runs the BIOS chain, then leaves the handler) | bios.c:bios_call, cpu.c:run_custom_vector |
 | C(07h) | InstallExceptionHandlers | partial (stub) | bios.c:bios_more |
 | C(08h) | SysInitMemory(addr,size) | partial (re-initialises the *user* heap) | bios.c:bios_more |
 | C(09h) | SysInitKernelVariables | partial (stub) | bios.c:bios_more |
 | C(0Ah) | ChangeClearRCnt(t,flag) | implemented | bios.c:bios_call |
-| C(0Bh) | SystemError | missing | - |
+| C(0Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | C(0Ch) | InitDefInt(prio) | partial (stub) | bios.c:bios_more |
 | C(0Dh) | SetIrqAutoAck(irq,flag) | partial (stub, no effect) | bios.c:bios_more |
-| C(0Eh)-C(11h), C(14h) | return 0 | missing (fatal) | - |
+| C(0Eh)-C(11h), C(14h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | C(12h)/C(13h) | InstallDevices / FlushStdInOutPut | partial (stubs) | bios.c:bios_more |
 | C(15h)-C(19h) | _cdevinput, _cdevscan, _circgetc, _circputc, _ioabort | missing | - |
 | C(1Ah)/C(1Dh) | set/get_card_find_mode | missing | - |
@@ -195,12 +195,12 @@ Snapshot: written against the runtime as of December 2026.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| SYS(00h) | NoFunction | partial (logged) | cpu.c:do_syscall |
+| SYS(00h) | NoFunction | implemented | cpu.c:do_syscall |
 | SYS(01h) | EnterCriticalSection: clear IEc/IM2, return old state | implemented | cpu.c:do_syscall |
 | SYS(02h) | ExitCriticalSection | implemented | cpu.c:do_syscall |
-| SYS(03h) | ChangeThreadSubFunction(addr) | missing (logged only) | cpu.c:do_syscall |
-| SYS(04h+) | DeliverEvent(F0000010h,4000h) | missing | cpu.c:do_syscall |
-| BREAK | DeliverEvent(F0000010h,1000h) + SystemError; BRK 1C00h/1800h div checks | partial (logged, execution continues) | cpu.c:do_break |
+| SYS(03h) | ChangeThreadSubFunction(addr) | implemented (TCB address in kernel RAM -> ChangeTh) | cpu.c:do_syscall, bios.c:bios_change_thread_tcb |
+| SYS(04h+) | DeliverEvent(F0000010h,4000h) | implemented | cpu.c:do_syscall |
+| BREAK | DeliverEvent(F0000010h,1000h) + SystemError; BRK 1C00h/1800h div checks | partial (event delivered and logged; execution continues instead of the SystemError hang) | cpu.c:do_break |
 
 ### 1.5 Kernel events, threads, exceptions
 
@@ -212,11 +212,11 @@ Snapshot: written against the runtime as of December 2026.
 | Memory card events F0000011h / F4000001h (4, 100h, 2000h, 8000h) | card I/O completion | partial (only 4 / 100h / 8000h; no 2000h eject, no 8001h) | bios.c:card_events_raise |
 | Hardware events F0000001h-F000000Bh | BIOS default IRQ handlers | missing | - |
 | CD events F0000003h (10h,20h,40h,80h,8000h) | BIOS CD driver | missing | - |
-| Exception event F0000010h | BRK / bad syscall / overflow | missing | - |
-| EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | missing (state is host-side) | - |
+| Exception event F0000010h | BRK / bad syscall / overflow | partial (BRK 1000h and SYS(04h+) 4000h; no overflow or address-error exceptions) | cpu.c:do_syscall, do_break |
+| EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | implemented (PCB, TCB and EvCB copied to kernel RAM on every change; writes by the game are not read back; no ExCB) | bios.c:ev_store, tcb_store |
 | Interrupt chain (4 priorities) with verifier/handler pairs | SysEnqIntRP structures | implemented | bios.c:bios_irq |
 | Auto-acknowledge of VBlank/timer IRQs (ChangeClearPAD/RCnt) | | implemented | bios.c:bios_irq |
-| Exception vector 80000080h, games patching it | custom low-level handler | **missing** (IRQs always go to the HLE chain) | cpu.c:exception_irq |
+| Exception vector 80000080h, games patching it | custom low-level handler | implemented for IRQs (a changed vector runs in the interpreter; C(06h) passes on to the BIOS chain; syscalls stay native) | cpu.c:exception_irq |
 | COP0 EPC/Cause/BadVaddr on exceptions | | partial (Cause.IP2 only; EPC not written) | cpu.c:exception_irq |
 | CPU exceptions: overflow (ADD/ADDI/SUB), address error, bus error, COP unusable | | missing (overflow treated as ADDU; RI is fatal) | cpu.c:exec_one |
 | COP0 debug registers (BPC, BDA, DCIC) | hardware breakpoints | missing | - |
@@ -264,7 +264,7 @@ Snapshot: written against the runtime as of December 2026.
 | 04h | DMA direction | implemented | gpu.c:gpu_gp1 |
 | 05h | display area start | implemented | gpu.c:gpu_gp1 |
 | 06h/07h | horizontal / vertical display range | implemented (vertical range sets the height) | gpu.c:gpu_gp1, gpu_get_display |
-| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | partial (stored; video timing stays PAL) | gpu.c:gpu_gp1, timers.c |
+| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | implemented (bit 3 switches the video timing between PAL and NTSC) | gpu.c:gpu_gp1, timers.c:video_set_mode |
 | 09h | allow texture disable (new GPU) | missing | - |
 | 0Ah-0Fh, 11h-1Fh, 20h | mirrors / unknown / VRAM size (arcade) | missing (ignored) | - |
 | 10h | get GPU info: 2 texwin, 3/4 draw area, 5 offset, 7 version | partial (0,1,6,8+ do not keep the previous value) | gpu.c:gpu_gp1 |
@@ -484,7 +484,7 @@ Snapshot: written against the runtime as of December 2026.
 
 | Bit | Source | Status | Where |
 |---|---|---|---|
-| 0 | VBlank | implemented (PAL 50 Hz only) | timers.c:vblank_event |
+| 0 | VBlank | implemented (PAL 50 Hz / NTSC 59.8 Hz) | timers.c:vblank_event |
 | 1 | GPU (GP0 1Fh) | implemented | gpu.c:exec_cmd |
 | 2 | CD-ROM | implemented | cdrom.c:deliver |
 | 3 | DMA | implemented | mem.c:dicr_update_master |
@@ -508,13 +508,13 @@ Snapshot: written against the runtime as of December 2026.
 | Mode bit 6 repeat vs one-shot | | implemented | timers.c:timer_event |
 | Mode bit 7 pulse/toggle, bit 10 IRQ line | | partial (bit 10 stays 1) | timers.c |
 | Mode bits 11/12 reached flags (clear on read) | | implemented | timers.c:timers_read |
-| Timer 0 source: system clock / dot clock | | partial (dot clock fixed, not per horizontal resolution) | timers.c:tick_div |
-| Timer 1 source: system clock / HBlank | | partial (PAL line length only) | timers.c:tick_div |
+| Timer 0 source: system clock / dot clock | | implemented (divider from the GP1(08h) resolution: 10/8/7/5/4 video clocks; PAL or NTSC video clock) | timers.c:tick_div, video_set_mode |
+| Timer 1 source: system clock / HBlank | | implemented (PAL or NTSC line length) | timers.c:tick_div |
 | Timer 2 source: system clock / clock/8 | | implemented | timers.c:tick_div |
-| Timer 0 sync modes 0-3 (HBlank pause/reset) | | missing | - |
-| Timer 1 sync modes 0-3 (VBlank pause/reset) | | missing | - |
+| Timer 0 sync modes 0-3 (HBlank pause/reset) | | implemented (HBlank modelled as the first 853/3413 of each line) | timers.c:sync_cycles |
+| Timer 1 sync modes 0-3 (VBlank pause/reset) | | implemented (VBlank = the lines outside 240 NTSC / 288 PAL visible ones, from the VBlank IRQ) | timers.c:sync_cycles |
 | Timer 2 sync modes (0/3 stop, 1/2 free run) | | implemented | timers.c:timers_write |
-| Video timing: NTSC 60 Hz / 263 lines | | **missing** (PAL 50 Hz / 314 lines always) | timers.c, psx.h |
+| Video timing: NTSC 60 Hz / 263 lines | | implemented (region from the serial prefix at boot, then GP1(08h) bit 3; NTSC 263 lines of 2153 cycles, PAL unchanged at 314 x 2157) | timers.c:timers_init, video_set_mode |
 
 ---
 
@@ -524,22 +524,22 @@ Snapshot: written against the runtime as of December 2026.
 |---|---|---|---|
 | JOY_DATA / STAT / MODE / CTRL / BAUD | | implemented | sio.c:sio_read/sio_write |
 | /ACK pulse and IRQ7 timing | | implemented | sio.c:sio_ack_event |
-| Port select (CTRL bit 13) | | partial (port 2 has no device) | sio.c:transfer |
+| Port select (CTRL bit 13) | | implemented (port 2: XInput controller 2 if connected, and the slot 2 card) | sio.c:transfer |
 | Digital pad (ID 41h), 42h read | | implemented | sio.c:pad_xfer |
 | Analog / DualShock (ID 73h) | | implemented | sio.c:build_poll |
 | 43h config mode enter/exit (ID F3h) | | implemented | sio.c:pad_xfer |
 | 44h set analog mode + lock | | implemented | sio.c:pad_xfer |
 | 45h get status | | implemented | sio.c:pad_xfer |
 | 46h/47h/4Ch constant tables | | implemented | sio.c:pad_xfer |
-| 4Dh rumble mapping | | implemented (stored) | sio.c:pad_xfer |
-| Rumble motor output to the host | | missing | - |
-| 40h, 41h, 48h, 49h-4Bh, 4Eh, 4Fh (button mask/pressure) | | missing | - |
+| 4Dh rumble mapping | | implemented (per port) | sio.c:pad_xfer |
+| Rumble motor output to the host | | implemented (42h motor bytes as mapped by 4Dh -> XInputSetState: large motor to the low-frequency motor, small to the high-frequency one) | sio.c:rumble_update |
+| 40h, 41h, 48h, 49h-4Bh, 4Eh, 4Fh (button mask/pressure) | | implemented as a DualShock (SCPH-1200): 48h answers 01h for index 0-1; 40h/41h/4Fh are DualShock 2 commands and, like 49h-4Bh/4Eh, answer zeros (no pressure-sensitive mode) | sio.c:pad_xfer |
 | Mouse, NeGcon, GunCon, Justifier, multitap | | missing | - |
 | Card 52h read sector (ack, checksum, 47h end) | | implemented | sio.c:card_xfer |
 | Card 57h write sector (checksum error 4Eh, bad sector FFh) | | implemented | sio.c:card_xfer |
 | Card 53h get ID | | implemented | sio.c:card_xfer |
 | Card FLAG byte (bit 3 new card cleared on write) | | implemented | sio.c:card_xfer |
-| Slot 2 memory card | | missing | - |
+| Slot 2 memory card | | implemented (`saves\<serial>\memcard2.mcd`; `[memcard] slot2 = 0` in pcx.ini removes it) | sio.c:card_xfer, bios.c:mc_select |
 | Card filesystem (directory frames, MC header, checksums) | | implemented | bios.c:mc_format and friends |
 
 ## 11. SIO1
@@ -560,7 +560,7 @@ Snapshot: written against the runtime as of December 2026.
 | Scratchpad 1 KB at 1F800000h | | implemented (also reachable through KSEG1, which hardware does not allow) | recomp.h |
 | Cache control FFFE0130h (scratchpad / I-cache enable) | | partial (stored, no effect) | mem.c |
 | I-cache, cache isolation (SR bit 16) | | partial (isolated writes dropped; no I-cache) | recomp.h, cpu.c:cop0_write |
-| BIOS ROM 1FC00000h (512 KB) | | missing (reads 0: games reading the BIOS version string or Kanji font get nothing) | mem.c:io_read_ |
+| BIOS ROM 1FC00000h (512 KB) | | not provided by design (reads 0: PCX does not ship ROM data; games reading the version string or Kanji font get nothing) | mem.c:io_read_ |
 | Expansion 1 1F000000h | | implemented (reads FFh, no ROM header) | mem.c:io_read_ |
 | Expansion 2 1F802000h (DUART, POST 1F802041h) | | partial (writes ignored, reads 0) | mem.c:io_read_ |
 | Expansion 3 1FA00000h | | partial (reads 0) | mem.c:io_read_ |
@@ -574,45 +574,43 @@ Snapshot: written against the runtime as of December 2026.
 Ordered by how likely each gap is to break commercial games. Owner groups:
 **(D)** BIOS/kernel/IRQ/DMA/timers, **(E)** CD-ROM/SPU/MDEC, **(C)** GPU/GTE.
 
-1. **(D) NTSC video timing.** VBlank, HBlank and timer 1 always run at PAL
-   rates (50 Hz, 314 lines). NTSC (US/Japan) games run about 17% slow and
-   their timer-based logic is off. `timers.c`, `psx.h`.
-2. **(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).** These are fatal now.
-   Games that chain several executables (many RPGs and compilations) stop.
-3. **(D) "return 0" and SystemError entries cause a fatal error.** A(73h)-A(77h),
-   A(79h)-A(8Fh), C(0Eh)-C(11h) and others should return 0. One stray call
-   ends the game.
-4. **(D) longjmp A(14h)** is fatal. It is used for error recovery in some
-   libraries.
-5. **(D) Custom exception vector at 80000080h.** Games that install their own
-   handler, or that read TCB/EvCB structures in kernel RAM (table of tables at
-   100h), get the HLE chain instead.
+1. ~~**(D) NTSC video timing.**~~ Done: NTSC discs (by serial prefix) and
+   GP1(08h) bit 3 select 263 lines at about 59.8 Hz; PAL is unchanged.
+2. ~~**(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).**~~ Done: executables
+   are loaded from the disc's file system (`cdrom:` paths).
+3. ~~**(D) "return 0" and SystemError entries cause a fatal error.**~~ Done:
+   they return 0 and are logged once (A(40h) still ends the game, as the BIOS
+   hangs there).
+4. ~~**(D) longjmp A(14h)**~~ Done for interpreted code (all code today);
+   translated code will need a native unwind.
+5. ~~**(D) Custom exception vector at 80000080h.**~~ Done for interrupts; the
+   PCB, TCB and EvCB arrays are mirrored into kernel RAM (table of tables at
+   100h).
 6. ~~**(E) CD-ROM GetID region and disc type.**~~ Done: region from the
    licence sector or serial; no-disc, audio-CD and shell-open answers.
 7. ~~**(E) CD error paths.**~~ Done: 80h, 20h, shell open / 08h, and disc
    swaps (F7, `--disc2`). Seek error 04h is still missing.
 8. ~~**(E) CD Read resume after Pause.**~~ Done.
-9. **(D) WaitEvent B(0Ah) does not block.** Code that relies on blocking
-   semantics can spin or misread the result.
-10. **(D) Timer 0/1 sync modes and dot-clock rate.** These are used for
-    raster effects, light guns and some timing loops.
+9. ~~**(D) WaitEvent B(0Ah) does not block.**~~ Done.
+10. ~~**(D) Timer 0/1 sync modes and dot-clock rate.**~~ Done (blanking
+    windows approximated, not taken from GP1(06h)/GP1(07h)).
 11. ~~**(E) SPU volume sweep.**~~ Done (shared envelope generator with ADSR).
 12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA
     data is still accepted in any mode).
 13. ~~**(E) SPU capture buffers and IRQ on capture/reverb.**~~ Done.
-14. **(D) Krom2RawAdd / BIOS ROM contents.** Japanese games draw save-screen
-    text with the BIOS Kanji font, and some games read the BIOS version
-    string.
+14. **(D) Krom2RawAdd / BIOS ROM contents.** Will stay "not available" (-1):
+    PCX must not ship Sony's Kanji font or ROM data. Japanese games that draw
+    save-screen text with the BIOS font show blanks there.
 15. **(C) GP1(10h) indices 0/1/6/8+ and GP1(09h).** GPU detection code can
     pick the wrong GPU revision.
 16. **(C) E1 texture-disable and draw-to-display bits.** Interlaced 480i games
     that skip drawing to the displayed field show combing or flicker.
-17. **(D) Memory card slot 2 and controller port 2.** Two-player games and
-    "copy between cards" screens see nothing in slot 2.
-18. **(D) DualShock commands 40h/41h/48h/4Fh and rumble output.** Some games
-    query these during pad detection. Rumble is never felt.
-19. **(D) syscall 03h/04h+ and BREAK events.** No ChangeThreadSubFunction and
-    no exception event F0000010h. Division-by-zero BREAKs only log.
+17. ~~**(D) Memory card slot 2 and controller port 2.**~~ Done (port 2 is the
+    second XInput controller).
+18. ~~**(D) DualShock commands 40h/41h/48h/4Fh and rumble output.**~~ Done as
+    a DualShock 1 (no DualShock 2 pressure mode); rumble goes to XInput.
+19. ~~**(D) syscall 03h/04h+ and BREAK events.**~~ Done; a BREAK delivers its
+    event and continues rather than stopping in SystemError.
 20. ~~**(E) XA resampling and ADPCM mute.**~~ Done.
 21. ~~**(E) CD mode bit 0 (CDDA via ReadN) and bit 4.**~~ Done, partly (see 5.2).
 22. ~~**(E) SPU Gaussian interpolation and noise timing.**~~ Done.

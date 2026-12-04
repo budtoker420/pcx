@@ -881,7 +881,7 @@ void gpu_gp1(uint32_t v) {
     case 0x05: { extern int g_flips; int nx = v & 0x3FE, ny = (v >> 10) & 0x1FF; if (nx != disp_x || ny != disp_y) g_flips++; disp_x = nx; disp_y = ny; break; }
     case 0x06: h_range1 = v & 0xFFF; h_range2 = (v >> 12) & 0xFFF; LOGN(3, "GPU h-range %X-%X", h_range1, h_range2); break;
     case 0x07: v_range1 = v & 0x3FF; v_range2 = (v >> 10) & 0x3FF; break;
-    case 0x08: disp_mode = v & 0xFF; break;
+    case 0x08: disp_mode = v & 0xFF; video_set_mode(v); break;   /* bit 3: PAL/NTSC timing */
     case 0x10:
         switch (v & 7) {
         case 2: gpuread_latch = (tw_mask_x) | (tw_mask_y << 5) | (tw_off_x << 10) | (tw_off_y << 15); break;
