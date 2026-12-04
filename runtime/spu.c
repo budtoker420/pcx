@@ -448,6 +448,7 @@ uint16_t spu_read(uint32_t r) {
         if (spucnt & 0x20) st |= 0x80;
         if (xm == 2) st |= 0x100;
         if (xm == 3) st |= 0x200;
+        if (xm >= 2 && dma_busy(4)) st |= 0x400;   /* busy while DMA4 moves data */
         if ((R16(0x1AC) & 0x0C) && cap_pos >= 0x200) st |= 0x800;
         return st;
     }
@@ -484,15 +485,23 @@ void spu_write(uint32_t r, uint16_t v) {
         spucnt = v;
         if (!(v & 0x40)) spustat &= ~0x40;
         if (((v >> 4) & 3) == 1) fifo_flush();
+        if (((v >> 4) & 3) >= 2) dma_spu_request();
         break;
     }
     if (off < 0x180 && (off & 15) == 14) voice[off >> 4].repeat_addr = (uint32_t)v * 8;
 }
 
+int spu_dma_request(int to_spu) { return ((spucnt >> 4) & 3) == (to_spu ? 2 : 3); }
+
+/* DMA4 data is taken only in DMA-write mode and given only in DMA-read
+ * mode. Block transfers (sync mode 1) wait for the mode (mem.c); a manual
+ * (sync mode 0) transfer in another mode is ignored by the SPU: writes are
+ * dropped and reads return 0. */
 void spu_dma_write(uint32_t w) {
-    if (((spucnt >> 4) & 3) != 2) {           /* data still arrives; note the unusual mode once */
+    if (((spucnt >> 4) & 3) != 2) {
         static int warned;
-        if (!warned) { warned = 1; LOG("SPU: DMA write in transfer mode %d", (spucnt >> 4) & 3); }
+        if (!warned) { warned = 1; LOG("SPU: DMA write in transfer mode %d ignored", (spucnt >> 4) & 3); }
+        return;
     }
     check_irq(xfer_addr, 4);
     memcpy(spuram + (xfer_addr & 0x7FFFC), &w, 4);
@@ -501,6 +510,11 @@ void spu_dma_write(uint32_t w) {
 
 uint32_t spu_dma_read(void) {
     uint32_t w;
+    if (((spucnt >> 4) & 3) != 3) {
+        static int warned;
+        if (!warned) { warned = 1; LOG("SPU: DMA read in transfer mode %d returns 0", (spucnt >> 4) & 3); }
+        return 0;
+    }
     memcpy(&w, spuram + (xfer_addr & 0x7FFFC), 4);
     xfer_addr = (xfer_addr + 4) & 0x7FFFF;
     return w;

@@ -362,12 +362,12 @@ bit is reported in GPUSTAT bit 10.
 | CD audio input (vol 1B0h/1B2h, enable, reverb) | | implemented | spu.c:gen_sample |
 | External audio input (bits 1/3, vol 1B4h) | | missing (no device) | - |
 | Capture buffers (CD L/R, voice 1/3 at 0-FFFh) | | implemented | spu.c:capture |
-| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | partial (manual-write FIFO follows the mode; DMA data is accepted in any mode) | spu.c:spu_write, fifo_flush |
+| Transfer modes (SPUCNT bits 4-5: stop/manual/DMA write/DMA read) | | implemented (manual-write FIFO and DMA4 follow the mode: DMA4 block transfers wait for DMA-write/DMA-read mode; a sync-mode-0 transfer in another mode is ignored, reads give 0) | spu.c:spu_write, fifo_flush, spu_dma_request; mem.c:dma_run |
 | Transfer control 1ACh | | partial (bits 2-3 gate capture IRQs and STATX bit 11; other bits ignored) | spu.c:capture |
 | Manual FIFO 1A8h | | implemented (32 halfwords, written in manual-write mode; no delay) | spu.c:spu_write |
-| DMA4 read/write | | implemented | spu.c:spu_dma_write/read |
+| DMA4 read/write | | implemented (only in the matching transfer mode) | spu.c:spu_dma_write/read |
 | SPUSTAT bits 0-5 mirror, 6 IRQ | | implemented | spu.c:spu_read |
-| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | implemented (bit 10 always 0: transfers finish at once) | spu.c:spu_read |
+| SPUSTAT 7-10 (DMA busy/request, busy), 11 capture half | | implemented (bit 10 set while DMA4 moves data in a DMA mode; manual-FIFO writes finish at once, bit 10 stays 0 for them) | spu.c:spu_read |
 | Mute / enable (SPUCNT bits 14/15) | | implemented | spu.c:gen_sample |
 
 ---
@@ -380,7 +380,7 @@ bit is reported in GPUSTAT bit 10.
 |---|---|---|---|
 | 00h Sync | INT5 invalid | implemented (INT5 40h) | cdrom.c:exec_command |
 | 01h Getstat (Nop) | INT3 stat; clears shell-open bit | implemented (bit 4 clears once the lid is closed) | cdrom.c:exec_command |
-| 02h Setloc mm,ss,ff | INT3 | implemented | cdrom.c:exec_command |
+| 02h Setloc mm,ss,ff | INT3; INT5 10h on bad BCD | implemented (packed BCD, ss < 60h, ff < 75h checked) | cdrom.c:exec_command |
 | 03h Play [track] | INT3, then INT1 reports / INT4 at end | implemented | cdrom.c:start_play, play_event |
 | 04h/05h Forward / Backward | INT3 | implemented | cdrom.c:exec_command |
 | 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector) | cdrom.c:read_event |
@@ -397,7 +397,7 @@ bit is reported in GPUSTAT bit 10.
 | 12h SetSession | INT3, INT2 | partial (single session only) | cdrom.c:exec_command |
 | 13h GetTN | first, last track | implemented | cdrom.c:exec_command |
 | 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track) | cdrom.c:exec_command |
-| 15h SeekL / 16h SeekP | INT3, INT2 | implemented (no seek error on audio) | cdrom.c:exec_command |
+| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (seek error past the end of the image; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
 | 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
@@ -411,12 +411,12 @@ bit is reported in GPUSTAT bit 10.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | stat bits 7/6/5 play/seek/read, 1 motor | | implemented | cdrom.c (stat) |
-| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4; no seek errors) | cdrom.c:resp_err, cdrom_open_shell |
-| Error 10h invalid parameter | | partial (GetTD only) | cdrom.c:exec_command |
+| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4, bit 2 in the seek-error INT5) | cdrom.c:resp_err, cdrom_open_shell |
+| Error 10h invalid parameter | | partial (GetTD, Setloc) | cdrom.c:exec_command |
 | Error 20h wrong parameter count | | implemented (MotorOn "already on" case not modelled) | cdrom.c:param_count |
 | Error 40h invalid command | | implemented | cdrom.c:exec_command |
 | Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; not during seeks) | cdrom.c:needs_disc |
-| Error 04h seek failed, 08h door opened | | partial (08h on shell open; no 04h) | cdrom.c:cdrom_open_shell |
+| Error 04h seek failed, 08h door opened | | implemented (04h when SeekL/SeekP/ReadN/ReadS target the lead-out or beyond; the drive keeps its old position; 08h on shell open) | cdrom.c:resp_seek_err, cdrom_open_shell |
 | HSTS (1F801800h) bits 0-1,3-7 | | implemented | cdrom.c:cdrom_read |
 | HSTS bit 2 ADPBUSY | | missing | - |
 | HINTMSK / HINTSTS, INT1-INT5, response queue | | implemented (queue of 4) | cdrom.c:push_resp, queue_pump |
@@ -475,16 +475,16 @@ bit is reported in GPUSTAT bit 10.
 | Ch1 MDEC out (waits for data) | | implemented | mem.c:dma_run, dma_mdec_out_ready |
 | Ch2 GPU: block mode both directions, linked list | | implemented (looping lists kept busy) | mem.c:dma_run |
 | Ch3 CD-ROM to RAM | | implemented | mem.c:dma_run |
-| Ch4 SPU both directions | | implemented | mem.c:dma_run |
+| Ch4 SPU both directions | | implemented (block mode waits for the SPU's DMA transfer mode) | mem.c:dma_run, dma_spu_request |
 | Ch5 PIO | | missing (ignored) | - |
 | Ch6 OTC (reverse clear, ends with FFFFFFh) | | implemented | mem.c:dma_run |
 | Sync mode 0 (manual, needs trigger bit 28) | | implemented | mem.c:dma_write |
 | Sync mode 1 (blocks; MADR/BCR updated) | | implemented (no DMA request pacing) | mem.c:dma_run |
 | Sync mode 2 (linked list) | | implemented | mem.c:dma_run |
-| CHCR step direction, chopping (bits 8, 16-22) | | partial (chopping ignored) | mem.c:dma_run |
-| DPCR priorities / enable bits | | missing (stored, ignored) | mem.c:dma_write |
-| DICR force IRQ (15), enables (16-22), master enable (23), flags (24-30, write 1 to clear), master flag (31) | | implemented | mem.c:dicr_update_master |
-| Transfer timing / CPU stall | | partial (completion scheduled, CPU not stalled) | mem.c:dma_schedule_done |
+| CHCR step direction, chopping (bits 8, 16-22) | | partial (sync mode 0: the CPU windows lengthen the time to completion, MADR ends at the last address and the count at 0; the data still moves at once. Chopping in sync mode 1, which hangs the console's channel, is logged and ignored) | mem.c:dma_run |
+| DPCR priorities / enable bits | | partial (stored, read back; not applied: transfers run whole when started, so no two channels compete, and a start with the channel's enable bit clear still runs, because the kernel's DPCR set-up is not replaced and games may rely on it. None of the seven test games starts a disabled channel) | mem.c:dma_write |
+| DICR force IRQ (15), enables (16-22), master enable (23), flags (24-30, write 1 to clear), master flag (31) | flag n set on completion only if bits 16+n and 23 are set; bit 31 = bit 15 OR (bit 23 AND any flag); IRQ3 on its 0-to-1 edge | implemented (bits 0-6 per-slice/list IRQ mode stored, not applied; bit 15 is never set by a bus error, addresses wrap in RAM) | mem.c:dma_complete, dicr_update_master |
+| Transfer timing / CPU stall | | partial (completion after 16 + 1 cycle per word for every channel, plus chopping windows; the CPU is not stalled. The documented per-channel rates (CD-ROM 24-40, SPU 4 cycles/word) and stalls are not applied: a test with stalls changed the screenshots and audio of all seven test games, so it waits for a cycle-counting CPU model) | mem.c:dma_schedule_done_at |
 
 ---
 
@@ -603,8 +603,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 10. ~~**(D) Timer 0/1 sync modes and dot-clock rate.**~~ Done (blanking
     windows approximated, not taken from GP1(06h)/GP1(07h)).
 11. ~~**(E) SPU volume sweep.**~~ Done (shared envelope generator with ADSR).
-12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA
-    data is still accepted in any mode).
+12. ~~**(E) SPU transfer mode / SPUSTAT busy and DMA bits.**~~ Done (DMA4
+    follows the transfer mode; STATX bit 10 during DMA4).
 13. ~~**(E) SPU capture buffers and IRQ on capture/reverb.**~~ Done.
 14. **(D) Krom2RawAdd / BIOS ROM contents.** Will stay "not available" (-1):
     PCX must not ship Sony's Kanji font or ROM data. Japanese games that draw
@@ -624,8 +624,10 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 20. ~~**(E) XA resampling and ADPCM mute.**~~ Done.
 21. ~~**(E) CD mode bit 0 (CDDA via ReadN) and bit 4.**~~ Done, partly (see 5.2).
 22. ~~**(E) SPU Gaussian interpolation and noise timing.**~~ Done.
-23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Timing-sensitive
-    games may race.
+23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Partly done: DICR
+    flag/master rules and sync-mode-0 chopping windows. Open: CPU stalls and
+    per-channel transfer rates (they shift every game's timing; see 7), DPCR
+    enable gating and priorities. Timing-sensitive games may race.
 24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
     in geometry-heavy code. This rarely breaks games. It needs a CPU model
     that counts cycles per instruction first.

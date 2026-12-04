@@ -14,6 +14,7 @@ static SbiEntry sbi[64];
 static int sbi_count;
 
 static int bcd2i(uint8_t b) { return (b >> 4) * 10 + (b & 15); }
+static int bcd_ok(uint8_t b) { return (b & 15) <= 9 && (b >> 4) <= 9; }
 static uint8_t i2bcd(int i) { return (uint8_t)(((i / 10) << 4) | (i % 10)); }
 static uint32_t msf2lba(int m, int s, int f) { return (uint32_t)((m * 60 + s) * 75 + f - 150); }
 
@@ -30,6 +31,7 @@ static uint32_t seek_target, cur_lba;
 static uint32_t last_lba;          /* most recently received sector (Read resumes here after Pause) */
 static int have_last;              /* last_lba is valid: no Setloc/seek since */
 static int seek_pending;
+static int seek_failed;            /* the running SeekL/SeekP target is outside the disc */
 static int shell_open;             /* the lid is open (no disc can be read) */
 static uint8_t size_mode;          /* mode bit 5 as last set without the ignore bit (bit 4) */
 static int reading, playing_xa;
@@ -77,6 +79,8 @@ static void queue_pump(void) {
 
 static void resp1(uint8_t irq, uint8_t a) { push_resp(irq, &a, 1); }
 static void resp_err(uint8_t code) { uint8_t b[2] = { (uint8_t)(stat | 1), code }; push_resp(5, b, 2); }
+/* Seek error (second response): INT5 with stat bit 2 and error 04h. */
+static void resp_seek_err(void) { uint8_t b[2] = { (uint8_t)(stat | 0x04), 0x04 }; push_resp(5, b, 2); }
 
 /* ---------------------------------------------------------- disc i/o */
 /* A disc image is one or more BIN files (a cue sheet may give each track
@@ -106,6 +110,11 @@ static int track_of(uint32_t lba) {
     for (int i = 1; i <= ntracks; i++) if (tracks[i].start <= lba) t = i;
     return t;
 }
+
+/* A seek target outside the disc: at or past the lead-out (the end of the
+ * image). Sectors before 00:02:00 (track 1 pregap, negative here) are on
+ * the disc and are not an error. */
+static int seek_out_of_disc(uint32_t lba) { return lba < 0x80000000u && lba >= disc_sectors; }
 
 static int add_file(const char *path) {
     if (ndfiles >= MAX_TRACKS) return 0;
@@ -399,7 +408,19 @@ static void start_reading(uint64_t delay) {
 static void read_event(uint64_t when) {
     if (!reading) return;
     static uint8_t tmp[2352];
-    if (seek_pending) { cur_lba = seek_target; seek_pending = 0; }
+    if (seek_pending) {
+        seek_pending = 0;
+        if (seek_out_of_disc(seek_target)) {
+            /* ReadN/ReadS to a position past the lead-out: the seek fails
+             * (INT5 stat+4, 04h) instead of the first INT1 */
+            reading = 0;
+            stat &= ~0xE0;
+            resp_seek_err();
+            LOGN(2, "CD read: seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
+            return;
+        }
+        cur_lba = seek_target;
+    }
     /* the drive reports "reading" whenever the head is reading, including
      * while XA audio sectors are streamed to the SPU */
     stat = (stat & ~0xE0) | 0x20 | 0x02;
@@ -589,6 +610,12 @@ static void exec_command(uint8_t c) {
         if (!shell_open) stat &= ~0x10;          /* shell-open flag clears once the lid is closed */
         break;
     case 0x02:                                                          /* Setloc */
+        /* packed BCD with ss < 60h and ff < 75h, else INT5(stat,10h) */
+        if (!bcd_ok(params[0]) || !bcd_ok(params[1]) || !bcd_ok(params[2]) || params[1] >= 0x60 || params[2] >= 0x75) {
+            LOGN(2, "CD Setloc %02X:%02X:%02X invalid, error 10h", params[0], params[1], params[2]);
+            resp_err(0x10);
+            break;
+        }
         seek_target = msf2lba(bcd2i(params[0]), bcd2i(params[1]), bcd2i(params[2]));
         seek_pending = 1;
         resp1(3, stat);
@@ -653,7 +680,14 @@ static void exec_command(uint8_t c) {
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         have_last = 0;
         stat = (stat & ~0xE0) | 0x40 | 0x02;
-        if (seek_pending) { cur_lba = seek_target; seek_pending = 0; }
+        seek_failed = 0;
+        if (seek_pending) {
+            seek_pending = 0;
+            if (seek_out_of_disc(seek_target)) {
+                seek_failed = 1;
+                LOGN(2, "CD seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
+            } else cur_lba = seek_target;
+        }
         second_response_later(40000);
         break;
     case 0x19:                                                          /* Test */
@@ -713,6 +747,7 @@ static void cmd_event(uint64_t when) {
             break;
         case 0x15: case 0x16:
             stat &= ~0x40;
+            if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
             resp1(2, stat);
             break;
         default:

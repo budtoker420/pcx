@@ -57,6 +57,8 @@ void cpu_exception_return(CPU *c);        /* leave the game's handler (longjmp) 
 /* dma.c / mem.c */
 void dma_write(uint32_t reg, uint32_t v);
 uint32_t dma_read(uint32_t reg);
+int dma_busy(int ch);                     /* channel started and moving data (not waiting) */
+void dma_spu_request(void);               /* SPU transfer mode changed: a waiting DMA4 may run */
 
 /* timers.c */
 void timers_init(void);
@@ -97,6 +99,7 @@ uint16_t spu_read(uint32_t reg);
 void spu_write(uint32_t reg, uint16_t v);
 void spu_dma_write(uint32_t v);
 uint32_t spu_dma_read(void);
+int spu_dma_request(int to_spu);          /* the SPU requests DMA4 data in this direction */
 void spu_run(uint64_t now);               /* generate samples up to now */
 
 /* sio.c */
