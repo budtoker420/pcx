@@ -14,12 +14,15 @@ static uint32_t dma_madr[7], dma_bcr[7], dma_chcr[7];
 static uint32_t dma_dpcr = 0x07654321, dma_dicr;
 static uint64_t dma_done_at[7];
 
+/* DICR bit 31 = bit 15 (force) OR (bit 23 master enable AND any flag in
+ * bits 24-30); the per-channel enables (16-22) do not enter it. IRQ3 is
+ * raised when bit 31 goes from 0 to 1. */
 static void dicr_update_master(void) {
     uint32_t old = dma_dicr & 0x80000000u;
     int force = (dma_dicr >> 15) & 1;
     int en = (dma_dicr >> 23) & 1;
-    uint32_t flags = (dma_dicr >> 24) & 0x7F, masks = (dma_dicr >> 16) & 0x7F;
-    uint32_t m = (force || (en && (flags & masks))) ? 0x80000000u : 0;
+    uint32_t flags = (dma_dicr >> 24) & 0x7F;
+    uint32_t m = (force || (en && flags)) ? 0x80000000u : 0;
     dma_dicr = (dma_dicr & 0x7FFFFFFFu) | m;
     if (m && !old) irq_raise(IRQ_DMA);
 }
@@ -27,7 +30,9 @@ static void dicr_update_master(void) {
 static void dma_complete(int ch) {
     LOGN(3, "DMA%d done (DICR %08X)", ch, dma_dicr);
     dma_chcr[ch] &= ~0x11000000u;
-    if (dma_dicr & (1u << (16 + ch))) dma_dicr |= 1u << (24 + ch);
+    /* the channel's flag is set only when both its enable (bit 16+n) and
+     * the master enable (bit 23) are set */
+    if ((dma_dicr & (1u << (16 + ch))) && (dma_dicr & 0x00800000u)) dma_dicr |= 1u << (24 + ch);
     dicr_update_master();
 }
 
@@ -128,10 +133,23 @@ static void dma_run(int ch) {
         LOGN(2, "DMA4 %s waits for the SPU transfer mode", from_ram ? "write" : "read");
         return;
     }
+    uint64_t chop_extra = 0;
     if (sync == 0) {
         words = dma_bcr[ch] & 0xFFFF;
         if (!words) words = 0x10000;
+        if (chcr & 0x100) {
+            /* Chopping: bursts of 1 << CHCR[16-18] words alternate with
+             * 1 << CHCR[20-22] CPU cycles. The data still moves at once
+             * here (the CPU is never stalled); the windows only lengthen
+             * the time until the channel is done. */
+            uint32_t dwin = 1u << ((chcr >> 16) & 7), cwin = 1u << ((chcr >> 20) & 7);
+            chop_extra = (uint64_t)((words + dwin - 1) / dwin - 1) * cwin;
+        }
     } else {
+        if (chcr & 0x100) {   /* chopping in slice mode hangs the channel on the console */
+            static int warned;
+            if (!warned) { warned = 1; LOG("DMA%d: chopping in sync mode %d (hangs on the console); ignored", ch, sync); }
+        }
         uint32_t bs = dma_bcr[ch] & 0xFFFF, bc = dma_bcr[ch] >> 16;
         words = bs * bc;
     }
@@ -158,13 +176,16 @@ static void dma_run(int ch) {
     if (sync == 1) {
         dma_madr[ch] = addr;
         dma_bcr[ch] &= 0xFFFF;
+    } else if (chcr & 0x100) {   /* a chopped burst leaves MADR at the end and the count at 0 */
+        dma_madr[ch] = addr;
+        dma_bcr[ch] &= 0xFFFF0000u;
     }
     if (ch == 1) {   /* paced by the MDEC's decode speed */
         uint64_t t = mdec_out_finish(words), m = g_cpu.cyc + 16 + words;
-        dma_schedule_done_at(ch, t > m ? t : m);
+        dma_schedule_done_at(ch, (t > m ? t : m) + chop_extra);
         return;
     }
-    dma_schedule_done(ch, words);
+    dma_schedule_done_at(ch, g_cpu.cyc + 16 + words + chop_extra);
 }
 
 uint32_t dma_read(uint32_t r) {

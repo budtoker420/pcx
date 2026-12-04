@@ -475,16 +475,16 @@ bit is reported in GPUSTAT bit 10.
 | Ch1 MDEC out (waits for data) | | implemented | mem.c:dma_run, dma_mdec_out_ready |
 | Ch2 GPU: block mode both directions, linked list | | implemented (looping lists kept busy) | mem.c:dma_run |
 | Ch3 CD-ROM to RAM | | implemented | mem.c:dma_run |
-| Ch4 SPU both directions | | implemented | mem.c:dma_run |
+| Ch4 SPU both directions | | implemented (block mode waits for the SPU's DMA transfer mode) | mem.c:dma_run, dma_spu_request |
 | Ch5 PIO | | missing (ignored) | - |
 | Ch6 OTC (reverse clear, ends with FFFFFFh) | | implemented | mem.c:dma_run |
 | Sync mode 0 (manual, needs trigger bit 28) | | implemented | mem.c:dma_write |
 | Sync mode 1 (blocks; MADR/BCR updated) | | implemented (no DMA request pacing) | mem.c:dma_run |
 | Sync mode 2 (linked list) | | implemented | mem.c:dma_run |
-| CHCR step direction, chopping (bits 8, 16-22) | | partial (chopping ignored) | mem.c:dma_run |
-| DPCR priorities / enable bits | | missing (stored, ignored) | mem.c:dma_write |
-| DICR force IRQ (15), enables (16-22), master enable (23), flags (24-30, write 1 to clear), master flag (31) | | implemented | mem.c:dicr_update_master |
-| Transfer timing / CPU stall | | partial (completion scheduled, CPU not stalled) | mem.c:dma_schedule_done |
+| CHCR step direction, chopping (bits 8, 16-22) | | partial (sync mode 0: the CPU windows lengthen the time to completion, MADR ends at the last address and the count at 0; the data still moves at once. Chopping in sync mode 1, which hangs the console's channel, is logged and ignored) | mem.c:dma_run |
+| DPCR priorities / enable bits | | partial (stored, read back; not applied: transfers run whole when started, so no two channels compete, and a start with the channel's enable bit clear still runs, because the kernel's DPCR set-up is not replaced and games may rely on it. None of the seven test games starts a disabled channel) | mem.c:dma_write |
+| DICR force IRQ (15), enables (16-22), master enable (23), flags (24-30, write 1 to clear), master flag (31) | flag n set on completion only if bits 16+n and 23 are set; bit 31 = bit 15 OR (bit 23 AND any flag); IRQ3 on its 0-to-1 edge | implemented (bits 0-6 per-slice/list IRQ mode stored, not applied; bit 15 is never set by a bus error, addresses wrap in RAM) | mem.c:dma_complete, dicr_update_master |
+| Transfer timing / CPU stall | | partial (completion after 16 + 1 cycle per word for every channel, plus chopping windows; the CPU is not stalled. The documented per-channel rates (CD-ROM 24-40, SPU 4 cycles/word) and stalls are not applied: a test with stalls changed the screenshots and audio of all seven test games, so it waits for a cycle-counting CPU model) | mem.c:dma_schedule_done_at |
 
 ---
 
@@ -624,8 +624,10 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 20. ~~**(E) XA resampling and ADPCM mute.**~~ Done.
 21. ~~**(E) CD mode bit 0 (CDDA via ReadN) and bit 4.**~~ Done, partly (see 5.2).
 22. ~~**(E) SPU Gaussian interpolation and noise timing.**~~ Done.
-23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Timing-sensitive
-    games may race.
+23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Partly done: DICR
+    flag/master rules and sync-mode-0 chopping windows. Open: CPU stalls and
+    per-channel transfer rates (they shift every game's timing; see 7), DPCR
+    enable gating and priorities. Timing-sensitive games may race.
 24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
     in geometry-heavy code. This rarely breaks games. It needs a CPU model
     that counts cycles per instruction first.
