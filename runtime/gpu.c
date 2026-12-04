@@ -639,6 +639,10 @@ static void line_vertex(uint32_t col, uint32_t xy, int first) {
 }
 
 /* ---------------------------------------------------------- rectangles */
+/* Flipped rectangles (E1h bits 12/13) step the texture coordinate down.
+ * On the console (ps1-tests gpu/texture-flip, recorded on hardware) an
+ * X-flipped rectangle starts one texel to the right, at U+1, U, U-1, ...,
+ * while a Y-flipped one starts at V: V, V-1, ... Both renderers draw this. */
 static void cmd_rect(void) {
     uint32_t op = cmd[0] >> 24;
     int size = (op >> 3) & 3, textured = (op >> 2) & 1, semi = (op >> 1) & 1, raw = op & 1;
@@ -662,10 +666,9 @@ static void cmd_rect(void) {
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
     if (g_gpu_hw) {
-        /* texel = floor(uv) at pixel centres: u0 at the left edge, or u0 + 1
-         * counting down when flipped */
+        /* texel of pixel (x, y), as the software path below (integer planes) */
         float u0f = rect_flip_x ? (float)(u0 + 1) : (float)u0, u1f = rect_flip_x ? (float)(u0 + 1 - w) : (float)(u0 + w);
-        float v0f = rect_flip_y ? (float)(v0 + 1) : (float)v0, v1f = rect_flip_y ? (float)(v0 + 1 - h) : (float)(v0 + h);
+        float v0f = (float)v0, v1f = rect_flip_y ? (float)(v0 - h) : (float)(v0 + h);
         uint32_t tex = textured ? hw_tex(tp_x, tp_y, depth, clx, cly) : 0;
         uint32_t misc = hw_misc(textured, raw, 0, semi, semi_mode);
         HwPrim p = hw_prim(textured, semi, semi_mode, tp_x, tp_y, depth, clx, cly);
@@ -684,7 +687,7 @@ static void cmd_rect(void) {
             int px = x0 + x;
             if (px < da_x1 || px > da_x2) continue;
             if (textured) {
-                int u = rect_flip_x ? (u0 - x) : (u0 + x);
+                int u = rect_flip_x ? (u0 + 1 - x) : (u0 + x);
                 int v = rect_flip_y ? (v0 - y) : (v0 + y);
                 DS st = cur_ds();
                 uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, clx, cly);
