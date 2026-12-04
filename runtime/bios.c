@@ -686,11 +686,19 @@ static void tty_printf(CPU *c) {
 #define NEXT_ARG() (argn < 4 ? c->r[4 + argn++] : mem_r32(sp + 4 * argn++))
     for (uint32_t ch; (ch = mem_r8(fmt)) != 0; fmt++) {
         if (ch != '%') { tty_putc((int)ch); continue; }
-        char spec[16]; int n = 0;
-        spec[n++] = '%';
+        /* flags may also follow the width ("%2-d" is left-justified width 2):
+         * collect flags and width/precision apart, then rebuild the spec */
+        char spec[24], flags[8], width[12]; int n = 0, nf = 0, nw = 0;
         fmt++;
-        while ((ch = mem_r8(fmt)) != 0 && strchr("-+ #0123456789.lh", (int)ch) && n < 12) { if (ch != 'l' && ch != 'h') spec[n++] = (char)ch; fmt++; }
+        while ((ch = mem_r8(fmt)) != 0 && strchr("-+ #0123456789.lh", (int)ch)) {
+            if (strchr("-+ #", (int)ch) || (ch == '0' && !nw)) { if (nf < 7 && !memchr(flags, (int)ch, nf)) flags[nf++] = (char)ch; }
+            else if (ch != 'l' && ch != 'h' && nw < 11) width[nw++] = (char)ch;
+            fmt++;
+        }
         if (!ch) break;
+        spec[n++] = '%';
+        memcpy(spec + n, flags, nf); n += nf;
+        memcpy(spec + n, width, nw); n += nw;
         char out[256];
         if (ch == '%') { tty_putc('%'); continue; }
         if (ch == 's') { char s[200]; read_guest_str(NEXT_ARG(), s, sizeof s); spec[n++] = 's'; spec[n] = 0; snprintf(out, sizeof out, spec, s); }
