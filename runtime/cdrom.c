@@ -27,7 +27,11 @@ static int busy;
 static uint8_t pending_cmd;
 
 static uint32_t seek_target, cur_lba;
+static uint32_t last_lba;          /* most recently received sector (Read resumes here after Pause) */
+static int have_last;              /* last_lba is valid: no Setloc/seek since */
 static int seek_pending;
+static int shell_open;             /* the lid is open (no disc can be read) */
+static uint8_t size_mode;          /* mode bit 5 as last set without the ignore bit (bit 4) */
 static int reading, playing_xa;
 static int playing, play_dir, play_track;   /* CD-DA playback (see play_event) */
 static void q_for_lba(uint32_t lba, uint8_t *q);
@@ -143,13 +147,26 @@ static void sbi_try(const char *path) {
     if (!sbi_count) load_sbi(base);
 }
 
+/* Take the disc out: close its files and forget its TOC and SBI data. */
+static void close_disc(void) {
+    for (int i = 0; i < ndfiles; i++) if (dfiles[i].f) fclose(dfiles[i].f);
+    memset(dfiles, 0, sizeof dfiles);
+    memset(tracks, 0, sizeof tracks);
+    ndfiles = ntracks = 0;
+    disc = NULL; disc_sectors = 0;
+    sbi_count = 0;
+}
+
+static void detect_region(void);
+
 int cdrom_open(const char *path) {
     char first_bin[1024] = "";
+    close_disc();
     const char *ext = strrchr(path, '.');
     if (ext && _stricmp(ext, ".cue") == 0) {
         FILE *c = fopen(path, "r");
         char line[1024];
-        if (!c) return 0;
+        if (!c) { close_disc(); return 0; }
         int cur = 0;
         while (fgets(line, sizeof line, c)) {
             char *s = line;
@@ -162,7 +179,7 @@ int cdrom_open(const char *path) {
                 if (slash2 > slash) slash = slash2;
                 if (slash) { int n = (int)(slash - path + 1); memcpy(bin, path, n); strcpy(bin + n, q1 + 1); }
                 else strcpy(bin, q1 + 1);
-                if (!add_file(bin)) { fclose(c); return 0; }
+                if (!add_file(bin)) { fclose(c); close_disc(); return 0; }
                 if (!first_bin[0]) strcpy(first_bin, bin);
             } else if (strncmp(s, "TRACK", 5) == 0) {
                 int n = atoi(s + 5);
@@ -182,10 +199,10 @@ int cdrom_open(const char *path) {
         }
         fclose(c);
     } else {
-        if (!add_file(path)) return 0;
+        if (!add_file(path)) { close_disc(); return 0; }
         strcpy(first_bin, path);
     }
-    if (!ndfiles) return 0;
+    if (!ndfiles) { close_disc(); return 0; }
     if (!ntracks) { ntracks = 1; tracks[1].start = 0; tracks[1].audio = 0; }
     sbi_try(path);          /* <cue name>.sbi, else <first bin name>.sbi */
     sbi_try(first_bin);
@@ -196,7 +213,49 @@ int cdrom_open(const char *path) {
         ntracks, ntracks == 1 ? "" : "s");
     for (int t = 1; t <= ntracks; t++)
         LOGN(2, "  track %d: %s at sector %u", t, tracks[t].audio ? "audio" : "data", tracks[t].start);
+    detect_region();
     return 1;
+}
+
+/* ------------------------------------------------------- disc identity */
+/* What GetID reports. The drive reads the "SCEx" string from the disc's
+ * wobble, which an image does not contain; the same region is written in
+ * the licence text in sector 4 (system area), and the boot file's serial
+ * prefix also gives it. */
+static int disc_audio;          /* track 1 is CD-DA (an audio CD) */
+static uint8_t disc_type;       /* 20h Mode2, 00h Mode1/audio (TOC point A0h) */
+static char disc_region;        /* 'E', 'A', 'I', or 0 = unlicensed */
+
+static char region_from_serial(const char *s) {
+    static const struct { const char *p; char r; } t[] = {
+        { "SCES", 'E' }, { "SLES", 'E' }, { "SCED", 'E' }, { "SLED", 'E' },
+        { "SCUS", 'A' }, { "SLUS", 'A' }, { "PAPX", 'I' },
+        { "SCPS", 'I' }, { "SLPS", 'I' }, { "SLPM", 'I' }, { "SCPM", 'I' }, { "SIPS", 'I' },
+        { "SCZS", 'I' }, { "SLKA", 'I' }, { "SCKA", 'I' }, { "ESPM", 'I' }, { "SCAJ", 'I' },
+    };
+    for (size_t i = 0; s && i < sizeof t / sizeof t[0]; i++)
+        if (!_strnicmp(s, t[i].p, 4)) return t[i].r;
+    return 0;
+}
+
+static void detect_region(void) {
+    uint8_t s[2352];
+    disc_audio = ntracks >= 1 && tracks[1].audio;
+    disc_type = 0; disc_region = 0;
+    if (disc_audio) { LOG("disc: audio CD"); return; }
+    if (cdrom_read_raw_sector(16, s)) disc_type = s[15] == 2 ? 0x20 : 0x00;
+    if (cdrom_read_raw_sector(4, s)) {
+        const char *lic = (const char *)s + (s[15] == 2 ? 24 : 16);
+        if (!memcmp(lic, "          Licensed  by          ", 32) && !memcmp(lic + 32, "Sony Computer Entertainment ", 28)) {
+            if (!memcmp(lic + 60, "Euro", 4)) disc_region = 'E';
+            else if (!memcmp(lic + 60, "Amer", 4)) disc_region = 'A';
+            else if (!memcmp(lic + 60, "Inc.", 4)) disc_region = 'I';
+        }
+    }
+    const char *how = "licence sector";
+    if (!disc_region) { disc_region = region_from_serial(g_game ? g_game->serial : NULL); how = "serial"; }
+    if (disc_region) LOG("disc: region SCE%c (from the %s)", disc_region, how);
+    else LOG("disc: no licence string, GetID reports an unlicensed disc");
 }
 
 /* ------------------------------------------------------------ XA audio */
@@ -313,9 +372,23 @@ static void read_event(uint64_t when) {
      * while XA audio sectors are streamed to the SPU */
     stat = (stat & ~0xE0) | 0x20 | 0x02;
     cdrom_read_raw_sector(cur_lba, tmp);
-    uint8_t submode = tmp[18];
-    int is_audio = (submode & 0x04) && (submode & 0x20);
-    int is_data = !((mode & 0x40) && is_audio);
+    int cdda = tracks[track_of(cur_lba)].audio;
+    if (cdda && !(mode & 0x01)) {
+        /* CD-DA sectors can only be read with Setmode bit 0 (CDDA) */
+        reading = 0;
+        stat &= ~0xE0;
+        resp_err(0x40);
+        LOGN(2, "CD read of audio sector %u without CDDA mode", cur_lba);
+        return;
+    }
+    uint8_t submode = cdda ? 0 : tmp[18];
+    /* XA-ADPCM goes to the SPU only for Mode2 sectors with submode audio +
+     * real-time (bits 2 and 6) */
+    int is_audio = tmp[15] == 2 && (submode & 0x04) && (submode & 0x40);
+    int to_xa = (mode & 0x40) && is_audio;
+    if (to_xa && (mode & 0x08) && !(tmp[16] == filter_file && tmp[17] == filter_chan)) to_xa = 0;
+    /* with the filter on, audio+real-time sectors are never delivered as data */
+    int is_data = !to_xa && !((mode & 0x08) && is_audio);
     if (is_data && ((iflag & 7) || queue_len)) {
         /* host has not consumed the previous sector yet: hold the head */
         sched_set(EV_CDREAD, when + 2000, read_event);
@@ -323,18 +396,18 @@ static void read_event(uint64_t when) {
     }
     memcpy(last_header, tmp + 12, 4);
     memcpy(last_header + 4, tmp + 16, 4);
+    last_lba = cur_lba; have_last = 1;
     cur_lba++;
     sched_set(EV_CDREAD, when + sector_period(), read_event);
     if (!is_data) {
-        if (!(mode & 0x08) || (tmp[16] == filter_file && tmp[17] == filter_chan))
-            xa_decode_sector(tmp);
+        if (to_xa) xa_decode_sector(tmp);
         else g_xa_skipped++;
         return;
     }
     memcpy(sector, tmp, 2352);
-    sector_ready = 1;
+    sector_ready = cdda ? 2 : 1;
     stat = (stat & ~0xC0) | 0x20 | 0x02;
-    resp1(1, stat);
+    resp1(1, (uint8_t)(stat | ((mode & 0x10) ? 0x08 : 0)));   /* ignore bit: INT1 stat bit 3 */
 }
 
 /* ------------------------------------------------------- CD-DA playback */
@@ -386,7 +459,7 @@ static void play_event(uint64_t when) {
 }
 
 static void start_play(uint32_t lba, int dir) {
-    reading = 0;
+    reading = 0; have_last = 0;
     sched_cancel(EV_CDREAD);
     uint32_t dist = cur_lba > lba ? cur_lba - lba : lba - cur_lba;
     uint64_t seek = 20000 + (uint64_t)dist * 8;
@@ -445,10 +518,44 @@ static void q_for_lba(uint32_t lba, uint8_t *q) {
     q[7] = i2bcd(ab / 4500); q[8] = i2bcd((ab / 75) % 60); q[9] = i2bcd(ab % 75);
 }
 
+/* Number of parameters a command takes: -1 any, -2 none or one (Play),
+ * -3 one or more (Test). A wrong count fails with error 20h. */
+static int param_count(uint8_t c) {
+    switch (c) {
+    case 0x02: return 3;
+    case 0x03: return -2;
+    case 0x0D: return 2;
+    case 0x0E: case 0x12: case 0x14: return 1;
+    case 0x19: return -3;
+    case 0x01: case 0x04: case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A:
+    case 0x0B: case 0x0C: case 0x0F: case 0x10: case 0x11: case 0x13: case 0x15: case 0x16:
+    case 0x1A: case 0x1B: case 0x1E: return 0;
+    }
+    return -1;
+}
+
+/* commands that fail with error 80h ("cannot respond yet") without a
+ * readable disc: 02h-09h, 0Bh-0Dh, 10h-16h, 1Bh, 1Dh */
+static int needs_disc(uint8_t c) {
+    return (c >= 0x02 && c <= 0x09) || (c >= 0x0B && c <= 0x0D) || (c >= 0x10 && c <= 0x16) || c == 0x1B || c == 0x1D;
+}
+
+static int disc_readable(void) { return !shell_open && ndfiles > 0; }
+
 static void exec_command(uint8_t c) {
     uint8_t b[16];
+    int want = param_count(c);
+    if ((want >= 0 && nparams != want) || (want == -2 && nparams > 1) || (want == -3 && nparams < 1)) {
+        LOGN(2, "CD cmd %02X: %d parameters, error 20h", c, nparams);
+        resp_err(0x20);
+        return;
+    }
+    if (!disc_readable() && needs_disc(c)) { resp_err(0x80); return; }
     switch (c) {
-    case 0x01: resp1(3, stat); break;                                   /* Getstat */
+    case 0x01:                                                          /* Getstat (Nop) */
+        resp1(3, stat);
+        if (!shell_open) stat &= ~0x10;          /* shell-open flag clears once the lid is closed */
+        break;
     case 0x02:                                                          /* Setloc */
         seek_target = msf2lba(bcd2i(params[0]), bcd2i(params[1]), bcd2i(params[2]));
         seek_pending = 1;
@@ -457,6 +564,7 @@ static void exec_command(uint8_t c) {
     case 0x06: case 0x1B:                                               /* ReadN/ReadS */
         resp1(3, stat);
         stat = (stat & ~0xC0) | 0x02;
+        if (!seek_pending && !reading && have_last) cur_lba = last_lba;   /* resume: last sector once more */
         {
             uint32_t from = cur_lba, to = seek_pending ? seek_target : cur_lba;
             uint32_t dist = from > to ? from - to : to - from;
@@ -466,7 +574,7 @@ static void exec_command(uint8_t c) {
         }
         break;
     case 0x07: resp1(3, stat); stat |= 0x02; second_response_later(50000); break; /* MotorOn */
-    case 0x08: reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD); resp1(3, stat); stat &= ~0xE2; second_response_later(100000); break; /* Stop */
+    case 0x08: have_last = 0; reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD); resp1(3, stat); stat &= ~0xE2; second_response_later(100000); break; /* Stop */
     case 0x09:                                                          /* Pause */
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
@@ -476,13 +584,17 @@ static void exec_command(uint8_t c) {
     case 0x0A:                                                          /* Init */
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
-        mode = 0x00; stat = 0x02;
+        mode = 0x00; size_mode = 0; stat = shell_open ? 0x10 : (uint8_t)(0x02 | (stat & 0x10));
         second_response_later(80000);
         break;
     case 0x0B: muted = 1; LOGN(2, "CD mute"); resp1(3, stat); break;
     case 0x0C: muted = 0; resp1(3, stat); break;
     case 0x0D: filter_file = params[0]; filter_chan = params[1]; resp1(3, stat); break;
-    case 0x0E: mode = params[0]; resp1(3, stat); break;
+    case 0x0E:                                                          /* Setmode */
+        mode = params[0];
+        if (!(mode & 0x10)) size_mode = mode & 0x20;   /* ignore bit: keep the previous sector size */
+        resp1(3, stat);
+        break;
     case 0x0F: b[0] = stat; b[1] = mode; b[2] = 0; b[3] = filter_file; b[4] = filter_chan; push_resp(3, b, 5); break;
     case 0x10: push_resp(3, last_header, 8); break;                     /* GetlocL */
     case 0x11: {                                                        /* GetlocP */
@@ -507,6 +619,7 @@ static void exec_command(uint8_t c) {
     case 0x15: case 0x16:                                               /* SeekL/SeekP */
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        have_last = 0;
         stat = (stat & ~0xE0) | 0x40 | 0x02;
         if (seek_pending) { cur_lba = seek_target; seek_pending = 0; }
         second_response_later(40000);
@@ -515,7 +628,10 @@ static void exec_command(uint8_t c) {
         if (params[0] == 0x20) { b[0] = 0x97; b[1] = 0x01; b[2] = 0x10; b[3] = 0xC2; push_resp(3, b, 4); }
         else resp1(3, stat);
         break;
-    case 0x1A: resp1(3, stat); second_response_later(20000); break;    /* GetID */
+    case 0x1A:                                                          /* GetID */
+        if (shell_open) { b[0] = 0x11; b[1] = 0x80; push_resp(5, b, 2); break; }
+        resp1(3, stat); second_response_later(20000);
+        break;
     case 0x1E: resp1(3, stat); second_response_later(200000); break;   /* ReadTOC */
     case 0x03: {                                                        /* Play [track] */
         int n = nparams > 0 ? bcd2i(params[0]) : 0;
@@ -547,12 +663,21 @@ static void cmd_event(uint64_t when) {
     }
     if (cmd_stage == 2) {
         cmd_stage = 0;
+        if (shell_open) return;                  /* the lid was opened: the command was aborted */
         uint8_t b[8];
         switch (pending_cmd) {
         case 0x1A:
-            /* licensed, Mode2 data disc, SCEE region */
-            b[0] = 0x02; b[1] = 0x00; b[2] = 0x20; b[3] = 0x00; b[4] = 'S'; b[5] = 'C'; b[6] = 'E'; b[7] = 'E';
-            push_resp(2, b, 8);
+            /* stat, flags (bit7 denied/audio, bit6 missing, bit4 audio), disc
+             * type, ATIP, "SCEx"; errors arrive as INT5 */
+            memset(b, 0, sizeof b);
+            if (!ndfiles) { b[0] = 0x08; b[1] = 0x40; push_resp(5, b, 8); }
+            else if (disc_audio) { b[0] = 0x0A; b[1] = 0x90; push_resp(5, b, 8); }
+            else if (!disc_region) { b[0] = 0x0A; b[1] = 0x80; b[2] = disc_type; push_resp(5, b, 8); }
+            else {
+                b[0] = 0x02; b[1] = 0x00; b[2] = disc_type; b[3] = 0x00;
+                b[4] = 'S'; b[5] = 'C'; b[6] = 'E'; b[7] = (uint8_t)disc_region;
+                push_resp(2, b, 8);
+            }
             break;
         case 0x15: case 0x16:
             stat &= ~0x40;
@@ -563,6 +688,39 @@ static void cmd_event(uint64_t when) {
             break;
         }
     }
+}
+
+/* ------------------------------------------------------------ disc swap */
+/* Opening the lid stops the motor and aborts reading and playing; the drive
+ * reports INT5 with error 08h whether or not a command was running, and stat
+ * bit 4 stays set until a Getstat after the lid is closed again. */
+int cdrom_shell_is_open(void) { return shell_open; }
+
+void cdrom_open_shell(void) {
+    if (shell_open) return;
+    shell_open = 1;
+    reading = 0; playing = 0; play_dir = 0; seek_pending = 0; have_last = 0;
+    sched_cancel(EV_CDREAD);
+    if (cmd_stage == 2) { sched_cancel(EV_CDROM); cmd_stage = 0; }
+    sector_ready = 0; fifo_len = fifo_pos = 0;
+    stat = 0x10;
+    uint8_t b[2] = { 0x11, 0x08 };
+    push_resp(5, b, 2);
+    LOG("CD: shell opened");
+}
+
+/* Close the lid with the disc image at path (NULL: leave the drive empty).
+ * Returns 0 if the image could not be opened (the drive is then empty). */
+int cdrom_close_shell(const char *path) {
+    int ok = 1;
+    if (path) ok = cdrom_open(path);
+    else close_disc();
+    shell_open = 0;
+    cur_lba = 0; last_lba = 0;
+    memset(xa_hist, 0, sizeof xa_hist);
+    stat = (uint8_t)((stat & 0x10) | (ndfiles ? 0x02 : 0x00));   /* spins up; bit 4 until Getstat */
+    LOG("CD: shell closed, %s", ndfiles ? "disc inserted" : "no disc");
+    return ok;
 }
 
 void cdrom_state(char *out, int n) {   /* debugging (PSX_IO_TRACE) */
@@ -592,7 +750,10 @@ uint8_t cdrom_read(uint32_t reg) {
 
 static void load_data_fifo(void) {
     if (!sector_ready) { fifo_len = fifo_pos = 0; return; }
-    if (mode & 0x20) { memcpy(data_fifo, sector + 12, 0x924); fifo_len = 0x924; }
+    if (sector_ready == 2) {             /* CD-DA sector (mode bit 0): raw audio, no header */
+        fifo_len = (size_mode & 0x20) ? 0x924 : 0x800;
+        memcpy(data_fifo, sector, fifo_len);
+    } else if (size_mode & 0x20) { memcpy(data_fifo, sector + 12, 0x924); fifo_len = 0x924; }
     else { memcpy(data_fifo, sector + 24, 0x800); fifo_len = 0x800; }
     fifo_pos = 0;
     LOGN(3, "CD fifo: sector %02X:%02X:%02X mode %02X, %d bytes (head now at %u)", sector[12], sector[13], sector[14],
