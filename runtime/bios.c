@@ -374,6 +374,115 @@ static uint32_t dir_next(void) {
     return 0;
 }
 
+/* ------------------------------------------------- executables on the disc */
+/* A(41h)/A(42h)/A(43h)/A(51h): PS-X EXE files are read from the disc's
+ * ISO 9660 file system. The header buffer holds bytes 10h-4Bh of the exe
+ * header: 00h pc0, 04h gp0, 08h t_addr, 0Ch t_size, 10h d_addr, 14h d_size,
+ * 18h b_addr, 1Ch b_size (memfill), 20h s_addr, 24h s_size (stack base and
+ * offset), 28h-3Bh registers saved by Exec (sp, fp, gp, ra, s0). */
+static int disc_user(uint32_t lba, uint8_t *out) {
+    uint8_t raw[2352];
+    if (!cdrom_read_raw_sector(lba, raw)) return 0;
+    memcpy(out, raw + 24, 2048);                       /* mode 2 form 1 user data */
+    return 1;
+}
+
+/* "cdrom:\DIR\NAME.EXE;1" -> LBA and size of the file; 0 if not found */
+static int disc_find(const char *path, uint32_t *lba, uint32_t *size) {
+    uint8_t s[2048];
+    const char *col = strchr(path, ':');
+    if (col) {
+        if (_strnicmp(path, "cdrom", 5) != 0) return 0;    /* cdrom: or cdrom0: only */
+        path = col + 1;
+    }
+    if (!disc_user(16, s) || memcmp(s + 1, "CD001", 5)) return 0;
+    uint32_t dl, ds;
+    memcpy(&dl, s + 158, 4); memcpy(&ds, s + 166, 4);
+    while (*path == '\\' || *path == '/') path++;
+    while (*path && *path != ';') {
+        char part[64];
+        int n = 0;
+        while (*path && *path != '\\' && *path != '/' && *path != ';' && n < 63) part[n++] = *path++;
+        part[n] = 0;
+        while (*path == '\\' || *path == '/') path++;
+        int found = 0;
+        for (uint32_t k = 0; k < (ds + 2047) / 2048 && !found; k++) {
+            if (!disc_user(dl + k, s)) return 0;
+            for (int i = 0; i < 2048 && s[i];) {
+                int len = s[i], nl = s[i + 32];
+                char nm[64];
+                memcpy(nm, s + i + 33, nl < 63 ? nl : 63); nm[nl < 63 ? nl : 63] = 0;
+                char *semi = strchr(nm, ';'); if (semi) *semi = 0;
+                if (!_stricmp(nm, part)) { memcpy(&dl, s + i + 2, 4); memcpy(&ds, s + i + 10, 4); found = 1; break; }
+                i += len;
+            }
+        }
+        if (!found) return 0;
+    }
+    *lba = dl; *size = ds;
+    return 1;
+}
+
+/* LoadTest (body = 0) / Load (body = 1): header to hdr, text to t_addr */
+static int exe_load(const char *path, uint32_t hdr, int body) {
+    uint32_t lba, size;
+    uint8_t s[2048];
+    if (!disc_find(path, &lba, &size) || size < 0x800 || !disc_user(lba, s) || memcmp(s, "PS-X EXE", 8)) {
+        LOG("Load(%s): not found or not a PS-X EXE", path);
+        return 0;
+    }
+    for (int i = 0; i < 0x3C; i += 4) { uint32_t w; memcpy(&w, s + 0x10 + i, 4); mem_w32(hdr + i, w); }
+    if (!body) return 1;
+    uint32_t taddr = mem_r32(hdr + 8), tsize = mem_r32(hdr + 12);
+    if (tsize > size - 0x800) tsize = size - 0x800;
+    for (uint32_t o = 0; o < tsize; o += 2048) {
+        if (!disc_user(lba + 1 + o / 2048, s)) return 0;
+        uint32_t n = tsize - o < 2048 ? tsize - o : 2048;
+        for (uint32_t i = 0; i < n; i++) mem_w8(taddr + o + i, s[i]);
+    }
+    cpu_code_loaded(taddr, tsize);                         /* Load ends with FlushCache */
+    LOG("Load(%s): pc %08X gp %08X text %08X+%X", path, mem_r32(hdr), mem_r32(hdr + 4), taddr, tsize);
+    return 1;
+}
+
+/* Exec(hdr, a0, a1): memfill, stack, gp, then call pc0; returns 1 if the
+ * program returns, with the caller's registers restored. */
+static void exe_exec(CPU *c, uint32_t hdr, uint32_t p1, uint32_t p2) {
+    uint32_t baddr = mem_r32(hdr + 0x18), bsize = mem_r32(hdr + 0x1C);
+    uint32_t saddr = mem_r32(hdr + 0x20), ssize = mem_r32(hdr + 0x24);
+    for (uint32_t i = 0; i + 4 <= bsize; i += 4) mem_w32(baddr + i, 0);
+    uint32_t sv_sp = c->r[29], sv_fp = c->r[30], sv_gp = c->r[28], sv_ra = c->r[31], sv_s0 = c->r[16];
+    mem_w32(hdr + 0x28, sv_sp); mem_w32(hdr + 0x2C, sv_fp); mem_w32(hdr + 0x30, sv_gp);
+    mem_w32(hdr + 0x34, sv_ra); mem_w32(hdr + 0x38, sv_s0);
+    if (saddr) c->r[29] = c->r[30] = saddr + ssize;
+    c->r[28] = mem_r32(hdr + 4);
+    c->r[4] = p1; c->r[5] = p2;
+    LOG("Exec(pc %08X, sp %08X, gp %08X)", mem_r32(hdr), c->r[29], c->r[28]);
+    cpu_call(c, mem_r32(hdr));
+    c->r[29] = sv_sp; c->r[30] = sv_fp; c->r[28] = sv_gp; c->r[31] = sv_ra; c->r[16] = sv_s0;
+    c->r[2] = 1;
+}
+
+/* LoadExec(file, stackbase, stackoffset). If the file cannot be loaded, or
+ * the program returns, the BIOS runs the boot executable again. */
+#define LOADEXEC_HDR 0x0000F000u      /* header buffer in unused kernel RAM */
+static void load_exec(CPU *c, const char *path, uint32_t sbase, uint32_t soff) {
+    char boot[128];
+    snprintf(boot, sizeof boot, "cdrom:\\%s", g_game->boot);
+    for (int tries = 0; tries < 8; tries++) {
+        LOG("LoadExec(%s, %08X, %X)", path, sbase, soff);
+        if (exe_load(path, LOADEXEC_HDR, 1)) {
+            mem_w32(LOADEXEC_HDR + 0x20, sbase);
+            mem_w32(LOADEXEC_HDR + 0x24, soff);
+            exe_exec(c, LOADEXEC_HDR, 1, 0);
+            LOG("LoadExec: %s returned; running the boot executable again", path);
+        }
+        path = boot;
+        sbase = 0x801FFF00u; soff = 0;
+    }
+    fatal("LoadExec: no executable could be run (last %s)", path);
+}
+
 /* ------------------------------------------------------------- heap */
 static uint32_t heap_base, heap_size;
 
@@ -735,10 +844,10 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x39: heap_base = A0; heap_size = A1; heap_ready = 0; RET(0); return 1;
         case 0x44: overlay_flush(); RET(0); return 1;        /* FlushCache */
         case 0x49: gpu_gp1(0x04000000); gpu_gp0(A0); RET(0); return 1; /* GPU_cw */
-        case 0x51:
-            read_guest_str(A0, path, sizeof path);
-            fatal("LoadExec(%s) is not supported in the recompiled build", path);
-            return 1;
+        case 0x41: read_guest_str(A0, path, sizeof path); RET(exe_load(path, A1, 0) ? mem_r32(A1) : 0); return 1;  /* LoadTest */
+        case 0x42: read_guest_str(A0, path, sizeof path); RET(exe_load(path, A1, 1)); return 1;     /* Load */
+        case 0x43: exe_exec(c, A0, A1, A2); return 1;                                             /* Exec */
+        case 0x51: read_guest_str(A0, path, sizeof path); load_exec(c, path, A1, A2); return 1;   /* LoadExec */
         case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
         case 0xAB: case 0xAC:                                 /* _card_info / _card_async_load_directory */
             mc_load();

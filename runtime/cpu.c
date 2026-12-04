@@ -280,6 +280,15 @@ static void ov_sync(void) {
 /* Called on FlushCache: PS1 programs flush the I-cache after loading code. */
 void overlay_flush(void) { if (ov_union_len) g_ov_dirty = 1; }
 
+/* A new executable was loaded over [addr, addr+len): functions compiled for
+ * whatever was there before no longer apply; the interpreter runs the new code. */
+void cpu_code_loaded(uint32_t addr, uint32_t len) {
+    uint32_t lo = addr & 0x1FFFFC, hi = lo + len;
+    if (hi > 0x200000) hi = 0x200000;
+    for (uint32_t a = lo; a < hi; a += 4) { g_ftab[a >> 2] = 0; g_interp_seen[a >> 2] = 0; }
+    overlay_flush();
+}
+
 void cpu_init(void) {
     g_ftab = calloc(0x200000 / 4, sizeof(RecompFn));
     g_interp_seen = calloc(0x200000 / 4, 1);

@@ -40,6 +40,7 @@ void irq_check_soon(void);
 void cpu_init(void);
 void cpu_call(CPU *c, uint32_t addr);     /* host calls guest function */
 RecompFn func_lookup(uint32_t addr);
+void cpu_code_loaded(uint32_t addr, uint32_t len);   /* new code in RAM (Load/LoadExec) */
 void exception_irq(CPU *c);
 
 /* bios.c */

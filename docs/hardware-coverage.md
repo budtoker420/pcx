@@ -59,9 +59,9 @@ Snapshot: written against the runtime as of December 2026.
 | A(3Bh)-A(3Eh) | getchar, putchar, gets, puts | partial (output goes to the log, no input) | bios.c:bios_libc |
 | A(3Fh) | printf | partial (%s %d %i %c %u %x %X %o %p only) | bios.c:tty_printf |
 | A(40h) | SystemErrorUnresolvedException | implemented (fatal) | bios.c:bios_more |
-| A(41h) | LoadTest(file,hdr) | missing | - |
-| A(42h) | Load(file,hdr) | missing | - |
-| A(43h) | Exec(hdr,p1,p2) | missing | - |
+| A(41h) | LoadTest(file,hdr) | implemented (`cdrom:` files; returns pc0) | bios.c:exe_load |
+| A(42h) | Load(file,hdr) | implemented (header + text from the disc's ISO 9660 tree; drops stale compiled code) | bios.c:exe_load |
+| A(43h) | Exec(hdr,p1,p2) | implemented (memfill, stack, gp; saves/restores sp,fp,gp,ra,s0; returns 1) | bios.c:exe_exec |
 | A(44h) | FlushCache | implemented (re-verifies overlays) | bios.c:bios_call -> cpu.c:overlay_flush |
 | A(45h) | init_a0_b0_c0_vectors | missing | - |
 | A(46h)/A(47h) | GPU_dw / gpu_send_dma (CPU->VRAM rectangle) | implemented (synchronous) | bios.c:bios_more |
@@ -73,7 +73,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(4Dh) | GetGPUStatus | implemented | bios.c:bios_more |
 | A(4Eh) | gpu_sync | partial (returns at once) | bios.c:bios_more |
 | A(4Fh)/A(50h)/A(53h) | SystemError | implemented (fatal) | bios.c:bios_more |
-| A(51h) | LoadExec(file,sp,off) | **missing** (fatal: multi-exe games stop) | bios.c:bios_call |
+| A(51h) | LoadExec(file,sp,off) | implemented (on a load failure or return, the boot executable runs again) | bios.c:load_exec |
 | A(52h) | GetSysSp | implemented (fixed 801FFFF0h) | bios.c:bios_more |
 | A(54h)-A(5Ah) | _96_init, _bu_init, _96_remove, return 0 x4 | implemented (stubs, like the hardware) | bios.c:bios_more |
 | A(5Bh) | dev_tty_init | partial (returns 0) | bios.c:bios_more |
@@ -575,8 +575,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 
 1. ~~**(D) NTSC video timing.**~~ Done: NTSC discs (by serial prefix) and
    GP1(08h) bit 3 select 263 lines at about 59.8 Hz; PAL is unchanged.
-2. **(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).** These are fatal now.
-   Games that chain several executables (many RPGs and compilations) stop.
+2. ~~**(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).**~~ Done: executables
+   are loaded from the disc's file system (`cdrom:` paths).
 3. **(D) "return 0" and SystemError entries cause a fatal error.** A(73h)-A(77h),
    A(79h)-A(8Fh), C(0Eh)-C(11h) and others should return 0. One stray call
    ends the game.
