@@ -74,7 +74,7 @@ def norm(lines):
     out = []
     for l in lines:
         l = l.rstrip()
-        if l.startswith("% "): l = l[2:]
+        if l.startswith("%"): l = l[1:].lstrip()
         if l and not l.startswith("ResetGraph:"): out.append(l)
     return out
 
