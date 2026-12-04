@@ -124,10 +124,28 @@ POut ps_prim(VOut i) {
   return o;
 }
 
+/* mask_or: bit 15 forces the mask bit on written pixels (GP0(E6h) bit 0);
+   bit 16 leaves pixels whose mask bit is set (E6h bit 1), read from the
+   texture copy of VRAM, which is current when this flag is used */
+bool masked(int2 hp) { return (mask_or & 0x10000) && (word16(vram.Load(int3(hp, 0))) & 0x8000); }
+
 float4 ps_upload(float4 pos : SV_Position) : SV_Target0 {
-  int2 np = int2(uint2(pos.xy) / scale);
-  uint w = (upl.Load(int3(np.x & 1023, np.y & 511, 0)) & 0xFFFF) | mask_or;
+  int2 hp = int2(pos.xy), np = int2(uint2(hp) / scale);
+  if (masked(hp)) discard;
+  uint w = (upl.Load(int3(np.x & 1023, np.y & 511, 0)) & 0xFFFF) | (mask_or & 0x8000);
   return float4(float3(w & 31, (w >> 5) & 31, (w >> 10) & 31) / 31, (w >> 15) & 1);
+}
+
+/* VRAM to VRAM copy: rect.xy = source - destination (native pixels); the
+   source is a snapshot of VRAM in `src`, read texel for texel with the
+   coordinates wrapped at the VRAM edges as on the PlayStation */
+float4 ps_copy(float4 pos : SV_Position) : SV_Target0 {
+  int2 hp = int2(pos.xy), np = int2(uint2(hp) / scale), sub = hp - np * (int)scale;
+  if (masked(hp)) discard;
+  int2 sp = int2((np.x + rect.x) & 1023, (np.y + rect.y) & 511) * (int)scale + sub;
+  float4 c = src.Load(int3(sp, 0));
+  if (mask_or & 0x8000) c.a = 1;
+  return c;
 }
 
 uint ps_readback(float4 pos : SV_Position) : SV_Target0 { return load16(int2(pos.xy)); }

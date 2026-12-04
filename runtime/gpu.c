@@ -720,7 +720,7 @@ static void cmd_copy(void) {
     int w = cmd[3] & 0x3FF, h = (cmd[3] >> 16) & 0x1FF;
     if (!w) w = 0x400;
     if (!h) h = 0x200;
-    if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h); gpu_clk_pending += (uint64_t)w * h * 2; return; }
+    if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h, mask_set, mask_check); gpu_clk_pending += (uint64_t)w * h * 2; return; }
     static uint16_t line[1024];
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) line[i] = VRAM(sx + i, sy + j);
@@ -750,7 +750,8 @@ static void cmd_copy(void) {
 
 static void xfer_pixel(uint16_t px) {
     uint16_t *p = &VRAM(xfer_x + xfer_cx, xfer_y + xfer_cy);
-    if (!(mask_check && (*p & 0x8000))) {
+    if (g_gpu_hw) *p = px;   /* the upload applies mask set/check against GPU VRAM (g_vram may be stale) */
+    else if (!(mask_check && (*p & 0x8000))) {
         *p = px | (mask_set ? 0x8000 : 0);
         if (hs > 1) hv_block_set(xfer_x + xfer_cx, xfer_y + xfer_cy, *p);
     }
@@ -758,7 +759,7 @@ static void xfer_pixel(uint16_t px) {
         xfer_cx = 0;
         if (++xfer_cy >= xfer_h) {
             xfer_active = 0;
-            if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set);
+            if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set, mask_check);
         }
     }
 }
