@@ -32,6 +32,14 @@ check the runtime against the documented behaviour of the hardware.
     psx-spx as published documentation of interfaces and behaviour, not as a
     clean-room specification.
 
+## Test programs
+
+- **ps1-tests** (JaCzekanski and contributors), MIT licence:
+  <https://github.com/JaCzekanski/ps1-tests>. Test programs with results
+  recorded on a real console. They are run inside PCX by
+  `tools/ps1tests.py`, and the results are in `docs/hardware-tests.md`. No
+  file of the suite is in this repository.
+
 ## Data tables taken from public documentation
 
 These numeric tables in `runtime/` are hardware constants written from the

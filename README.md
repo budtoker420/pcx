@@ -147,6 +147,18 @@ Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
   translated against interpreted runs byte for byte.
 - `PSX_PROFILE=1` samples where the time goes; summarise with
   `python tools\profile.py <folder of the run>\<serial> --map build\pcx.map`.
+- `pcx.exe <program.exe>` runs a homebrew or test program (a bare PS-X EXE)
+  without a disc: the text section, entry point, gp and stack come from the
+  EXE header, the BIOS is set up as for a disc boot, and the header's region
+  text picks NTSC or PAL timing (logs go to `logs\SLUS-EXE\`, `SLES-EXE` or
+  `SLPS-EXE`). `--cd <disc image>` puts a disc in the drive for it; without
+  one the drive is empty. All the switches below work with it.
+- `--tty <file>` writes the program's console output (BIOS putchar, puts,
+  printf, putc and write to fd 1) to a file unchanged; it is also in the log
+  as `console:` lines. Output stops at 64 MB.
+- `python -I tools\ps1tests.py <suite folder> <scratch folder> [--cd <disc>]`
+  runs the ps1-tests suite (MIT, not included) and compares it with the
+  suite's real-hardware results; see [docs/hardware-tests.md](docs/hardware-tests.md).
 - `--fast --frames N` runs without a window and exits after N frames;
   `--shot N` saves a screenshot every N frames; `--scale N` sets the internal
   resolution. Native crashes are logged with offsets that resolve against
