@@ -68,7 +68,9 @@ where fxc >nul 2>nul && (
 
 cl /nologo /c /Brepro /O2 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c obj\profiles.c || goto :err
 if not defined PSX_EXE set "PSX_EXE=build\pcx.exe"
-link /nologo /Brepro %DBG_LINK% /NOIMPLIB /NOEXP /OUT:"%PSX_EXE%" /MAP:"%PSX_EXE:.exe=.map%" /SUBSYSTEM:WINDOWS /STACK:67108864 "obj\*.obj" user32.lib gdi32.lib winmm.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib bcrypt.lib || goto :err
+rem the exe's file properties (version from runtimeersion.h)
+rc /nologo /Iruntime /fo obj\pcx.res runtime\pcx.rc || goto :err
+link /nologo /Brepro %DBG_LINK% /NOIMPLIB /NOEXP /OUT:"%PSX_EXE%" /MAP:"%PSX_EXE:.exe=.map%" /SUBSYSTEM:WINDOWS /STACK:67108864 "obj\*.obj" obj\pcx.res user32.lib gdi32.lib winmm.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib bcrypt.lib || goto :err
 echo Build OK: %PSX_EXE%
 exit /b 0
 :err

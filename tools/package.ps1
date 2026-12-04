@@ -1,17 +1,22 @@
-# Builds a release zip of PCX: pcx-<version>-win64.zip in dist\.
+# Builds a shareable PCX release: release\PCX-v<version>.zip.
 #
-#   tools\package.ps1 -Version 0.1.0
+#   tools\package.ps1
 #
-# Always rebuilds first, so the zip never holds a stale exe, then audits the
-# source tree and the finished zip (tools\audit.ps1); any audit failure
-# deletes the zip. Entries get a fixed date and "/" separators, so the same
-# sources give the same zip.
-param(
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$')][string]$Version
-)
+# The version comes from runtime\version.h (bump it there only). Always
+# rebuilds first, so the zip never holds a stale exe, then audits the source
+# tree and the finished zip (tools\audit.ps1); any audit failure deletes the
+# zip. Entries get a fixed date and "/" separators, so the same sources give
+# the same zip.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+$v = Get-Content runtime\version.h | Select-String '#define PCX_VERSION_(MAJOR|MINOR|PATCH) (\d+)' |
+    ForEach-Object { $_.Matches[0].Groups[2].Value }
+if ($v.Count -ne 3) { throw 'Could not read the version from runtime\version.h.' }
+$Version = $v -join '.'
+$name = "PCX-v$Version"
+Write-Host "Packaging $name"
 
 & "$PSScriptRoot\audit.ps1"
 if ($LASTEXITCODE -ne 0) { throw 'Source audit failed; nothing packaged.' }
@@ -32,8 +37,8 @@ foreach ($k in $entries.Keys) {
     if (-not (Test-Path -LiteralPath $entries[$k])) { throw "Missing $($entries[$k])" }
 }
 
-New-Item -ItemType Directory -Force dist | Out-Null
-$zipPath = Join-Path $root "dist\pcx-$Version-win64.zip"
+New-Item -ItemType Directory -Force release | Out-Null
+$zipPath = Join-Path $root "release\$name.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Confirm:$false }
 
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem

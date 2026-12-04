@@ -1,6 +1,7 @@
 /* CPU core: dispatch between recompiled functions, the fallback interpreter,
  * BIOS HLE, the event scheduler and interrupt delivery. */
 #include "psx.h"
+#include "version.h"
 #include <stdarg.h>
 #include <setjmp.h>
 
@@ -19,7 +20,10 @@ int g_log_level = 1;
 static FILE *g_logf;
 void log_msg(const char *fmt, ...) {
     va_list ap;
-    if (!g_logf) g_logf = fopen(host_data_file(".log"), "w");
+    if (!g_logf) {
+        g_logf = fopen(host_data_file(".log"), "w");
+        if (g_logf) fprintf(g_logf, "PCX v" PCX_VERSION "\n");
+    }
     if (!g_logf) return;
     va_start(ap, fmt);
     vfprintf(g_logf, fmt, ap);

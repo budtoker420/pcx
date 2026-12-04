@@ -1,0 +1,32 @@
+// File version (Properties > Details). No company or author fields: the
+// release audit refuses them. PCX has no icon of its own.
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PCX_VERSION_MAJOR, PCX_VERSION_MINOR, PCX_VERSION_PATCH, 0
+PRODUCTVERSION PCX_VERSION_MAJOR, PCX_VERSION_MINOR, PCX_VERSION_PATCH, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Plays PlayStation games from your own disc images"
+            VALUE "FileVersion", PCX_VERSION
+            VALUE "ProductName", "PCX"
+            VALUE "ProductVersion", PCX_VERSION
+            VALUE "LegalCopyright", "MIT licence, the PCX contributors"
+            VALUE "OriginalFilename", "pcx.exe"
+            VALUE "InternalName", "pcx"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

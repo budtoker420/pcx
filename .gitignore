@@ -63,3 +63,5 @@ dist/
 
 # Agent worktrees and local Claude settings
 .claude/
+# Release zips (tools/package.ps1)
+release/
