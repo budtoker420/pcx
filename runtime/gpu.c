@@ -9,13 +9,23 @@ uint16_t g_vram[512 * 1024];
 #define VRAM(x, y) g_vram[(((y) & 511) << 10) | ((x) & 1023)]
 
 /* draw state */
-static int tp_x, tp_y, semi_mode, tex_depth, dither, draw_to_disp, tex_disable;
+static int tp_x, tp_y, semi_mode, tex_depth, dither, draw_to_disp, tex_y2;
 static int rect_flip_x, rect_flip_y;
 static int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y;
 static int da_x1, da_y1, da_x2, da_y2;
 static int off_x, off_y;
 static int mask_set, mask_check;
 static uint32_t e1_raw;
+/* GP0(E2h)-(E5h) parameters as written, for GP1(10h): a v2 GPU returns 20
+ * bits of texture window and drawing area and 22 bits of offset */
+static uint32_t e2_raw, e3_raw, e4_raw, e5_raw;
+/* GP1(09h) bit 0: allow texture page Y base 2 (E1h bit 11, 2 MB VRAM) */
+static int vram2mb;
+/* E1h bit 11 selects texture page Y base 2, the second megabyte of VRAM. A
+ * retail console has 1 MB, so once GP1(09h) allows it the texture reads
+ * select no VRAM chip and textures disappear: textured primitives draw
+ * nothing. Without GP1(09h) the bit is ignored (textures wrap to 0-511). */
+static int tex_absent(int y2) { return y2 && vram2mb; }
 
 /* display state */
 static int disp_x, disp_y, h_range1 = 0x260, h_range2 = 0xC60, v_range1 = 0x10, v_range2 = 0x100;
@@ -517,13 +527,14 @@ static void cmd_polygon(void) {
                 pa.smode = (tp >> 5) & 3; pa.depth = (tp >> 7) & 3;
                 /* polygon tpage also updates the global draw mode */
                 tp_x = pa.tpx; tp_y = pa.tpy; semi_mode = pa.smode; tex_depth = pa.depth;
-                tex_disable = (tp >> 11) & 1;
+                tex_y2 = (tp >> 11) & 1;
             }
         } else {
             v[k].u = v[k].v = 0;
         }
     }
     if (pa.depth == 3) pa.depth = 2;
+    if (textured && tex_absent(tex_y2)) return;
     if (raw && textured) { for (int k = 0; k < nv; k++) v[k].r = v[k].g = v[k].b = 128; }
     {   /* PSX_TRACE_SPIKES=1: log polygons with a very long edge (debugging) */
         static int on = -1, n;
@@ -629,6 +640,7 @@ static void cmd_rect(void) {
     case 2: w = h = 8; break;
     default: w = h = 16; break;
     }
+    if (textured && tex_absent(tex_y2)) return;
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
     if (g_gpu_hw) {
@@ -793,18 +805,19 @@ static void exec_cmd(void) {
         e1_raw = v;
         tp_x = (v & 15) * 64; tp_y = ((v >> 4) & 1) * 256;
         semi_mode = (v >> 5) & 3; tex_depth = (v >> 7) & 3;
-        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_disable = (v >> 11) & 1;
+        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_y2 = (v >> 11) & 1;
         rect_flip_x = (v >> 12) & 1; rect_flip_y = (v >> 13) & 1;
         break;
     }
     case 0xE2: {
         uint32_t v = cmd[0];
+        e2_raw = v & 0xFFFFF;
         tw_mask_x = v & 31; tw_mask_y = (v >> 5) & 31; tw_off_x = (v >> 10) & 31; tw_off_y = (v >> 15) & 31;
         break;
     }
-    case 0xE3: da_x1 = cmd[0] & 0x3FF; da_y1 = (cmd[0] >> 10) & 0x1FF; break;
-    case 0xE4: da_x2 = cmd[0] & 0x3FF; da_y2 = (cmd[0] >> 10) & 0x1FF; break;
-    case 0xE5: off_x = sext11(cmd[0]); off_y = sext11(cmd[0] >> 11); break;
+    case 0xE3: e3_raw = cmd[0] & 0xFFFFF; da_x1 = cmd[0] & 0x3FF; da_y1 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE4: e4_raw = cmd[0] & 0xFFFFF; da_x2 = cmd[0] & 0x3FF; da_y2 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE5: e5_raw = cmd[0] & 0x3FFFFF; off_x = sext11(cmd[0]); off_y = sext11(cmd[0] >> 11); break;
     case 0xE6: mask_set = cmd[0] & 1; mask_check = (cmd[0] >> 1) & 1; break;
     default: break;
     }
@@ -870,7 +883,9 @@ void gpu_gp1(uint32_t v) {
         disp_disabled = 1; dma_dir = 0; irq_flag = 0;
         disp_x = disp_y = 0; disp_mode = 0;
         h_range1 = 0x200; h_range2 = 0xC00; v_range1 = 0x10; v_range2 = 0x100;
-        tp_x = tp_y = semi_mode = tex_depth = dither = draw_to_disp = tex_disable = 0;
+        /* GP0(E1h)-(E6h) = 0 */
+        tp_x = tp_y = semi_mode = tex_depth = dither = draw_to_disp = tex_y2 = 0;
+        rect_flip_x = rect_flip_y = 0; e1_raw = e2_raw = e3_raw = e4_raw = e5_raw = 0;
         tw_mask_x = tw_mask_y = tw_off_x = tw_off_y = 0;
         da_x1 = da_y1 = da_x2 = da_y2 = 0; off_x = off_y = 0; mask_set = mask_check = 0;
         break;
@@ -882,13 +897,19 @@ void gpu_gp1(uint32_t v) {
     case 0x06: h_range1 = v & 0xFFF; h_range2 = (v >> 12) & 0xFFF; LOGN(3, "GPU h-range %X-%X", h_range1, h_range2); break;
     case 0x07: v_range1 = v & 0x3FF; v_range2 = (v >> 10) & 0x3FF; break;
     case 0x08: disp_mode = v & 0xFF; break;
-    case 0x10:
-        switch (v & 7) {
-        case 2: gpuread_latch = (tw_mask_x) | (tw_mask_y << 5) | (tw_off_x << 10) | (tw_off_y << 15); break;
-        case 3: gpuread_latch = da_x1 | (da_y1 << 10); break;
-        case 4: gpuread_latch = da_x2 | (da_y2 << 10); break;
-        case 5: gpuread_latch = (off_x & 0x7FF) | ((off_y & 0x7FF) << 11); break;
-        case 7: gpuread_latch = 2; break;
+    case 0x09: vram2mb = v & 1; break;   /* v2 GPU: allow texture page Y base 2 */
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
+    case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+        /* get GPU info (11h-1Fh mirror 10h). A v2 GPU decodes index bits 0-3;
+         * 0, 1, 6 and 9-F leave the previous GPUREAD value unchanged */
+        switch (v & 15) {
+        case 2: gpuread_latch = e2_raw; break;
+        case 3: gpuread_latch = e3_raw; break;
+        case 4: gpuread_latch = e4_raw; break;
+        case 5: gpuread_latch = e5_raw; break;
+        case 7: gpuread_latch = 2; break;   /* GPU version 2 */
+        case 8: gpuread_latch = 0; break;
+        default: break;
         }
         break;
     }
@@ -912,7 +933,7 @@ uint32_t gpu_stat(void) {
     s |= dither << 9 | draw_to_disp << 10 | mask_set << 11 | mask_check << 12;
     int interlace = (disp_mode >> 5) & 1;
     s |= (uint32_t)(interlace ? field : 0) << 13;
-    s |= (uint32_t)tex_disable << 15;
+    s |= (uint32_t)tex_y2 << 15;   /* texture page Y base 2 */
     s |= (uint32_t)((disp_mode >> 6) & 1) << 16;
     s |= (uint32_t)(disp_mode & 3) << 17;
     s |= (uint32_t)((disp_mode >> 2) & 1) << 19;
