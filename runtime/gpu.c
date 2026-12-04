@@ -558,52 +558,69 @@ static void cmd_polygon(void) {
 }
 
 /* --------------------------------------------------------------- lines */
-static void hw_line(Vtx a, Vtx b, int shaded, int semi) {
-    /* one pixel wide quad along the major axis, covering both end points */
-    if (!shaded) { b.r = a.r; b.g = a.g; b.b = a.b; }
-    uint32_t misc = hw_misc(0, 0, dither && shaded, semi, semi_mode);
-    HwPrim p = hw_prim(0, semi, semi_mode, 0, 0, 0, 0, 0);
-    int dx = b.x - a.x, dy = b.y - a.y;
-    HwVert q[6];
-    if (abs(dx) >= abs(dy)) {
-        if (dx < 0) { Vtx t = a; a = b; b = t; }
-        float x0 = (float)a.x, x1 = (float)b.x + 1;
-        q[0] = hw_vert(x0, (float)a.y, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[1] = hw_vert(x1, (float)b.y, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[2] = hw_vert(x0, (float)a.y + 1, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[3] = q[1];
-        q[4] = hw_vert(x1, (float)b.y + 1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[5] = q[2];
-    } else {
-        if (dy < 0) { Vtx t = a; a = b; b = t; }
-        float y0 = (float)a.y, y1 = (float)b.y + 1;
-        q[0] = hw_vert((float)a.x, y0, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[1] = hw_vert((float)a.x + 1, y0, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[2] = hw_vert((float)b.x, y1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[3] = q[1];
-        q[4] = hw_vert((float)b.x + 1, y1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[5] = q[2];
+/* Pixel i (0..steps) of a line: both end points are drawn; colour of the
+ * first vertex if the vertices coincide (psx-spx). Shared by both renderers
+ * so they draw the same pixels in the same colours. */
+static void line_pixel(const Vtx *a, const Vtx *b, int shaded, int steps, int i, int *x, int *y, int *r, int *g, int *bl) {
+    int dx = b->x - a->x, dy = b->y - a->y;
+    *x = steps ? a->x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a->x;
+    *y = steps ? a->y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a->y;
+    *r = a->r; *g = a->g; *bl = a->b;
+    if (shaded && steps) {
+        *r = a->r + (b->r - a->r) * i / steps;
+        *g = a->g + (b->g - a->g) * i / steps;
+        *bl = a->b + (b->b - a->b) * i / steps;
     }
-    hw_tris(q, 6, &p);
-    hw_clock((abs(dx) > abs(dy) ? abs(dx) : abs(dy)) + 1, 0, semi);
 }
 
+/* Hardware renderer: the line's pixels as flat-coloured runs (a run grows
+ * along a row or a column while the colour stays the same), so every pixel
+ * and colour is exact on any GPU; dithering is applied per pixel by the
+ * shader exactly as shade() does. */
+static void hw_line(Vtx a, Vtx b, int shaded, int semi, int steps) {
+    static HwVert q[6 * 1024];
+    int n = 0;
+    uint32_t misc = hw_misc(0, 0, dither, semi, semi_mode);
+    HwPrim p = hw_prim(0, semi, semi_mode, 0, 0, 0, 0, 0);
+    int rx1 = 0, ry1 = 0, rx2 = -1, ry2 = 0, rr = 0, rg = 0, rb = 0, have = 0;
+    for (int i = 0; i <= steps + 1; i++) {
+        int x = 0, y = 0, r = 0, g = 0, bl = 0, in = 0;
+        if (i <= steps) {
+            line_pixel(&a, &b, shaded, steps, i, &x, &y, &r, &g, &bl);
+            in = x >= da_x1 && x <= da_x2 && y >= da_y1 && y <= da_y2;
+            if (in && have && r == rr && g == rg && bl == rb &&
+                ((ry1 == ry2 && y == ry1 && (x == rx2 + 1 || x == rx1 - 1)) ||
+                 (rx1 == rx2 && x == rx1 && (y == ry2 + 1 || y == ry1 - 1)))) {
+                if (x < rx1) rx1 = x; if (x > rx2) rx2 = x;
+                if (y < ry1) ry1 = y; if (y > ry2) ry2 = y;
+                continue;
+            }
+        }
+        if (have) {   /* emit the finished run */
+            float x0 = (float)rx1, y0 = (float)ry1, x1 = (float)(rx2 + 1), y1 = (float)(ry2 + 1);
+            q[n++] = hw_vert(x0, y0, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x1, y0, rr, rg, rb, 0, 0, 0, misc);
+            q[n++] = hw_vert(x0, y1, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x1, y0, rr, rg, rb, 0, 0, 0, misc);
+            q[n++] = hw_vert(x1, y1, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x0, y1, rr, rg, rb, 0, 0, 0, misc);
+            have = 0;
+        }
+        if (in) { rx1 = rx2 = x; ry1 = ry2 = y; rr = r; rg = g; rb = bl; have = 1; }
+    }
+    if (n) hw_tris(q, n, &p);
+    hw_clock(steps + 1, 0, semi);
+}
+
+/* Lines longer than 1023 x 511 are not drawn; only the part inside the
+ * drawing area is. Monochrome and shaded lines are both dithered. */
 static void draw_line(Vtx a, Vtx b, int shaded, int semi) {
     int dx = b.x - a.x, dy = b.y - a.y;
     if (abs(dx) >= 1024 || abs(dy) >= 512) return;
-    if (g_gpu_hw) { hw_line(a, b, shaded, semi); return; }
     int steps = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    if (g_gpu_hw) { hw_line(a, b, shaded, semi, steps); return; }
     for (int i = 0; i <= steps; i++) {
-        int x = steps ? a.x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a.x;
-        int y = steps ? a.y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a.y;
+        int x, y, r, g, bl;
+        line_pixel(&a, &b, shaded, steps, i, &x, &y, &r, &g, &bl);
         if (x < da_x1 || x > da_x2 || y < da_y1 || y > da_y2) continue;
-        int r = a.r, g = a.g, bl = a.b;
-        if (shaded && steps) {
-            r = a.r + (b.r - a.r) * i / steps;
-            g = a.g + (b.g - a.g) * i / steps;
-            bl = a.b + (b.b - a.b) * i / steps;
-        }
-        plot(x, y, shade(r, g, bl, x, y, dither && shaded), semi, semi_mode);
+        plot(x, y, shade(r, g, bl, x, y, dither), semi, semi_mode);
     }
 }
 
@@ -830,7 +847,12 @@ void gpu_gp0(uint32_t v) {
         return;
     }
     if (poly_line_mode) {
-        if ((v & 0xF000F000u) == 0x50005000u && cmd_len > 0) { poly_line_mode = 0; cmd_len = 0; return; }
+        /* the terminator is recognised in the first word of a vertex (the
+         * colour word of a shaded polyline); the first two vertices are
+         * always taken as vertices */
+        if ((v & 0xF000F000u) == 0x50005000u && cmd_len > 0 && !(line_shaded && line_have_color)) {
+            poly_line_mode = 0; cmd_len = 0; return;
+        }
         if (line_shaded) {
             if (!line_have_color) { line_color = v; line_have_color = 1; return; }
             line_vertex(line_color, v, 0);
