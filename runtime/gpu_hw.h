@@ -51,4 +51,8 @@ void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mas
 void hw_upload(int x, int y, int w, int h, int mask_set, int mask_check);  /* from g_vram */
 void hw_readback(int x, int y, int w, int h);              /* into g_vram */
 void hw_present(int x, int y, int w, int h, int depth24, int enabled, double aspect);
-void hw_capture(uint32_t *out, int *w, int *h);            /* last presented image */
+void hw_capture(uint32_t *out, int *w, int *h);            /* last presented image; also reads VRAM back into g_vram */
+int  gpu_upload_active(void);
+/* gpu.c: a triangle's colour/UV planes (12 fractional bits) from native
+ * vertex positions X, Y and attributes A[vertex] = r, g, b, u, v */
+void gpu_tri_planes(const int X[3], const int Y[3], const int A[3][5], int32_t ga[5], int32_t gb[5], int32_t gc[5]);                 /* gpu.c: a CPU-to-VRAM transfer is still filling g_vram */

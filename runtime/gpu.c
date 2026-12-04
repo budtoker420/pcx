@@ -749,6 +749,8 @@ static void cmd_copy(void) {
     }
 }
 
+int gpu_upload_active(void) { return xfer_active; }
+
 static void xfer_pixel(uint16_t px) {
     uint16_t *p = &VRAM(xfer_x + xfer_cx, xfer_y + xfer_cy);
     if (g_gpu_hw) *p = px;   /* the upload applies mask set/check against GPU VRAM (g_vram may be stale) */

@@ -1087,6 +1087,9 @@ void hw_present(int x, int y, int w, int h, int depth24, int enabled, double asp
 }
 
 void hw_capture(uint32_t *out, int *w, int *h) {
+    /* screenshots come with a VRAM image written from g_vram: bring it up
+     * to date with GPU VRAM first (unless a CPU upload is filling it) */
+    if (!gpu_upload_active()) hw_readback(0, 0, 1024, 512);
     *w = last_w; *h = last_h;
     if (!last_w || !out_staging) return;
     ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)out_staging, (ID3D11Resource *)out_rt);
