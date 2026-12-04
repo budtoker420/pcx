@@ -158,7 +158,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_call |
 | B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (slot 1; completion event later) | bios.c:bios_call |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_call |
-| B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | **missing** (returns -1: no font ROM) | bios.c:bios_more |
+| B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | partial by design (returns -1, "not available": PCX does not ship Sony's font or ROM data, see [LEGAL.md](LEGAL.md)) | bios.c:bios_more |
 | B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(54h)/B(55h) | _get_errno / _get_error | partial (always 0) | bios.c:bios_more |
 | B(56h)/B(57h) | GetC0Table / GetB0Table | implemented (674h / 874h) | bios.c:bios_call |
@@ -559,7 +559,7 @@ Snapshot: written against the runtime as of December 2026.
 | Scratchpad 1 KB at 1F800000h | | implemented (also reachable through KSEG1, which hardware does not allow) | recomp.h |
 | Cache control FFFE0130h (scratchpad / I-cache enable) | | partial (stored, no effect) | mem.c |
 | I-cache, cache isolation (SR bit 16) | | partial (isolated writes dropped; no I-cache) | recomp.h, cpu.c:cop0_write |
-| BIOS ROM 1FC00000h (512 KB) | | missing (reads 0: games reading the BIOS version string or Kanji font get nothing) | mem.c:io_read_ |
+| BIOS ROM 1FC00000h (512 KB) | | not provided by design (reads 0: PCX does not ship ROM data; games reading the version string or Kanji font get nothing) | mem.c:io_read_ |
 | Expansion 1 1F000000h | | implemented (reads FFh, no ROM header) | mem.c:io_read_ |
 | Expansion 2 1F802000h (DUART, POST 1F802041h) | | partial (writes ignored, reads 0) | mem.c:io_read_ |
 | Expansion 3 1FA00000h | | partial (reads 0) | mem.c:io_read_ |
@@ -604,9 +604,9 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     or upload incorrectly.
 13. **(E) SPU capture buffers and IRQ on capture/reverb.** Some sound drivers
     time streaming with the SPU IRQ on the capture area.
-14. **(D) Krom2RawAdd / BIOS ROM contents.** Japanese games draw save-screen
-    text with the BIOS Kanji font, and some games read the BIOS version
-    string.
+14. **(D) Krom2RawAdd / BIOS ROM contents.** Will stay "not available" (-1):
+    PCX must not ship Sony's Kanji font or ROM data. Japanese games that draw
+    save-screen text with the BIOS font show blanks there.
 15. **(C) GP1(10h) indices 0/1/6/8+ and GP1(09h).** GPU detection code can
     pick the wrong GPU revision.
 16. **(C) E1 texture-disable and draw-to-display bits.** Interlaced 480i games

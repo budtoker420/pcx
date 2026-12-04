@@ -913,7 +913,8 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x40: RET(1); return 1;                                 /* cd */
         case 0x44: case 0x46: RET(0); return 1;                      /* rename / undelete: not supported, report failure */
         case 0x47: case 0x48: case 0x49: RET(0); return 1;           /* AddDrv / DelDrv / PrintInstalledDevices */
-        case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: no BIOS font ROM */
+        case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: -1, not available.
+                                                                      * PCX does not ship the BIOS ROM font (docs/LEGAL.md) */
         case 0x54: case 0x55: RET(0); return 1;                      /* GetLastError / GetLastFileError */
         case 0x58: RET(0); return 1;                                 /* get_bu_callback_port */
         }
