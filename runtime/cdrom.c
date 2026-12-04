@@ -267,21 +267,51 @@ static int16_t atv_ll = 0x80, atv_lr = 0, atv_rr = 0x80, atv_rl = 0;
 static int16_t atv_pend[4] = { 0x80, 0, 0x80, 0 };
 
 static const int K0[4] = { 0, 60, 115, 98 }, K1[4] = { 0, 0, -52, -55 };
+static int xa_adpcm_mute;          /* ADPCTL bit 0: XA-ADPCM muted (CD-DA still plays) */
 
-static void xa_push(int16_t l, int16_t r, int rate) {
-    /* resample to 44100 Hz by nearest/linear stepping */
-    static uint32_t phase;
-    static int16_t pl, pr;
-    uint32_t step = (uint32_t)(((uint64_t)rate << 16) / 44100);
-    while (phase < 0x10000) {
-        int32_t a = phase;
-        int16_t ol = (int16_t)((pl * (0x10000 - a) + l * a) >> 16);
-        int16_t orr = (int16_t)((pr * (0x10000 - a) + r * a) >> 16);
-        if (xa_w - xa_r < XA_RING) { xa_ring[xa_w & (XA_RING - 1)][0] = ol; xa_ring[xa_w & (XA_RING - 1)][1] = orr; xa_w++; }
-        phase += step;
+static void ring_put(int16_t l, int16_t r) {
+    if (xa_w - xa_r < XA_RING) { xa_ring[xa_w & (XA_RING - 1)][0] = l; xa_ring[xa_w & (XA_RING - 1)][1] = r; xa_w++; }
+}
+
+/* CD-DA is already 44.1 kHz and goes straight to the output. */
+static void xa_push(int16_t l, int16_t r, int rate) { (void)rate; ring_put(l, r); }
+
+/* XA-ADPCM resampling from 37.8 kHz to 44.1 kHz (7 outputs per 6 inputs)
+ * with the drive's 29-tap zigzag interpolation (tables from the public
+ * hardware documentation). 18.9 kHz audio is fed in twice per sample. */
+static const int16_t zigzag[7][29] = {
+    { 0, 0, 0, 0, 0, -0x0002, 0x000A, -0x0022, 0x0041, -0x0054, 0x0034, 0x0009, -0x010A, 0x0400, -0x0A78,
+      0x234C, 0x6794, -0x1780, 0x0BCD, -0x0623, 0x0350, -0x016D, 0x006B, 0x000A, -0x0010, 0x0011, -0x0008, 0x0003, -0x0001 },
+    { 0, 0, 0, -0x0002, 0, 0x0003, -0x0013, 0x003C, -0x004B, 0x00A2, -0x00E3, 0x0132, -0x0043, -0x0267, 0x0C9D,
+      0x74BB, -0x11B4, 0x09B8, -0x05BF, 0x0372, -0x01A8, 0x00A6, -0x001B, 0x0005, 0x0006, -0x0008, 0x0003, -0x0001, 0 },
+    { 0, 0, -0x0001, 0x0003, -0x0002, -0x0005, 0x001F, -0x004A, 0x00B3, -0x0192, 0x02B1, -0x039E, 0x04F8, -0x05A6, 0x7939,
+      -0x05A6, 0x04F8, -0x039E, 0x02B1, -0x0192, 0x00B3, -0x004A, 0x001F, -0x0005, -0x0002, 0x0003, -0x0001, 0, 0 },
+    { 0, -0x0001, 0x0003, -0x0008, 0x0006, 0x0005, -0x001B, 0x00A6, -0x01A8, 0x0372, -0x05BF, 0x09B8, -0x11B4, 0x74BB, 0x0C9D,
+      -0x0267, -0x0043, 0x0132, -0x00E3, 0x00A2, -0x004B, 0x003C, -0x0013, 0x0003, 0, -0x0002, 0, 0, 0 },
+    { -0x0001, 0x0003, -0x0008, 0x0011, -0x0010, 0x000A, 0x006B, -0x016D, 0x0350, -0x0623, 0x0BCD, -0x1780, 0x6794, 0x234C, -0x0A78,
+      0x0400, -0x010A, 0x0009, 0x0034, -0x0054, 0x0041, -0x0022, 0x000A, -0x0001, 0, 0x0001, 0, 0, 0 },
+    { 0x0002, -0x0008, 0x0010, -0x0023, 0x002B, 0x001A, -0x00EB, 0x027B, -0x0548, 0x0AFA, -0x16FA, 0x53E0, 0x3C07, -0x1249, 0x080E,
+      -0x0347, 0x015B, -0x0044, -0x0017, 0x0046, -0x0023, 0x0011, -0x0005, 0, 0, 0, 0, 0, 0 },
+    { -0x0005, 0x0011, -0x0023, 0x0046, -0x0017, -0x0044, 0x015B, -0x0347, 0x080E, -0x1249, 0x3C07, 0x53E0, -0x16FA, 0x0AFA, -0x0548,
+      0x027B, -0x00EB, 0x001A, 0x002B, -0x0023, 0x0010, -0x0008, 0x0002, 0, 0, 0, 0, 0, 0 },
+};
+static int16_t zz_ring[2][32];
+static unsigned zz_p;
+static int zz_six = 6;
+
+static int16_t zz_interp(int ch, const int16_t *t) {
+    int32_t sum = 0;
+    for (int i = 1; i <= 29; i++) sum += (zz_ring[ch][(zz_p - i) & 31] * t[i - 1]) / 0x8000;
+    return (int16_t)(sum > 32767 ? 32767 : (sum < -32768 ? -32768 : sum));
+}
+
+static void xa_push37800(int16_t l, int16_t r) {
+    zz_ring[0][zz_p & 31] = l; zz_ring[1][zz_p & 31] = r;
+    zz_p++;
+    if (--zz_six == 0) {
+        zz_six = 6;
+        for (int k = 0; k < 7; k++) ring_put(zz_interp(0, zigzag[k]), zz_interp(1, zigzag[k]));
     }
-    phase -= 0x10000;
-    pl = l; pr = r;
 }
 
 int g_xa_sectors, g_xa_skipped;
@@ -322,7 +352,9 @@ static void xa_decode_sector(const uint8_t *s) {
     }
     for (int i = 0; i < nl; i++) {
         int16_t l = outl[i], r = stereo ? (i < nr ? outr[i] : 0) : outl[i];
-        xa_push(l, r, rate);
+        if (xa_adpcm_mute) l = r = 0;
+        xa_push37800(l, r);
+        if (rate == 18900) xa_push37800(l, r);
     }
 }
 
@@ -797,6 +829,7 @@ void cdrom_write(uint32_t reg, uint8_t v) {
             break;
         case 2: atv_pend[1] = v; break;   /* left -> right */
         case 3:
+            xa_adpcm_mute = v & 1;
             if (v & 0x20) { LOGN(2, "CD ATV apply %02X %02X %02X %02X", atv_pend[0], atv_pend[1], atv_pend[2], atv_pend[3]); atv_ll = atv_pend[0]; atv_lr = atv_pend[1]; atv_rr = atv_pend[2]; atv_rl = atv_pend[3]; }
             break;
         }
