@@ -112,11 +112,10 @@ static uint32_t gte_divide(uint32_t h, uint32_t z) {
     return q > 0x1FFFF ? 0x1FFFF : (uint32_t)q;
 }
 
-/* RTPS, and each of the three vectors of RTPT: psx-spx lists the depth cue
- * (MAC0 = n*DQA + DQB, IR0) as part of every perspective transform, so in
- * RTPT the first two vectors can also set FLAG bits 16/15 and 12; MAC0 and
- * IR0 end up holding the last vector's values. */
-static void rtp(int v, int sf, int lm) {
+/* RTPS, and each of the three vectors of RTPT. The depth cue (MAC0 =
+ * n*DQA + DQB, IR0) is done only for the last vector (dq_last): in RTPT the
+ * first two vectors set no FLAG bit 12 and no MAC0 flag from it. */
+static void rtp(int v, int sf, int lm, int dq_last) {
     int sh = sf ? 12 : 0;
     int64_t tx = (int64_t)(int32_t)C[5] << 12, ty = (int64_t)(int32_t)C[6] << 12, tz = (int64_t)(int32_t)C[7] << 12;
     int64_t m1 = mac_chk(1, mac_chk(1, mac_chk(1, tx + mat(0, 0, 0) * VX(v)) + mat(0, 0, 1) * VY(v)) + mat(0, 0, 2) * VZ(v));
@@ -145,6 +144,7 @@ static void rtp(int v, int sf, int lm) {
     mac0_chk(sx); mac0_chk(sy);
     D[12] = D[13]; D[13] = D[14];
     D[14] = ((uint32_t)sat_xy(sx >> 16, 14) & 0xFFFF) | ((uint32_t)sat_xy(sy >> 16, 13) << 16);
+    if (!dq_last) return;
     int64_t dq = (int64_t)n * S16L(C[27]) + (int32_t)C[28];
     mac0_chk(dq);
     MAC0 = (int32_t)dq;
@@ -184,7 +184,9 @@ static void depth_cue(int sf, int lm, int64_t m1, int64_t m2, int64_t m3) {
     int64_t in[3] = { m1, m2, m3 };
     int64_t fc[3] = { (int64_t)(int32_t)C[21] << 12, (int64_t)(int32_t)C[22] << 12, (int64_t)(int32_t)C[23] << 12 };
     int32_t ir[3];
-    for (int i = 0; i < 3; i++) ir[i] = sat_ir(i + 1, mac_chk(i + 1, fc[i] - in[i]) >> sh, 0);
+    /* The difference lands in a 32-bit MAC register before IR saturates
+     * (with sf=0 a value past 31 bits wraps), as for every MAC/IR pair. */
+    for (int i = 0; i < 3; i++) ir[i] = sat_ir(i + 1, (int32_t)(mac_chk(i + 1, fc[i] - in[i]) >> sh), 0);
     set_mac_ir(sf, lm, (int64_t)ir[0] * IR0 + in[0], (int64_t)ir[1] * IR0 + in[1], (int64_t)ir[2] * IR0 + in[2]);
 }
 
@@ -234,8 +236,8 @@ void gte_command(uint32_t op) {
     int sh = sf ? 12 : 0;
     FLAG = 0;
     switch (op & 0x3F) {
-    case 0x01: rtp(0, sf, lm); break;
-    case 0x30: rtp(0, sf, lm); rtp(1, sf, lm); rtp(2, sf, lm); break;
+    case 0x01: rtp(0, sf, lm, 1); break;
+    case 0x30: rtp(0, sf, lm, 0); rtp(1, sf, lm, 0); rtp(2, sf, lm, 1); break;
     case 0x06: {
         int32_t x0 = S16L(D[12]), y0 = S16H(D[12]), x1 = S16L(D[13]), y1 = S16H(D[13]), x2 = S16L(D[14]), y2 = S16H(D[14]);
         int64_t v = (int64_t)x0 * y1 + (int64_t)x1 * y2 + (int64_t)x2 * y0 - (int64_t)x0 * y2 - (int64_t)x1 * y0 - (int64_t)x2 * y1;
@@ -273,28 +275,31 @@ void gte_command(uint32_t op) {
         if (cv == 0) for (int i = 0; i < 3; i++) t[i] = (int64_t)(int32_t)C[5 + i] << 12;
         if (cv == 1) for (int i = 0; i < 3; i++) t[i] = (int64_t)(int32_t)C[13 + i] << 12;
         if (cv == 2) for (int i = 0; i < 3; i++) t[i] = (int64_t)(int32_t)C[21 + i] << 12;
+        /* mx=3 selects a garbage matrix: -R*16, R*16, IR0 / RT13 x3 / RT22 x3 */
+        int32_t m[3][3];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) m[i][j] = mx == 3 ? 0 : mat(mx, i, j);
         if (mx == 3) {
             int32_t r = (D[6] & 0xFF) << 4;
-            int32_t m[3][3] = { { -r, r, IR0 }, { S16L(C[1]), S16L(C[1]), S16L(C[1]) }, { S16L(C[2]), S16L(C[2]), S16L(C[2]) } };
-            int64_t res[3];
-            for (int i = 0; i < 3; i++) {
-                int64_t a = mac_chk(i + 1, t[i] + (int64_t)m[i][0] * vx);
-                a = mac_chk(i + 1, a + (int64_t)m[i][1] * vy);
-                res[i] = mac_chk(i + 1, a + (int64_t)m[i][2] * vz);
-            }
-            set_mac_ir(sf, lm, res[0], res[1], res[2]);
-        } else if (cv == 2) {
-            /* hardware bug: FC term and first column only affect flags */
-            int64_t res[3];
-            for (int i = 0; i < 3; i++) {
-                sat_ir(i + 1, mac_chk(i + 1, t[i] + (int64_t)mat(mx, i, 0) * vx) >> sh, 0);
-                int64_t a = mac_chk(i + 1, (int64_t)mat(mx, i, 1) * vy);
-                res[i] = mac_chk(i + 1, a + (int64_t)mat(mx, i, 2) * vz);
-            }
-            set_mac_ir(sf, lm, res[0], res[1], res[2]);
-        } else {
-            mvmva_core(sf, lm, mx, vx, vy, vz, t[0], t[1], t[2]);
+            m[0][0] = -r; m[0][1] = r; m[0][2] = IR0;
+            for (int j = 0; j < 3; j++) { m[1][j] = S16L(C[1]); m[2][j] = S16L(C[2]); }
         }
+        int64_t res[3];
+        for (int i = 0; i < 3; i++) {
+            int64_t a;
+            if (cv == 2) {
+                /* hardware bug: the far-colour term and the first column
+                 * only set flags (MAC and IR, with lm=0); the result is the
+                 * other two columns alone. */
+                sat_ir(i + 1, (int32_t)(mac_chk(i + 1, t[i] + (int64_t)m[i][0] * vx) >> sh), 0);
+                a = 0;
+            } else {
+                a = mac_chk(i + 1, t[i] + (int64_t)m[i][0] * vx);
+            }
+            a = mac_chk(i + 1, a + (int64_t)m[i][1] * vy);
+            res[i] = mac_chk(i + 1, a + (int64_t)m[i][2] * vz);
+        }
+        set_mac_ir(sf, lm, res[0], res[1], res[2]);
         break;
     }
     case 0x13: ncd(sf, lm, 0); break;
