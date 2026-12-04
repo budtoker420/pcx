@@ -66,6 +66,37 @@ static void deliver_event(CPU *c, uint32_t cls, uint32_t spec) {
     }
 }
 
+/* WaitEvent B(0Ah): 0 if the event is disabled; otherwise waits until it is
+ * ready, returns 1 and sets it busy again. While waiting, time skips to the
+ * next hardware event (interrupts deliver the event). On the console a
+ * callback event (mode 1000h) never becomes ready and WaitEvent hangs;
+ * here it returns 0, as does a wait of over 10 seconds. */
+static int wait_event(CPU *c, int i) {
+    Event *e = &ev[i];
+    if (e->status != EvStACTIVE && e->status != EvStALREADY) return 0;
+    if (e->status != EvStALREADY) {
+        static int logged;
+        if (e->mode == 0x1000) {
+            if (!logged++) LOG("WaitEvent(%d) on a callback event would hang the console; returns 0", i);
+            return 0;
+        }
+        static int first = 1;
+        if (first) { first = 0; LOG("WaitEvent(%d, class %08X spec %04X): blocking until delivered", i, e->cls, e->spec); }
+        uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
+        while (e->status == EvStACTIVE && c->cyc < limit) {
+            if (c->evt > c->cyc) c->cyc = c->evt;
+            run_events(c);
+        }
+        if (e->status != EvStALREADY) {
+            if (!logged++) LOG("WaitEvent(%d, class %08X spec %04X): not delivered within 10 s; returns 0", i, e->cls, e->spec);
+            return 0;
+        }
+    }
+    e->status = EvStACTIVE;
+    ev_store(i);
+    return 1;
+}
+
 /* ------------------------------------------------------- interrupt chain */
 static uint32_t int_queue[4];
 static uint32_t hook_addr;
@@ -935,7 +966,7 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x07: LOGN(3, "DeliverEvent(%08X, %04X)", A0, A1); deliver_event(c, A0, A1); RET(0); return 1;
         case 0x08: RET(open_event(A0, A1, A2, A3)); return 1;
         case 0x09: if ((A0 & 0xFFFF) < NEVENTS) { ev[A0 & 0xFFFF].status = EvStFREE; ev_store(A0 & 0xFFFF); } RET(1); return 1;
-        case 0x0A: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; ev_store(i); RET(1); } else RET(0); return 1; }
+        case 0x0A: RET(wait_event(c, A0 & 0xFFFF & (NEVENTS - 1))); return 1;
         case 0x0B: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; ev_store(i); RET(1); } else RET(0); return 1; }
         case 0x0C: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStACTIVE; ev_store(i); } RET(1); return 1; }
         case 0x0D: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStDISABLED; ev_store(i); } RET(1); return 1; }

@@ -125,7 +125,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(07h) | DeliverEvent(class,spec) | implemented | bios.c:deliver_event |
 | B(08h) | OpenEvent(class,spec,mode,func), handle F1000000h+n | implemented (32 slots) | bios.c:open_event |
 | B(09h) | CloseEvent | implemented | bios.c:bios_call |
-| B(0Ah) | WaitEvent (blocks until ready) | partial (does not block; behaves like TestEvent) | bios.c:bios_call |
+| B(0Ah) | WaitEvent (blocks until ready) | implemented (0 if disabled; blocks, skipping to the next hardware event; returns 0 for callback events and after 10 s instead of hanging) | bios.c:wait_event |
 | B(0Bh) | TestEvent | implemented | bios.c:bios_call |
 | B(0Ch)/B(0Dh) | EnableEvent / DisableEvent | implemented | bios.c:bios_call |
 | B(0Eh) | OpenTh(pc,sp,gp), handle FF000000h+n | implemented (8 slots, host fibers) | bios.c:open_thread |
@@ -594,8 +594,7 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 8. **(E) CD Read resume after Pause.** On hardware the drive returns the last
    received sector again; here it returns the next one. Streaming code that
    pauses and resumes can skip sectors.
-9. **(D) WaitEvent B(0Ah) does not block.** Code that relies on blocking
-   semantics can spin or misread the result.
+9. ~~**(D) WaitEvent B(0Ah) does not block.**~~ Done.
 10. **(D) Timer 0/1 sync modes and dot-clock rate.** These are used for
     raster effects, light guns and some timing loops.
 11. **(E) SPU volume sweep.** Sweep is approximated as a fixed half volume, so
