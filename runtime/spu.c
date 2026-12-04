@@ -270,6 +270,14 @@ void spu_run(uint64_t now) {
         int chunk = n > 2048 ? 2048 : (int)n;
         cdrom_mix_audio(cd, chunk);
         for (int i = 0; i < chunk; i++) gen_sample(buf + i * 2, cd[i * 2], cd[i * 2 + 1]);
+        {   /* PSX_SPU_RAW=1: record the final mixed output, 44.1 kHz stereo s16 (testing) */
+            static int on = -1; static FILE *f;
+            if (on < 0) { const char *e = getenv("PSX_SPU_RAW"); on = e && *e == '1'; }
+            if (on) {
+                if (!f) f = fopen(host_data_path("spu_out.raw"), "wb");
+                if (f) fwrite(buf, 4, (size_t)chunk, f);
+            }
+        }
         host_audio_push(buf, chunk);
         n -= chunk;
     }
