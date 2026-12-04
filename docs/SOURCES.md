@@ -32,6 +32,14 @@ check the runtime against the documented behaviour of the hardware.
     psx-spx as published documentation of interfaces and behaviour, not as a
     clean-room specification.
 
+## Data tables taken from public documentation
+
+These numeric tables in `runtime/` are hardware constants written from the
+tables published in psx-spx; they are not code:
+
+- SPU 4-point Gaussian interpolation table (512 entries), `runtime/spu.c`.
+- XA ADPCM zigzag resampling tables (29 taps), `runtime/cdrom.c`.
+
 ## Public hardware test results
 
 - **ps1-tests** (Jakub Czekański): test programs with recorded results from real
