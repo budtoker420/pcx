@@ -60,3 +60,6 @@ pcx.ini
 tools/audit.local.txt
 # Release zips
 dist/
+
+# Agent worktrees and local Claude settings
+.claude/
