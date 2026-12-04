@@ -472,7 +472,76 @@ static uint32_t nl_reg, nl_val;   /* set by the current instruction */
 static void ld_flush(CPU *c) { if (ld_reg) { c->r[ld_reg] = ld_val; ld_reg = 0; } }
 #define BR(cond) do { if (cond) { *tgt = cur + 4 + (SIMM << 2); return K_JUMP; } } while (0)
 
-enum { K_NONE, K_JR, K_JUMP, K_CALL };
+enum { K_NONE, K_JR, K_JUMP, K_CALL, K_EXC };
+
+/* ------------------------------------------------------- CPU exceptions */
+/* Exceptions raised by the interpreter (cause codes as in COP0 Cause bits
+ * 2-6): bus error on instruction fetch (IBE, 6), reserved instruction (RI,
+ * 10) and coprocessor unusable (CpU, 11). EPC and Cause are set (BD when the
+ * instruction is in a branch delay slot; EPC then names the branch), then:
+ *  - a game's own handler at 80000080h runs in the interpreter and returns
+ *    with its own "jr k0; rfe";
+ *  - otherwise the kernel saves registers, EPC and Cause in the current
+ *    thread's TCB, calls the hook function whose address is in the kernel
+ *    word at 300h (if any) and resumes at the TCB's EPC, which the hook may
+ *    have changed. With no hook the console stays in the kernel's
+ *    unresolved-exception loop: PCX delivers event F0000010h/1000h and stops
+ *    with an error. A coprocessor-unusable exception with nothing to handle
+ *    it is logged and the instruction runs, as before. */
+enum { EXC_IBE = 6, EXC_RI = 10, EXC_CPU = 11 };
+static int g_in_delay;   /* the interpreter is running a branch delay slot */
+
+static int raise_exc(CPU *c, uint32_t cur, int code, int cop, uint32_t w, uint32_t *tgt) {
+    static int n;
+    uint32_t epc = g_in_delay ? cur - 4 : cur;
+    uint32_t cause = (c->cop0[13] & 0x0000FF00u) | ((uint32_t)code << 2) | ((uint32_t)cop << 28) |
+                     (g_in_delay ? 0x80000000u : 0);
+    int patched = bios_vector_patched();
+    uint32_t hook = patched ? 0 : mem_r32(0x300);
+    if (!patched && !hook && code == EXC_CPU) {
+        if (n++ < 20) LOG("coprocessor %d unusable at %08X (insn %08X): no handler, running it", cop, epc, w);
+        return K_NONE;
+    }
+    if (n++ < 20) LOG("exception %d at %08X (insn %08X, ra %08X)", code, epc, w, c->r[31]);
+    c->cop0[13] = cause;
+    c->cop0[14] = epc;
+    if (code == EXC_IBE) c->cop0[8] = cur;   /* BadVaddr: the fetch address */
+    if (patched) {
+        uint32_t sr = c->cop0[12];
+        c->cop0[12] = (sr & ~0x3Fu) | ((sr << 2) & 0x3Cu);
+        *tgt = 0x80000080u;
+        return K_EXC;
+    }
+    uint32_t tcb = mem_r32(mem_r32(0x108));
+    ld_flush(c);
+    uint32_t r[32], hi = c->hi, lo = c->lo, sr = c->cop0[12];
+    memcpy(r, c->r, sizeof r);
+    for (int k = 0; k < 32; k++) mem_w32(tcb + 8 + k * 4, r[k]);
+    mem_w32(tcb + 0x88, epc); mem_w32(tcb + 0x8C, hi); mem_w32(tcb + 0x90, lo);
+    mem_w32(tcb + 0x94, sr); mem_w32(tcb + 0x98, cause);
+    if (!hook) {
+        bios_deliver_event(0xF0000010u, 0x1000);
+        fatal("unresolved CPU exception at %08X: %s, instruction %08X", epc,
+              code == EXC_IBE ? "bus error on instruction fetch" : "reserved instruction", w);
+    }
+    int in_delay = g_in_delay;
+    g_in_delay = 0;
+    cpu_call(c, hook);
+    g_in_delay = in_delay;
+    memcpy(c->r, r, sizeof r);
+    c->hi = hi; c->lo = lo; c->cop0[12] = sr;
+    ld_reg = nl_reg = 0; g_wreg = 0;
+    *tgt = mem_r32(tcb + 0x88);
+    return K_EXC;
+}
+#define EXC(code, cop) return raise_exc(c, cur, (code), (cop), w, tgt)
+#define COP_CHECK(z) do { if (!cop_usable(c, (z)) && raise_exc(c, cur, EXC_CPU, (z), w, tgt) == K_EXC) return K_EXC; } while (0)
+
+/* Coprocessor z is usable: COP0 always in kernel mode (SR.KUc = 0), else SR.CUz */
+static inline int cop_usable(const CPU *c, int z) {
+    uint32_t sr = c->cop0[12];
+    return ((sr >> (28 + z)) & 1) || (z == 0 && !(sr & 2));
+}
 
 /* Execute one instruction. Control transfers return their kind and target;
  * the caller runs the delay slot before transferring. */
@@ -531,7 +600,7 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
         case 0x27: SET(RD, ~(c->r[RS] | c->r[RT])); break;
         case 0x2A: SET(RD, (int32_t)c->r[RS] < (int32_t)c->r[RT]); break;
         case 0x2B: SET(RD, c->r[RS] < c->r[RT]); break;
-        default: bad_insn(c, cur, w);
+        default: EXC(EXC_RI, 0);
         }
         return K_NONE;
     case 0x01: {
@@ -558,18 +627,25 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
     case 0x0E: SET(RT, c->r[RS] ^ IMM); return K_NONE;
     case 0x0F: SET(RT, IMM << 16); return K_NONE;
     case 0x10:
+        COP_CHECK(0);
         if (RS == 0) LDSET(RT, c->cop0[RD]);
         else if (RS == 4) cop0_write(c, RD, c->r[RT]);
         else if (RS == 0x10 && (w & 63) == 0x10) op_rfe(c);
-        else bad_insn(c, cur, w);
+        else if (!(RS & 0x10)) EXC(EXC_RI, 0);
+        /* other COP0 commands (e.g. 43E00000h) do nothing on the console:
+         * no exception (ps1-tests cpu/cop) */
+        return K_NONE;
+    case 0x11: case 0x13:   /* COP1/COP3: no coprocessor is connected */
+        COP_CHECK((w >> 26) & 3);
         return K_NONE;
     case 0x12:
+        COP_CHECK(2);
         if (RS == 0) LDSET(RT, gte_read_data(RD));
         else if (RS == 2) LDSET(RT, gte_read_ctrl(RD));
         else if (RS == 4) gte_write_data(RD, c->r[RT]);
         else if (RS == 6) gte_write_ctrl(RD, c->r[RT]);
         else if (RS & 0x10) gte_command(w & 0x1FFFFFF);
-        else bad_insn(c, cur, w);
+        else EXC(EXC_RI, 0);
         return K_NONE;
     case 0x20: { uint32_t v = (uint32_t)(int8_t)mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
     case 0x21: { uint32_t v = (uint32_t)(int16_t)mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
@@ -583,9 +659,14 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
     case 0x2A: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swl(c->r[RT], c->r[RS] + SIMM); return K_NONE;
     case 0x2B: WSTORE(c->r[RS] + SIMM, c->r[RT]); mem_w32(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
     case 0x2E: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swr(c->r[RT], c->r[RS] + SIMM); return K_NONE;
-    case 0x32: gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); return K_NONE;
-    case 0x3A: WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); return K_NONE;
-    default: bad_insn(c, cur, w);
+    case 0x30: case 0x31: case 0x33: case 0x38: case 0x39: case 0x3B:   /* LWC/SWC 0, 1, 3: no effect */
+        /* LWC0/SWC0 need SR.CU0 even in kernel mode (ps1-tests cpu/cop) */
+        if (!((c->cop0[12] >> (28 + ((w >> 26) & 3))) & 1) && raise_exc(c, cur, EXC_CPU, (w >> 26) & 3, w, tgt) == K_EXC)
+            return K_EXC;
+        return K_NONE;
+    case 0x32: COP_CHECK(2); gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); return K_NONE;
+    case 0x3A: COP_CHECK(2); WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); return K_NONE;
+    default: EXC(EXC_RI, 0);
     }
     return K_NONE;
 }
@@ -594,6 +675,22 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
  * Used for code the static recompiler did not see (overlays loaded from the
  * disc, computed jumps). Calls into recompiled code are made natively. */
 static void interp_call(CPU *c, uint32_t pc) { interp_run(c, pc, c->r[31]); }
+
+/* Instruction fetch from the scratchpad (a data cache) or the I/O ports is a
+ * bus error (IBE). The ps1-tests results recorded on a console (cpu/code-in-io)
+ * show two exceptions: code in the DMA registers (1F801080h-1F8010FFh) and
+ * in the SPU registers (1F801C00h-1F801FFFh) runs. One compare per
+ * instruction on the fast path. */
+#define FETCH_IBE(pc) ((((pc) & 0x1FFFFFFFu) - 0x1F800000u) < 0x4000u && fetch_faults(pc))
+static int fetch_faults(uint32_t pc) {
+    uint32_t p = pc & 0x1FFFFFFFu;
+    return !((p - 0x1F801080u) < 0x80u || (p - 0x1F801C00u) < 0x400u);
+}
+static int fetch_error(CPU *c, uint32_t pc, uint32_t *tgt) {
+    ADD_CYC(c, 1);
+    ld_flush(c);
+    return raise_exc(c, pc, EXC_IBE, 0, 0, tgt);
+}
 
 /* Runs guest code from pc until a jump to `ret` with the stack at or above
  * where it was (the end of the function being run). */
@@ -610,9 +707,20 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         if (c->cyc >= c->evt) { g_event_pc = pc; ld_flush(c); run_events(c); }
         g_interp_insns++;
         uint32_t tgt = 0, t2 = 0;
-        int k = step(c, pc, mem_r32(pc), &tgt);
+        int k = FETCH_IBE(pc) ? fetch_error(c, pc, &tgt) : step(c, pc, mem_r32(pc), &tgt);
         if (k == K_NONE) { pc += 4; continue; }
-        step(c, pc + 4, mem_r32(pc + 4), &t2);   /* delay slot */
+        if (k != K_EXC) {
+            g_in_delay = 1;   /* delay slot */
+            if ((FETCH_IBE(pc + 4) ? fetch_error(c, pc + 4, &t2) : step(c, pc + 4, mem_r32(pc + 4), &t2)) == K_EXC) {
+                k = K_EXC; tgt = t2;
+            }
+            g_in_delay = 0;
+        }
+        if (k == K_EXC) {   /* continue where the exception handler returned to */
+            pc = tgt;
+            if (pc == ret && c->r[29] >= sp0) { ld_flush(c); return; }
+            continue;
+        }
         trace_xfer(k == K_CALL ? 'c' : (k == K_JR ? 'r' : 'j'), pc, tgt);
         uint32_t tp = tgt & 0x1FFFFFFF;
         int bios = (tp == 0xA0 || tp == 0xB0 || tp == 0xC0);
