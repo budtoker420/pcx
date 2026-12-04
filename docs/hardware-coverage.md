@@ -237,21 +237,28 @@ Snapshot: written against the runtime as of December 2026.
 | 02h | fill VRAM rectangle (x&3F0h, width rounded to 16; ignores mask/clip) | implemented | gpu.c:cmd_fill |
 | 1Fh | GPU IRQ request | implemented | gpu.c:exec_cmd |
 | 20h-3Fh | polygons: flat/gouraud, tri/quad, textured, semi-transparent, raw | implemented (quad split 0-1-2 / 1-2-3; size limit 1023x511; top-left fill rule) | gpu.c:cmd_polygon, raster |
-| 40h-47h, 50h-57h | single line, flat/gouraud | implemented | gpu.c:draw_line |
-| 48h-4Fh, 58h-5Fh | polyline, terminated by 5xxx5xxxh | implemented | gpu.c:gpu_gp0, line_vertex |
+| 40h-47h, 50h-57h | single line, flat/gouraud (both end points drawn, up to 1023x511, clipped to the drawing area, flat and gouraud lines dithered) | implemented (both renderers draw the same pixels: gpu.c:line_pixel) | gpu.c:draw_line, hw_line |
+| 48h-4Fh, 58h-5Fh | polyline, terminated by 5xxx5xxxh in the first word of a vertex | implemented | gpu.c:gpu_gp0, line_vertex |
 | 60h-7Fh | rectangles: variable / 1x1 / 8x8 / 16x16, textured, flip (E1 bits 12-13) | implemented | gpu.c:cmd_rect |
-| 80h-9Fh | VRAM to VRAM copy (mask aware) | implemented | gpu.c:cmd_copy |
-| A0h-BFh | CPU to VRAM | implemented | gpu.c:xfer_pixel |
+| 80h-9Fh | VRAM to VRAM copy (mask aware, wraps at the VRAM edges) | implemented (hardware renderer: texel-exact shader copy when a mask bit is used or the copy wraps; overlapping copies read a snapshot there, row by row in software) | gpu.c:cmd_copy, gpu_d3d11.c:hw_copy |
+| A0h-BFh | CPU to VRAM (mask aware) | implemented (hardware renderer applies mask check on the GPU) | gpu.c:xfer_pixel, gpu_d3d11.c:hw_upload |
 | C0h-DFh | VRAM to CPU (GPUREAD) | implemented | gpu.c:gpu_read |
-| E1h | draw mode / texpage | partial (bit 10 draw-to-display and bit 11 texture-disable are stored but have no effect) | gpu.c:exec_cmd |
+| E1h | draw mode / texpage | partial (bit 10 draw-to-display is stored and reported only, see note below; bit 11 is texture page Y base 2: with GP1(09h) bit 0 set, textures disappear as on a 1 MB console) | gpu.c:exec_cmd, tex_absent |
 | E2h | texture window | implemented | gpu.c:texel |
 | E3h/E4h | drawing area | implemented | gpu.c:exec_cmd |
 | E5h | drawing offset (11-bit signed) | implemented | gpu.c:exec_cmd |
 | E6h | mask set / check | implemented | gpu.c:put |
 | Dither (4x4 table) | 24-bit to 15-bit for shaded/modulated | implemented | gpu.c:shade |
 | Semi-transparency modes 0-3, per-texel bit 15 | | implemented | gpu.c:blend |
-| Texture modes 4/8/15 bit, CLUT | | implemented (mode 3 treated as 15 bit) | gpu.c:texel |
+| Texture modes 4/8/15 bit, CLUT | mode 3 reserved (same as 15 bit) | implemented | gpu.c:texel |
 | Drawing time / busy model | | partial (estimated pixel count) | gpu.c:gpu_account |
+
+E1h bit 10 ("drawing to display area allowed") has no drawing effect. psx-spx
+gives the bit but no rule for which pixels it protects, and says only that
+vertical interlace "does affect" drawing, without saying how. PCX shows the
+whole 480-line frame at every vertical blank, so drawing every line is what
+looks right here; skipping the displayed field would leave stale lines. The
+bit is reported in GPUSTAT bit 10.
 
 ### 2.2 GP1 commands
 
@@ -265,9 +272,10 @@ Snapshot: written against the runtime as of December 2026.
 | 05h | display area start | implemented | gpu.c:gpu_gp1 |
 | 06h/07h | horizontal / vertical display range | implemented (vertical range sets the height) | gpu.c:gpu_gp1, gpu_get_display |
 | 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | partial (stored; video timing stays PAL) | gpu.c:gpu_gp1, timers.c |
-| 09h | allow texture disable (new GPU) | missing | - |
-| 0Ah-0Fh, 11h-1Fh, 20h | mirrors / unknown / VRAM size (arcade) | missing (ignored) | - |
-| 10h | get GPU info: 2 texwin, 3/4 draw area, 5 offset, 7 version | partial (0,1,6,8+ do not keep the previous value) | gpu.c:gpu_gp1 |
+| 09h | allow texture page Y base 2 / 2 MB VRAM (v2 GPU) | implemented (bit 0 stored; see E1h) | gpu.c:gpu_gp1 |
+| 0Ah-0Fh, 20h | unused / VRAM size (v1 arcade GPU) | implemented (ignored, as on a retail v2 GPU) | - |
+| 11h-1Fh | mirrors of 10h | implemented | gpu.c:gpu_gp1 |
+| 10h | get GPU info: 2 texwin, 3/4 draw area, 5 offset, 7 version, 8 zero; 0/1/6/9-F keep the previous value | implemented (v2 GPU: index bits 0-3; 2-5 return the E2h-E5h words as written, 20/20/20/22 bits) | gpu.c:gpu_gp1 |
 
 ### 2.3 GPUSTAT bits
 
@@ -277,8 +285,8 @@ Snapshot: written against the runtime as of December 2026.
 | 9, 10 | dither, draw to display | implemented | gpu.c:gpu_stat |
 | 11, 12 | mask set / check | implemented | gpu.c:gpu_stat |
 | 13 | interlace field | partial | gpu.c:gpu_stat |
-| 14 | reverse flag | missing (0) | - |
-| 15 | texture disable | implemented | gpu.c:gpu_stat |
+| 14 | flip screen horizontally ("reverse", v1 arcade GPUs only) | implemented (always 0, as on a v2 GPU) | gpu.c:gpu_stat |
+| 15 | texture page Y base 2 (E1h bit 11) | implemented | gpu.c:gpu_stat |
 | 16, 17-18 | horizontal resolution | implemented | gpu.c:gpu_stat |
 | 19, 20, 21, 22 | vertical res, video mode, 24-bit, interlace | implemented (reported only) | gpu.c:gpu_stat |
 | 23 | display disabled | implemented | gpu.c:gpu_stat |
@@ -296,7 +304,7 @@ Snapshot: written against the runtime as of December 2026.
 
 | Cmd | Spec summary | Status | Where |
 |---|---|---|---|
-| RTPS 01h / RTPT 30h | perspective transform (UNR divide, IR3 quirk, DQA/DQB) | implemented | gte.c:rtp |
+| RTPS 01h / RTPT 30h | perspective transform (UNR divide, IR3 quirk, DQA/DQB for each vector) | implemented | gte.c:rtp |
 | NCLIP 06h | normal clipping (MAC0) | implemented | gte.c:gte_command |
 | OP 0Ch | outer product | implemented | gte.c:gte_command |
 | DPCS 10h / DPCT 2Ah | depth cue single / triple | implemented | gte.c:depth_cue |
@@ -313,7 +321,7 @@ Snapshot: written against the runtime as of December 2026.
 | GPF 3Dh / GPL 3Eh | general purpose interpolation | implemented | gte.c:gte_command |
 | Unknown opcodes | | partial (logged, no effect) | gte.c:gte_command |
 | Register quirks: SXYP push, IRGB/ORGB, LZCS/LZCR, sign extension of 16-bit regs, FLAG write mask | | implemented | gte.c:gte_read/write_* |
-| Command timing / stalls | | missing | - |
+| Command timing / stalls | 5-44 cycles per command; the CPU waits on a GTE access during a command | missing (by design: cpu.c charges a flat average cost per instruction and counts no per-instruction cycles; see gte.c) | - |
 | Widescreen hack | not hardware | extra | gte.c:rtp |
 
 ### FLAG (cop2r63) bits
@@ -609,10 +617,12 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 14. **(D) Krom2RawAdd / BIOS ROM contents.** Japanese games draw save-screen
     text with the BIOS Kanji font, and some games read the BIOS version
     string.
-15. **(C) GP1(10h) indices 0/1/6/8+ and GP1(09h).** GPU detection code can
-    pick the wrong GPU revision.
-16. **(C) E1 texture-disable and draw-to-display bits.** Interlaced 480i games
-    that skip drawing to the displayed field show combing or flicker.
+15. **(C) E1 draw-to-display bit (bit 10).** It has no drawing effect (see
+    the note in 2.1). psx-spx does not document the rule. GP1(10h) indices,
+    GP1(09h) and E1 bit 11 are done.
+16. **(C) GPU texture cache (GP0(01h)).** It is not modelled: texels always
+    come from VRAM. Code that writes VRAM and draws from it without clearing
+    the cache sees the new texels, where hardware can show stale ones.
 17. **(D) Memory card slot 2 and controller port 2.** Two-player games and
     "copy between cards" screens see nothing in slot 2.
 18. **(D) DualShock commands 40h/41h/48h/4Fh and rumble output.** Some games
@@ -629,7 +639,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Timing-sensitive
     games may race.
 24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
-    in geometry-heavy code. This rarely breaks games.
+    in geometry-heavy code. This rarely breaks games. It needs a CPU model
+    that counts cycles per instruction first.
 25. **(E) MDEC integer colour conversion and status bits 16-18/30.** Small
     colour differences, and status polling that expects the bits.
 
