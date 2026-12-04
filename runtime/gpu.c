@@ -171,10 +171,32 @@ static int64_t edge(const Vtx *a, const Vtx *b, int x, int y) {
     return (int64_t)(b->x - a->x) * (y - a->y) - (int64_t)(b->y - a->y) * (x - a->x);
 }
 
+/* Attribute set-up shared by both renderers (gpu_d3d11.c draws with the
+ * same planes). The console steps colour and texture coordinates with 12
+ * fractional bits: per-pixel gradients d/dx, d/dy are the plane's exact
+ * slopes times 4096, truncated toward zero, and every value starts half a
+ * step up (+2048), so it rounds to the nearest instead of down at vertex 0.
+ * This reproduces ps1-tests gpu/uv-interpolation exactly (a 2-texel quad
+ * reaches texel 1 half way across; long gradients step at the console's
+ * coarser positions). Coordinates are native pixels; at a higher internal
+ * resolution a pixel's value is gc + floor((ga*dx + gb*dy) / scale) with
+ * dx, dy in scaled pixels, so the first sub-pixel of each native pixel has
+ * exactly the native value. The products wrap at 32 bits in both renderers. */
+void gpu_tri_planes(const int X[3], const int Y[3], const int A[3][5], int32_t ga[5], int32_t gb[5], int32_t gc[5]) {
+    int64_t area = (int64_t)(X[1] - X[0]) * (Y[2] - Y[0]) - (int64_t)(X[2] - X[0]) * (Y[1] - Y[0]);
+    int x10 = X[1] - X[0], y10 = Y[1] - Y[0], x20 = X[2] - X[0], y20 = Y[2] - Y[0];
+    for (int k = 0; k < 5; k++) {
+        ga[k] = gb[k] = 0;
+        gc[k] = (A[0][k] << 12) + 2048;
+        if (!area) continue;
+        int64_t d1 = A[1][k] - A[0][k], d2 = A[2][k] - A[0][k];
+        ga[k] = (int32_t)(((d1 * y20 - d2 * y10) * 4096) / area);   /* C division truncates toward zero */
+        gb[k] = (int32_t)(((d2 * x10 - d1 * x20) * 4096) / area);
+    }
+}
+
 /* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
- * Vertex coordinates are already in that buffer's pixel space. Attributes
- * are stepped incrementally in 16.16 fixed point from plane gradients, the
- * way the GPU itself interpolates. */
+ * Vertex coordinates are already in that buffer's pixel space. */
 static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth) {
     int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
     if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
@@ -200,19 +222,10 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
         bias[i] = ((dy < 0) || (dy == 0 && dx > 0)) ? 0 : -1;
     }
 
-    /* plane gradients for r,g,b,u,v */
-    double inv = 1.0 / (double)area;
-    int x10 = v1.x - v0.x, y10 = v1.y - v0.y, x20 = v2.x - v0.x, y20 = v2.y - v0.y;
-    int a0[5] = { v0.r, v0.g, v0.b, v0.u, v0.v };
-    int a1[5] = { v1.r, v1.g, v1.b, v1.u, v1.v };
-    int a2[5] = { v2.r, v2.g, v2.b, v2.u, v2.v };
+    int X[3] = { v0.x >> sh, v1.x >> sh, v2.x >> sh }, Y[3] = { v0.y >> sh, v1.y >> sh, v2.y >> sh };
+    int A[3][5] = { { v0.r, v0.g, v0.b, v0.u, v0.v }, { v1.r, v1.g, v1.b, v1.u, v1.v }, { v2.r, v2.g, v2.b, v2.u, v2.v } };
     int32_t gx[5], gy[5], base[5];
-    for (int k = 0; k < 5; k++) {
-        double d1 = a1[k] - a0[k], d2 = a2[k] - a0[k];
-        gx[k] = (int32_t)((d1 * y20 - d2 * y10) * inv * 65536.0);
-        gy[k] = (int32_t)((d2 * x10 - d1 * x20) * inv * 65536.0);
-        base[k] = (a0[k] << 16) + 0x80;   /* small bias against truncation error */
-    }
+    gpu_tri_planes(X, Y, A, gx, gy, base);
 
     int dith = st->dither && (pa->shaded || (pa->textured && !pa->raw));
     int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
@@ -238,19 +251,19 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
         }
         if (lo > hi) continue;
         int x0 = (int)lo, x1 = (int)hi;
-        int32_t at[5];
-        for (int k = 0; k < 5; k++) at[k] = base[k] + gx[k] * (x0 - v0.x) + gy[k] * (y - v0.y);
         uint16_t *row = buf + (size_t)y * stride;
         int ny = y >> sh;
-        for (int x = x0; x <= x1; x++,
-                 at[0] += gx[0], at[1] += gx[1], at[2] += gx[2], at[3] += gx[3], at[4] += gx[4]) {
+        for (int x = x0; x <= x1; x++) {
+            int32_t at[5];
+            for (int k = 0; k < 5; k++)
+                at[k] = base[k] + ((int32_t)((uint32_t)gx[k] * (uint32_t)(x - v0.x) + (uint32_t)gy[k] * (uint32_t)(y - v0.y)) >> sh);
             int r = v0.r, g = v0.g, b = v0.b;
-            if (pa->shaded) { r = at[0] >> 16; g = at[1] >> 16; b = at[2] >> 16; }
+            if (pa->shaded) { r = at[0] >> 12; g = at[1] >> 12; b = at[2] >> 12; }
             uint16_t c;
             int semi = pa->semi;
             int nx = x >> sh;   /* dither on the native pixel grid keeps the PS1 look */
             if (pa->textured) {
-                uint16_t t = texel(st, at[3] >> 16, at[4] >> 16, pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
+                uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
                 if (sh == 0) gpu_clk_pending += 1;
                 if (!t) continue;
                 semi = semi && (t & 0x8000);

@@ -785,37 +785,31 @@ static int as_int(float f, int *out) {
     return 1;
 }
 
-/* Fixed-point attribute planes of a triangle, in target pixels at scale S:
- * the software renderer's set-up (gpu.c raster()), so both renderers and
- * every GPU pick the same texel and colour for a pixel. Triangles whose
- * values are not all integers (lines) keep float interpolation. */
+/* Fixed-point attribute planes of a triangle (gpu.c gpu_tri_planes(), the
+ * software renderer's set-up), so both renderers and every GPU pick the same
+ * texel and colour for a pixel. Triangles whose values are not all integers
+ * keep float interpolation. */
 static void tri_setup(const HwVert *t, GpuVert *out) {
     int X[3], Y[3], A[3][5], ok = 1;
     for (int i = 0; i < 3; i++) {
         int u, v;
         ok &= as_int(t[i].x, &X[i]) & as_int(t[i].y, &Y[i]) & as_int(t[i].u, &u) & as_int(t[i].v, &v);
-        X[i] *= S; Y[i] *= S;
         A[i][0] = t[i].color & 255; A[i][1] = (t[i].color >> 8) & 255; A[i][2] = (t[i].color >> 16) & 255;
         A[i][3] = u; A[i][4] = v;
     }
     int64_t area = ok ? (int64_t)(X[1] - X[0]) * (Y[2] - Y[0]) - (int64_t)(Y[1] - Y[0]) * (X[2] - X[0]) : 0;
     int32_t gx[5] = { 0 }, gy[5] = { 0 }, base[5] = { 0 };
-    int i1 = 1, i2 = 2;
-    if (area < 0) { i1 = 2; i2 = 1; area = -area; }   /* as raster(): v1 and v2 swapped */
     if (area) {
-        double inv = 1.0 / (double)area;
-        int x10 = X[i1] - X[0], y10 = Y[i1] - Y[0], x20 = X[i2] - X[0], y20 = Y[i2] - Y[0];
-        for (int k = 0; k < 5; k++) {
-            double d1 = A[i1][k] - A[0][k], d2 = A[i2][k] - A[0][k];
-            gx[k] = (int32_t)((d1 * y20 - d2 * y10) * inv * 65536.0);
-            gy[k] = (int32_t)((d2 * x10 - d1 * x20) * inv * 65536.0);
-            base[k] = (A[0][k] << 16) + 0x80;
-        }
+        /* as raster(): v1 and v2 swapped for the other winding */
+        int s = area < 0, i1 = s ? 2 : 1, i2 = s ? 1 : 2;
+        int XX[3] = { X[0], X[i1], X[i2] }, YY[3] = { Y[0], Y[i1], Y[i2] }, AA[3][5];
+        for (int k = 0; k < 5; k++) { AA[0][k] = A[0][k]; AA[1][k] = A[i1][k]; AA[2][k] = A[i2][k]; }
+        gpu_tri_planes(XX, YY, AA, gx, gy, base);
     }
     for (int i = 0; i < 3; i++) {
         GpuVert *g = &out[i];
         g->v = t[i];
-        g->org[0] = X[0]; g->org[1] = Y[0];
+        g->org[0] = X[0] * S; g->org[1] = Y[0] * S;
         for (int k = 0; k < 4; k++) { g->ga[k] = gx[k]; g->gb[k] = gy[k]; g->gc[k] = base[k]; }
         g->gd[0] = gx[4]; g->gd[1] = gy[4]; g->gd[2] = base[4]; g->gd[3] = area != 0;
     }
