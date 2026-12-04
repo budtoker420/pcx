@@ -138,6 +138,9 @@ Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
 
 ## Testing and debugging
 
+- `pwsh -File tools\gpucheck.ps1 -Disc <cue>` checks the Direct3D 11 renderer on
+  this PC's graphics card against the software renderer; see
+  [docs/gpu-check.md](docs/gpu-check.md).
 - `python tools\difftest.py build <scratch dir> --game <serial>` runs a game
   without a window in a scratch folder (copies of the exe, ini, profiles and
   memory card) and saves screenshots; with translated code it compares
