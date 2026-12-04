@@ -167,30 +167,35 @@ void bios_vblank_pads(void) {
     memset(&ps, 0, sizeof ps);
     ps.buttons = 0xFFFF;
     host_poll(&ps);
+    PadState p2;
+    int have2 = sio_pad2_poll(&p2);
     /* B0:15's button word holds the pad data with 0 = pressed, the two button
      * bytes swapped (first byte in bits 8-15: Start = bit 11, Up = bit 12,
      * Cross = bit 6, as in PsyQ's PAD* masks), pad 2 in the upper half (none
      * connected: all 1s). libapi's PadRead inverts it. */
     uint32_t sw = ((uint32_t)(ps.buttons & 0xFF) << 8) | (ps.buttons >> 8);
-    pad_old_value = ~sw & 0xFFFF;                      /* 1 = pressed (B0:16's result) */
-    if (pad_old_dest) mem_w32(pad_old_dest, sw | 0xFFFF0000u);
+    uint32_t sw2 = have2 ? (((uint32_t)(p2.buttons & 0xFF) << 8) | (p2.buttons >> 8)) : 0xFFFF;
+    pad_old_value = (~sw & 0xFFFF) | ((~sw2 & 0xFFFF) << 16);   /* 1 = pressed (B0:16's result) */
+    if (pad_old_dest) mem_w32(pad_old_dest, sw | (sw2 << 16));
     if (!pad_started) return;
-    if (pad_buf[0]) {
-        uint32_t b = pad_buf[0];
+    for (int n = 0; n < 2; n++) {
+        const PadState *q = n ? &p2 : &ps;
+        uint32_t b = pad_buf[n];
+        if (!b) continue;
+        if (n && !have2) { mem_w8(b + 0, 0xFF); mem_w8(b + 1, 0x00); continue; }   /* no pad */
         mem_w8(b + 0, 0x00);
-        if (ps.analog && pad_siz[0] >= 8) {
+        if (q->analog && pad_siz[n] >= 8) {
             mem_w8(b + 1, 0x73);
-            mem_w8(b + 2, ps.buttons & 0xFF);
-            mem_w8(b + 3, ps.buttons >> 8);
-            mem_w8(b + 4, ps.rx); mem_w8(b + 5, ps.ry);
-            mem_w8(b + 6, ps.lx); mem_w8(b + 7, ps.ly);
+            mem_w8(b + 2, q->buttons & 0xFF);
+            mem_w8(b + 3, q->buttons >> 8);
+            mem_w8(b + 4, q->rx); mem_w8(b + 5, q->ry);
+            mem_w8(b + 6, q->lx); mem_w8(b + 7, q->ly);
         } else {
             mem_w8(b + 1, 0x41);
-            mem_w8(b + 2, ps.buttons & 0xFF);
-            mem_w8(b + 3, ps.buttons >> 8);
+            mem_w8(b + 2, q->buttons & 0xFF);
+            mem_w8(b + 3, q->buttons >> 8);
         }
     }
-    if (pad_buf[1]) { mem_w8(pad_buf[1] + 0, 0xFF); mem_w8(pad_buf[1] + 1, 0x00); }
 }
 
 /* ------------------------------------------------------------ threads */
@@ -260,9 +265,21 @@ static void change_thread(CPU *c, uint32_t h) {
 
 /* --------------------------------------------------------- memory card */
 #define MC_SIZE 0x20000
-uint8_t g_mc[MC_SIZE];
-#define mc g_mc
-static int mc_loaded;
+/* Two card slots: bu00: / port 00h is slot 1 (saves\<serial>\memcard1.mcd),
+ * bu10: / port 10h slot 2 (memcard2.mcd). Slot 2 holds a card unless
+ * pcx.ini says [memcard] slot2 = 0. A card file is written only when the
+ * game writes to the card. */
+uint8_t g_mc[2][MC_SIZE];
+static int mc_slot;                       /* the card the current call works on */
+#define mc g_mc[mc_slot]
+static int mc_loaded[2];
+
+int mc_present(int slot) {
+    static int slot2 = -1;
+    if (slot2 < 0) slot2 = GetPrivateProfileIntA("memcard", "slot2", 1, host_ini_path()) != 0;
+    return slot == 0 || (slot == 1 && slot2);
+}
+static const char *mc_file(int slot) { return slot ? "memcard2.mcd" : "memcard1.mcd"; }
 
 static void mc_checksum(uint8_t *f) { uint8_t x = 0; for (int i = 0; i < 127; i++) x ^= f[i]; f[127] = x; }
 
@@ -279,17 +296,31 @@ static void mc_format(void) {
     }
     memcpy(mc + 63 * 128, mc, 128);
 }
-void mc_load(void) {
-    if (mc_loaded) return;
-    mc_loaded = 1;
-    FILE *f = fopen(host_save_path("memcard1.mcd"), "rb");
-    if (f && fread(mc, 1, MC_SIZE, f) == MC_SIZE && mc[0] == 'M' && mc[1] == 'C') { fclose(f); return; }
-    if (f) fclose(f);
-    mc_format();
+void mc_load_slot(int slot) {
+    if (mc_loaded[slot]) return;
+    mc_loaded[slot] = 1;
+    int keep = mc_slot;
+    mc_slot = slot;
+    FILE *f = fopen(host_save_path(mc_file(slot)), "rb");
+    if (f && fread(mc, 1, MC_SIZE, f) == MC_SIZE && mc[0] == 'M' && mc[1] == 'C') fclose(f);
+    else { if (f) fclose(f); mc_format(); }
+    mc_slot = keep;
 }
-void mc_save(void) {
-    FILE *f = fopen(host_save_path("memcard1.mcd"), "wb");
-    if (f) { fwrite(mc, 1, MC_SIZE, f); fclose(f); }
+void mc_save_slot(int slot) {
+    FILE *f = fopen(host_save_path(mc_file(slot)), "wb");
+    if (f) { fwrite(g_mc[slot], 1, MC_SIZE, f); fclose(f); }
+}
+static void mc_load(void) { mc_load_slot(mc_slot); }
+static void mc_save(void) { mc_save_slot(mc_slot); }
+
+/* "bu00:" -> slot 0, "bu10:" -> slot 1 (selected for the following calls);
+ * -1 for other devices or an empty slot */
+static int mc_select(const char *path) {
+    int slot = !strncmp(path, "bu00:", 5) ? 0 : !strncmp(path, "bu10:", 5) ? 1 : -1;
+    if (slot < 0 || !mc_present(slot)) return -1;
+    mc_slot = slot;
+    mc_load();
+    return slot;
 }
 static uint8_t *mc_dir(int blk) { return mc + (blk + 1) * 128; }   /* blk 0..14 */
 
@@ -310,7 +341,7 @@ static int wildcard_match(const char *pat, const char *s) {
     return *s == 0;
 }
 
-typedef struct FileH { int used, first_blk, pos, size, mode; } FileH;
+typedef struct FileH { int used, first_blk, pos, size, mode, slot; } FileH;
 static FileH fh[16];
 
 /* Card completion events are delivered on the next vblank, like the real
@@ -348,6 +379,14 @@ static void card_queue(uint32_t spec) {
     if (card_qn == 1) sched_set(EV_CARD, g_cpu.cyc + CARD_DELAY, card_event_fire);
 }
 
+/* _card_info(port): 0004h = card ready, 0100h = no card (timeout) */
+static uint32_t card_info(uint32_t port) {
+    int slot = (port >> 4) & 1;
+    if (!mc_present(slot)) return 0x0100;
+    mc_load_slot(slot);
+    return 0x0004;
+}
+
 static void read_guest_str(uint32_t a, char *out, int n) {
     int i = 0;
     for (; i < n - 1; i++) { out[i] = (char)mem_r8(a + i); if (!out[i]) break; }
@@ -360,8 +399,7 @@ static const char *strip_dev(const char *p) {
 }
 
 static int file_open(CPU *c, const char *path, uint32_t mode) {
-    mc_load();
-    if (strncmp(path, "bu00:", 5) != 0) { LOG("open: unsupported device %s", path); return -1; }
+    if (mc_select(path) < 0) { LOG("open: unsupported device or no card: %s", path); return -1; }
     const char *name = strip_dev(path);
     int b = mc_find(name);
     if (mode & 0x200) {
@@ -388,7 +426,7 @@ static int file_open(CPU *c, const char *path, uint32_t mode) {
     for (int i = 2; i < 16; i++) {
         if (!fh[i].used) {
             uint32_t sz; memcpy(&sz, mc_dir(b) + 4, 4);
-            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode };
+            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot };
             return i;
         }
     }
@@ -399,6 +437,7 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
     if (fd < 2 || fd >= 16 || !fh[fd].used) return -1;
     FileH *h = &fh[fd];
     int done = 0;
+    mc_slot = h->slot;
     while (done < len && h->pos < h->size) {
         int blk = h->first_blk;
         for (int k = h->pos / 8192; k > 0 && blk >= 0; k--) blk = mc_next_block(blk);
@@ -425,8 +464,10 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
 static uint32_t dir_iter_blk;
 static char dir_pattern[64];
 static uint32_t dir_entry_out;
+static int dir_slot;
 
 static uint32_t dir_next(void) {
+    mc_slot = dir_slot;
     for (; dir_iter_blk < 15; dir_iter_blk++) {
         uint8_t *d = mc_dir(dir_iter_blk);
         if (d[0] != 0x51) continue;
@@ -957,8 +998,7 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x51: read_guest_str(A0, path, sizeof path); load_exec(c, path, A1, A2); return 1;   /* LoadExec */
         case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
         case 0xAB: case 0xAC:                                 /* _card_info / _card_async_load_directory */
-            mc_load();
-            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            card_queue(card_info(A0));
             RET(1); return 1;
         case 0xAD: RET(0); return 1;                         /* set_card_auto_format */
         }
@@ -993,9 +1033,8 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x35: RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
         case 0x36: if ((int)A0 >= 2 && (int)A0 < 16) fh[A0].used = 0; RET(A0); return 1;
         case 0x42:
-            mc_load();
             read_guest_str(A0, path, sizeof path);
-            if (strncmp(path, "bu00:", 5) != 0) { RET(0); return 1; }
+            if ((dir_slot = mc_select(path)) < 0) { dir_slot = 0; RET(0); return 1; }
             strncpy(dir_pattern, strip_dev(path), sizeof dir_pattern - 1);
             if (!dir_pattern[0]) strcpy(dir_pattern, "*");
             dir_iter_blk = 0; dir_entry_out = A1;
@@ -1003,8 +1042,8 @@ int bios_call(CPU *c, uint32_t vec) {
             return 1;
         case 0x43: dir_entry_out = A0; RET(dir_next()); return 1;
         case 0x45: {
-            mc_load();
             read_guest_str(A0, path, sizeof path);
+            if (mc_select(path) < 0) { RET(0); return 1; }
             int b = mc_find(strip_dev(path));
             if (b < 0) { RET(0); return 1; }
             while (b >= 0) { uint8_t *d = mc_dir(b); int nx = mc_next_block(b); d[0] = 0xA0 | (d[0] & 0x0F); mc_checksum(d); b = nx; }
@@ -1017,13 +1056,14 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x3F: tty_puts(A0); RET(A0); return 1;                /* std_out_puts */
         case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
         case 0x4D:                                               /* _card_info(port) */
-            mc_load();
-            card_queue(((A0 & 0x10) == 0) ? 0x0004 : 0x0100);
+            card_queue(card_info(A0));
             RET(1); return 1;
         case 0x4E: case 0x4F: {                                  /* _card_write / _card_read */
-            mc_load();
             uint32_t port = A0, sec = A1, buf = A2;
-            if ((port & 0x10) || sec >= 1024) { card_queue((port & 0x10) ? 0x0100 : 0x8000); RET(0); return 1; }
+            int slot = (port >> 4) & 1;
+            if (!mc_present(slot)) { card_queue(0x0100); RET(0); return 1; }   /* no card: timeout */
+            mc_slot = slot; mc_load();
+            if (sec >= 1024) { card_queue(0x8000); RET(0); return 1; }
             uint8_t *p = mc + sec * 128;
             for (int i = 0; i < 128; i++) {
                 if (fn == 0x4E) p[i] = (uint8_t)mem_r8(buf + i);
@@ -1037,7 +1077,10 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x50: RET(1); return 1;                             /* _new_card */
         case 0x5C: RET(1); return 1;                             /* _card_status */
         case 0x5D: RET(1); return 1;                             /* _card_wait */
-        case 0x41: mc_load(); mc_format(); mc_save(); RET(1); return 1; /* format */
+        case 0x41:                                               /* format(dev) */
+            read_guest_str(A0, path, sizeof path);
+            if (mc_select(path) < 0) { RET(0); return 1; }
+            mc_format(); mc_save(); RET(1); return 1;
         case 0x56: RET(0x00000674); return 1;   /* GetC0Table */
         case 0x57: RET(0x00000874); return 1;   /* GetB0Table */
         }

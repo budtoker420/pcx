@@ -1,10 +1,14 @@
 /* SIO0: controller and memory card port, emulated at the byte-protocol level
  * (DualShock including config mode, and memory card sector read/write). */
 #include "psx.h"
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <xinput.h>
 
-extern uint8_t g_mc[0x20000];
-void mc_load(void);
-void mc_save(void);
+extern uint8_t g_mc[2][0x20000];
+void mc_load_slot(int slot);
+void mc_save_slot(int slot);
+int mc_present(int slot);
 
 static uint16_t mode, ctrl, baud = 0x88;
 static uint8_t rx_byte;
@@ -13,25 +17,100 @@ static uint64_t rx_ready_at;
 static int irq_flag;
 static int ack_level;
 
-/* device state */
+/* ------------------------------------------------------------ XInput */
+/* Port 1's pad comes from the host (keyboard and XInput controller 1,
+ * main.c:host_poll); port 2's pad is XInput controller 2, when connected.
+ * DualShock rumble goes to the same controllers. */
+typedef DWORD(WINAPI *XGetFn)(DWORD, XINPUT_STATE *);
+typedef DWORD(WINAPI *XSetFn)(DWORD, XINPUT_VIBRATION *);
+static XGetFn xget;
+static XSetFn xset;
+static void xinput_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    HMODULE m = LoadLibraryA("xinput1_4.dll");
+    if (!m) m = LoadLibraryA("xinput9_1_0.dll");
+    if (!m) return;
+    xget = (XGetFn)GetProcAddress(m, "XInputGetState");
+    xset = (XSetFn)GetProcAddress(m, "XInputSetState");
+}
+
+/* pad 2 (XInput user 1): 1 if connected. A missing controller is asked
+ * again only every 50 polls (the query is slow for empty slots). */
+int sio_pad2_poll(PadState *p) {
+    static int retry;
+    static const struct { WORD x; int bit; } map[] = {
+        { XINPUT_GAMEPAD_BACK, 0 }, { XINPUT_GAMEPAD_LEFT_THUMB, 1 }, { XINPUT_GAMEPAD_RIGHT_THUMB, 2 },
+        { XINPUT_GAMEPAD_START, 3 }, { XINPUT_GAMEPAD_DPAD_UP, 4 }, { XINPUT_GAMEPAD_DPAD_RIGHT, 5 },
+        { XINPUT_GAMEPAD_DPAD_DOWN, 6 }, { XINPUT_GAMEPAD_DPAD_LEFT, 7 }, { XINPUT_GAMEPAD_LEFT_SHOULDER, 10 },
+        { XINPUT_GAMEPAD_RIGHT_SHOULDER, 11 }, { XINPUT_GAMEPAD_Y, 12 }, { XINPUT_GAMEPAD_B, 13 },
+        { XINPUT_GAMEPAD_A, 14 }, { XINPUT_GAMEPAD_X, 15 },
+    };
+    XINPUT_STATE st;
+    xinput_init();
+    if (!xget || retry > 0) { if (retry > 0) retry--; return 0; }
+    if (xget(1, &st) != ERROR_SUCCESS) { retry = 50; return 0; }
+    uint16_t pressed = 0;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (st.Gamepad.wButtons & map[i].x) pressed |= 1u << map[i].bit;
+    if (st.Gamepad.bLeftTrigger > 64) pressed |= 1u << 8;
+    if (st.Gamepad.bRightTrigger > 64) pressed |= 1u << 9;
+    p->buttons = (uint16_t)~pressed;
+    #define AX(v, inv) (uint8_t)((((v) / 256 + 128) ^ ((inv) ? 0xFF : 0)) & 0xFF)
+    p->lx = AX(st.Gamepad.sThumbLX, 0); p->ly = AX(st.Gamepad.sThumbLY, 1);
+    p->rx = AX(st.Gamepad.sThumbRX, 0); p->ry = AX(st.Gamepad.sThumbRY, 1);
+    #undef AX
+    p->analog = 1;
+    return 1;
+}
+
+/* ------------------------------------------------------- pad devices */
 enum { DEV_NONE, DEV_PAD, DEV_CARD, DEV_DONE };
-static int dev, step;
-static int pad_config, pad_analog = 1, pad_analog_locked;
+static int dev, step, port;
+typedef struct Pad {
+    int config, analog, analog_locked;
+    uint8_t vib_map[6];              /* 4Dh: 00h = small motor (bit 0), 01h = large motor, FFh = none */
+    uint8_t small, large;            /* motor values from the last poll */
+    int rumble_on;                   /* last values sent to the host */
+} Pad;
+static Pad pads[2] = { { 0, 1, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } }, { 0, 1, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } } };
+static Pad *pp = &pads[0];
 static uint8_t pad_cmd, pad_resp[20];
 static int pad_len;
-static uint8_t mc_flag = 0x08;
+static uint8_t mc_flag[2] = { 0x08, 0x08 };
 static uint8_t mc_cmd, mc_msb, mc_lsb, mc_chk, mc_buf[128];
-static uint8_t vib_map[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
+static void rumble_update(int n) {
+    Pad *q = &pads[n];
+    int want = q->small || q->large;
+    if (!want && !q->rumble_on) return;
+    xinput_init();
+    if (!xset) return;
+    XINPUT_VIBRATION v;
+    v.wLeftMotorSpeed = (WORD)(q->large * 257);      /* low-frequency (large) motor */
+    v.wRightMotorSpeed = q->small ? 0xFFFF : 0;      /* high-frequency (small) motor */
+    xset((DWORD)n, &v);
+    q->rumble_on = want;
+}
+static void rumble_stop(void) { for (int n = 0; n < 2; n++) { pads[n].small = pads[n].large = 0; rumble_update(n); } }
 
 static void build_poll(const PadState *ps) {
-    int analog = pad_analog && ps->analog;
+    int analog = pp->analog && ps->analog;
     pad_resp[0] = 0xFF;
-    pad_resp[1] = pad_config ? 0xF3 : (analog ? 0x73 : 0x41);
+    pad_resp[1] = pp->config ? 0xF3 : (analog ? 0x73 : 0x41);
     pad_resp[2] = 0x5A;
     pad_resp[3] = ps->buttons & 0xFF;
     pad_resp[4] = ps->buttons >> 8;
     pad_resp[5] = ps->rx; pad_resp[6] = ps->ry; pad_resp[7] = ps->lx; pad_resp[8] = ps->ly;
-    pad_len = (analog || pad_config) ? 9 : 5;
+    pad_len = (analog || pp->config) ? 9 : 5;
+}
+
+/* pad on the selected port: 0 if none is connected */
+static int pad_poll(PadState *ps) {
+    memset(ps, 0, sizeof *ps);
+    ps->buttons = 0xFFFF;
+    if (port == 0) { host_poll(ps); return 1; }
+    return sio_pad2_poll(ps);
 }
 
 /* returns response byte; *ack = device acknowledges (more bytes follow) */
@@ -39,23 +118,23 @@ static uint8_t pad_xfer(uint8_t tx, int *ack) {
     static PadState ps;
     uint8_t r = 0xFF;
     if (step == 0) {
-        memset(&ps, 0, sizeof ps);
-        ps.buttons = 0xFFFF;
-        host_poll(&ps);
+        pad_poll(&ps);
         if (!ps.analog) { ps.lx = ps.ly = ps.rx = ps.ry = 0x80; }
         build_poll(&ps);
         r = 0xFF;
     } else if (step == 1) {
         pad_cmd = tx;
-        if (pad_config) {
+        if (pp->config) {
             static const uint8_t cfg[8] = { 0xFF, 0xF3, 0x5A, 0, 0, 0, 0, 0 };
             memcpy(pad_resp, cfg, 8);
             pad_len = 9;
+            /* 40h, 41h, 4Fh (DualShock 2 only) and 49h-4Bh, 4Eh are unused on
+             * the DualShock: they answer with zeros */
             switch (tx) {
             case 0x42: build_poll(&ps); pad_resp[1] = 0xF3; pad_len = 9; break;
-            case 0x45: { uint8_t d[6] = { 0x03, 0x02, (uint8_t)(pad_analog ? 1 : 0), 0x02, 0x01, 0x00 }; memcpy(pad_resp + 3, d, 6); break; }
+            case 0x45: { uint8_t d[6] = { 0x03, 0x02, (uint8_t)(pp->analog ? 1 : 0), 0x02, 0x01, 0x00 }; memcpy(pad_resp + 3, d, 6); break; }
             case 0x47: { uint8_t d[6] = { 0x00, 0x00, 0x02, 0x00, 0x01, 0x00 }; memcpy(pad_resp + 3, d, 6); break; }
-            case 0x4D: memcpy(pad_resp + 3, vib_map, 6); break;
+            case 0x4D: memcpy(pad_resp + 3, pp->vib_map, 6); break;
             }
         } else if (tx != 0x42 && tx != 0x43) {
             *ack = 0;
@@ -63,25 +142,30 @@ static uint8_t pad_xfer(uint8_t tx, int *ack) {
         }
         r = pad_resp[1];
     } else {
-        if (step == 3 && pad_cmd == 0x43) {
-            /* enter/exit config mode takes effect after the transaction */
-        }
-        if (pad_config || pad_cmd == 0x43) {
+        if (pp->config || pad_cmd == 0x43) {
             switch (pad_cmd) {
-            case 0x43: if (step == 3) pad_config = tx == 1 ? 2 : (pad_config ? -1 : 0); break;
-            case 0x44: if (step == 3 && !pad_analog_locked) pad_analog = tx & 1; if (step == 4) pad_analog_locked = (tx == 3); break;
+            case 0x43: if (step == 3) pp->config = tx == 1 ? 2 : (pp->config ? -1 : 0); break;
+            case 0x44: if (step == 3 && !pp->analog_locked) pp->analog = tx & 1; if (step == 4) pp->analog_locked = (tx == 3); break;
             case 0x46: if (step == 3) { uint8_t d[6] = { 0, 0, 1, 2, 0, 0x0A }; if (tx == 1) { d[3] = 1; d[4] = 1; d[5] = 0x14; } memcpy(pad_resp + 3, d, 6); } break;
+            case 0x48: if (step == 3) pad_resp[7] = tx <= 1 ? 0x01 : 0x00; break;
             case 0x4C: if (step == 3) { uint8_t d[6] = { 0, 0, 0, (uint8_t)(tx ? 7 : 4), 0, 0 }; memcpy(pad_resp + 3, d, 6); } break;
-            case 0x4D: if (step >= 3 && step <= 8) vib_map[step - 3] = tx; break;
+            case 0x4D: if (step >= 3 && step <= 8) pp->vib_map[step - 3] = tx; break;
             }
+        }
+        if (pad_cmd == 0x42 && step >= 3 && step <= 8) {   /* motor bytes, as mapped by 4Dh */
+            if (step == 3) pp->small = pp->large = 0;
+            uint8_t m = pp->vib_map[step - 3];
+            if (m == 0x00) pp->small = tx & 1;
+            else if (m == 0x01) pp->large = tx;
         }
         r = step < pad_len ? pad_resp[step] : 0xFF;
     }
     step++;
     *ack = step < pad_len;
     if (!*ack) {
-        if (pad_config == 2) pad_config = 1;
-        else if (pad_config == -1) pad_config = 0;
+        if (pp->config == 2) pp->config = 1;
+        else if (pp->config == -1) pp->config = 0;
+        if (pad_cmd == 0x42) rumble_update(port);
     }
     return r;
 }
@@ -89,8 +173,9 @@ static uint8_t pad_xfer(uint8_t tx, int *ack) {
 static uint8_t card_xfer(uint8_t tx, int *ack) {
     uint8_t r = 0xFF;
     *ack = 1;
-    if (step == 0) { mc_load(); r = 0xFF; }
-    else if (step == 1) { mc_cmd = tx; r = mc_flag; if (tx != 0x52 && tx != 0x57 && tx != 0x53) *ack = 0; }
+    uint8_t *card = g_mc[port];
+    if (step == 0) { mc_load_slot(port); r = 0xFF; }
+    else if (step == 1) { mc_cmd = tx; r = mc_flag[port]; if (tx != 0x52 && tx != 0x57 && tx != 0x53) *ack = 0; }
     else if (mc_cmd == 0x52) {                     /* read sector */
         switch (step) {
         case 2: r = 0x5A; break;
@@ -103,7 +188,7 @@ static uint8_t card_xfer(uint8_t tx, int *ack) {
         case 9: {
             r = mc_lsb;
             uint32_t sec = ((uint32_t)mc_msb << 8) | mc_lsb;
-            if (sec < 1024) memcpy(mc_buf, g_mc + sec * 128, 128); else memset(mc_buf, 0xFF, 128);
+            if (sec < 1024) memcpy(mc_buf, card + sec * 128, 128); else memset(mc_buf, 0xFF, 128);
             mc_chk = mc_msb ^ mc_lsb;
             for (int i = 0; i < 128; i++) mc_chk ^= mc_buf[i];
             break;
@@ -129,7 +214,7 @@ static uint8_t card_xfer(uint8_t tx, int *ack) {
                 uint32_t sec = ((uint32_t)mc_msb << 8) | mc_lsb;
                 if (sec >= 1024) r = 0xFF;
                 else if (mc_chk) r = 0x4E;
-                else { memcpy(g_mc + sec * 128, mc_buf, 128); mc_save(); mc_flag &= ~0x08; r = 0x47; }
+                else { memcpy(card + sec * 128, mc_buf, 128); mc_save_slot(port); mc_flag[port] &= ~0x08; r = 0x47; }
                 *ack = 0;
             }
         }
@@ -160,12 +245,14 @@ static void sio_ack_event(uint64_t when) {
 static void transfer(uint8_t tx) {
     int ack = 0;
     uint8_t r = 0xFF;
-    int port = (ctrl >> 13) & 1;
     if (ctrl & 2) {
         if (dev == DEV_NONE) {
+            PadState probe;
             step = 0;
-            if (port == 0 && tx == 0x01) dev = DEV_PAD;
-            else if (port == 0 && tx == 0x81) dev = DEV_CARD;
+            port = (ctrl >> 13) & 1;
+            pp = &pads[port];
+            if (tx == 0x01 && (port == 0 || pad_poll(&probe))) dev = DEV_PAD;
+            else if (tx == 0x81 && mc_present(port)) dev = DEV_CARD;
             else dev = DEV_DONE;
         }
         if (dev == DEV_PAD) r = pad_xfer(tx, &ack);
@@ -217,6 +304,7 @@ uint32_t sio_read_(uint32_t r, int size) {
 }
 
 void sio_write(uint32_t r, uint32_t v, int size) {
+    { static int once; if (!once) { once = 1; atexit(rumble_stop); } }
     LOGN(4, "  SIO wr %02X = %04X  cyc=%llu", r, v, (unsigned long long)g_cpu.cyc);
     switch (r) {
     case 0x40: transfer((uint8_t)v); break;
@@ -226,7 +314,7 @@ void sio_write(uint32_t r, uint32_t v, int size) {
         ctrl = (uint16_t)v;
         if (v & 0x10) irq_flag = 0;
         if (v & 0x40) { ctrl = 0; mode = 0; rx_full = 0; irq_flag = 0; dev = DEV_NONE; step = 0; }
-        if (!(ctrl & 2) || ((old ^ ctrl) & 0x2000)) { dev = DEV_NONE; step = 0; if (pad_config == 2) pad_config = 1; }
+        if (!(ctrl & 2) || ((old ^ ctrl) & 0x2000)) { dev = DEV_NONE; step = 0; if (pp->config == 2) pp->config = 1; }
         break;
     }
     case 0x4E: baud = (uint16_t)v; break;

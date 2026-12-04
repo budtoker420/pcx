@@ -25,7 +25,7 @@ Snapshot: written against the runtime as of December 2026.
 
 | Fn | Spec summary | Status | Where |
 |---|---|---|---|
-| A(00h)-A(04h) | open/lseek/read/write/close (same as B(32h)-B(36h)) | partial (only `bu00:`; `cdrom:` and `bu10:` fail) | bios.c:bios_more -> bios_call B32-B36 |
+| A(00h)-A(04h) | open/lseek/read/write/close (same as B(32h)-B(36h)) | partial (`bu00:` and `bu10:`; `cdrom:` fails) | bios.c:bios_more -> bios_call B32-B36 |
 | A(05h) | ioctl(fd,cmd,arg) | partial (returns 0) | bios.c:bios_more |
 | A(06h) | exit(code) | implemented (fatal, ends the program) | bios.c:bios_more |
 | A(07h) | isatty(fd) | missing | - |
@@ -104,7 +104,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(A5h) | CdReadSector(count,sector,buf) | missing | - |
 | A(A6h) | CdGetStatus | missing | - |
 | A(A7h)-A(AAh), A(AEh) | bufs_cb_0..4 (card callbacks) | missing | - |
-| A(ABh) | _card_info(port) | implemented (event on the next tick; port 2 = timeout) | bios.c:bios_call |
+| A(ABh) | _card_info(port) | implemented (event shortly after; both slots, timeout if slot 2 is turned off) | bios.c:card_info |
 | A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_call |
 | A(ADh) | _card_auto(flag) | partial (ignored) | bios.c:bios_call |
 | A(AFh) | card_write_test | missing | - |
@@ -132,7 +132,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(0Fh) | CloseTh | implemented | bios.c:bios_more |
 | B(10h) | ChangeTh | partial (fatal inside an IRQ handler) | bios.c:change_thread |
 | B(11h), B(24h)-B(29h), B(2Ch)-B(31h) | jump to 0 | missing (fatal) | - |
-| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | partial (port 1 only; port 2 reported absent) | bios.c:bios_call |
+| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | implemented (port 2 = XInput controller 2 when connected, else absent) | bios.c:bios_call, bios_vblank_pads |
 | B(13h)/B(14h) | StartPAD2 / StopPAD2 | implemented | bios.c:bios_call |
 | B(15h) | PAD_init2(type,dest) | implemented | bios.c:bios_call |
 | B(16h) | PAD_dr | implemented | bios.c:bios_more |
@@ -141,22 +141,22 @@ Snapshot: written against the runtime as of December 2026.
 | B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_call / bios_irq |
 | B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(20h) | UnDeliverEvent | implemented | bios.c:bios_more |
-| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` only; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
+| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
 | B(37h) | ioctl | partial (returns 0) | bios.c:bios_more |
 | B(38h) | exit | implemented (fatal) | bios.c:bios_more |
 | B(39h) | isatty | missing | - |
 | B(3Ah)/B(3Bh) | getc / putc | partial | bios.c:bios_more |
 | B(3Ch)-B(3Fh) | getchar, putchar, gets, puts | partial (log only) | bios.c:bios_call |
 | B(40h) | cd(name) | partial (returns 1) | bios.c:bios_more |
-| B(41h) | format(dev) | partial (formats slot 1 whatever the device) | bios.c:bios_call |
-| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` only) | bios.c:dir_next |
+| B(41h) | format(dev) | implemented (`bu00:` / `bu10:`) | bios.c:bios_call |
+| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` and `bu10:`) | bios.c:dir_next |
 | B(44h) | rename | missing (returns failure) | bios.c:bios_more |
 | B(45h) | erase | implemented | bios.c:bios_call |
 | B(46h) | undelete | missing (returns failure) | bios.c:bios_more |
 | B(47h)-B(49h) | AddDrv, DelDrv, PrintInstalledDevices | partial (stubs) | bios.c:bios_more |
 | B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_call |
 | B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_call |
-| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (slot 1; completion event later) | bios.c:bios_call |
+| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; completion event later) | bios.c:bios_call |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_call |
 | B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | partial by design (returns -1, "not available": PCX does not ship Sony's font or ROM data, see [LEGAL.md](LEGAL.md)) | bios.c:bios_more |
 | B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
@@ -523,22 +523,22 @@ Snapshot: written against the runtime as of December 2026.
 |---|---|---|---|
 | JOY_DATA / STAT / MODE / CTRL / BAUD | | implemented | sio.c:sio_read/sio_write |
 | /ACK pulse and IRQ7 timing | | implemented | sio.c:sio_ack_event |
-| Port select (CTRL bit 13) | | partial (port 2 has no device) | sio.c:transfer |
+| Port select (CTRL bit 13) | | implemented (port 2: XInput controller 2 if connected, and the slot 2 card) | sio.c:transfer |
 | Digital pad (ID 41h), 42h read | | implemented | sio.c:pad_xfer |
 | Analog / DualShock (ID 73h) | | implemented | sio.c:build_poll |
 | 43h config mode enter/exit (ID F3h) | | implemented | sio.c:pad_xfer |
 | 44h set analog mode + lock | | implemented | sio.c:pad_xfer |
 | 45h get status | | implemented | sio.c:pad_xfer |
 | 46h/47h/4Ch constant tables | | implemented | sio.c:pad_xfer |
-| 4Dh rumble mapping | | implemented (stored) | sio.c:pad_xfer |
-| Rumble motor output to the host | | missing | - |
-| 40h, 41h, 48h, 49h-4Bh, 4Eh, 4Fh (button mask/pressure) | | missing | - |
+| 4Dh rumble mapping | | implemented (per port) | sio.c:pad_xfer |
+| Rumble motor output to the host | | implemented (42h motor bytes as mapped by 4Dh -> XInputSetState: large motor to the low-frequency motor, small to the high-frequency one) | sio.c:rumble_update |
+| 40h, 41h, 48h, 49h-4Bh, 4Eh, 4Fh (button mask/pressure) | | implemented as a DualShock (SCPH-1200): 48h answers 01h for index 0-1; 40h/41h/4Fh are DualShock 2 commands and, like 49h-4Bh/4Eh, answer zeros (no pressure-sensitive mode) | sio.c:pad_xfer |
 | Mouse, NeGcon, GunCon, Justifier, multitap | | missing | - |
 | Card 52h read sector (ack, checksum, 47h end) | | implemented | sio.c:card_xfer |
 | Card 57h write sector (checksum error 4Eh, bad sector FFh) | | implemented | sio.c:card_xfer |
 | Card 53h get ID | | implemented | sio.c:card_xfer |
 | Card FLAG byte (bit 3 new card cleared on write) | | implemented | sio.c:card_xfer |
-| Slot 2 memory card | | missing | - |
+| Slot 2 memory card | | implemented (`saves\<serial>\memcard2.mcd`; `[memcard] slot2 = 0` in pcx.ini removes it) | sio.c:card_xfer, bios.c:mc_select |
 | Card filesystem (directory frames, MC header, checksums) | | implemented | bios.c:mc_format and friends |
 
 ## 11. SIO1
@@ -611,10 +611,10 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     pick the wrong GPU revision.
 16. **(C) E1 texture-disable and draw-to-display bits.** Interlaced 480i games
     that skip drawing to the displayed field show combing or flicker.
-17. **(D) Memory card slot 2 and controller port 2.** Two-player games and
-    "copy between cards" screens see nothing in slot 2.
-18. **(D) DualShock commands 40h/41h/48h/4Fh and rumble output.** Some games
-    query these during pad detection. Rumble is never felt.
+17. ~~**(D) Memory card slot 2 and controller port 2.**~~ Done (port 2 is the
+    second XInput controller).
+18. ~~**(D) DualShock commands 40h/41h/48h/4Fh and rumble output.**~~ Done as
+    a DualShock 1 (no DualShock 2 pressure mode); rumble goes to XInput.
 19. ~~**(D) syscall 03h/04h+ and BREAK events.**~~ Done; a BREAK delivers its
     event and continues rather than stopping in SystemError.
 20. **(E) XA resampling and ADPCM mute.** Linear resampling instead of the

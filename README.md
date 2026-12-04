@@ -77,7 +77,8 @@ game starts directly. `pcx.exe <disc.cue>` or
 | Q / E | L1 / R1 |
 | 1 / 3 | L2 / R2 |
 
-Xbox-compatible controllers work automatically, including analog sticks.
+Xbox-compatible controllers work automatically, including analog sticks and
+rumble. A second controller is player 2 (controller port 2).
 
 - **F11** (or Alt+Enter): fullscreen
 - **F8**: internal resolution 1x / 2x / 4x / 8x (8x with the hardware renderer)
@@ -101,6 +102,9 @@ is recreated and the game continues.
 Saves are kept **per title** in `saves\<serial>\memcard1.mcd` next to the
 exe, standard 128 KB memory card images that emulators can also read. Logs and
 screenshots go to `logs\<serial>\`.
+Slot 2 holds a second card, `saves\<serial>\memcard2.mcd`, written only
+when a game saves to it; `[memcard] slot2 = 0` in `pcx.ini` leaves slot 2
+empty.
 
 ## Profiles (optional)
 

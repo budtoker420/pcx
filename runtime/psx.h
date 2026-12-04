@@ -112,6 +112,7 @@ void mdec_write(uint32_t reg, uint32_t v);
 
 /* host platform (main.c) */
 typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; } PadState;
+int sio_pad2_poll(PadState *p);           /* controller port 2 (XInput controller 2): 1 if connected */
 void host_poll(PadState *p0);
 void host_present(void);
 void host_audio_push(const int16_t *stereo, int frames);
