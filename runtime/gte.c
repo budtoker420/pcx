@@ -1,4 +1,10 @@
-/* Geometry Transformation Engine (cop2), bit-accurate implementation. */
+/* Geometry Transformation Engine (cop2), bit-accurate implementation.
+ *
+ * No command timing: the GTE takes 5 (SQR, AVSZ3, GPF, GPL) to 44 (NCDT)
+ * cycles, and the CPU waits only when it reads a GTE register or starts a
+ * new command before that. The CPU model (cpu.c) charges a flat average
+ * cost per instruction (g_cpi) and counts no per-instruction cycles, so a
+ * stall here would have nothing to be measured against. */
 #include "psx.h"
 
 static uint32_t D[32];   /* data registers  */
@@ -106,7 +112,11 @@ static uint32_t gte_divide(uint32_t h, uint32_t z) {
     return q > 0x1FFFF ? 0x1FFFF : (uint32_t)q;
 }
 
-static void rtp(int v, int sf, int lm, int last) {
+/* RTPS, and each of the three vectors of RTPT: psx-spx lists the depth cue
+ * (MAC0 = n*DQA + DQB, IR0) as part of every perspective transform, so in
+ * RTPT the first two vectors can also set FLAG bits 16/15 and 12; MAC0 and
+ * IR0 end up holding the last vector's values. */
+static void rtp(int v, int sf, int lm) {
     int sh = sf ? 12 : 0;
     int64_t tx = (int64_t)(int32_t)C[5] << 12, ty = (int64_t)(int32_t)C[6] << 12, tz = (int64_t)(int32_t)C[7] << 12;
     int64_t m1 = mac_chk(1, mac_chk(1, mac_chk(1, tx + mat(0, 0, 0) * VX(v)) + mat(0, 0, 1) * VY(v)) + mat(0, 0, 2) * VZ(v));
@@ -135,17 +145,13 @@ static void rtp(int v, int sf, int lm, int last) {
     mac0_chk(sx); mac0_chk(sy);
     D[12] = D[13]; D[13] = D[14];
     D[14] = ((uint32_t)sat_xy(sx >> 16, 14) & 0xFFFF) | ((uint32_t)sat_xy(sy >> 16, 13) << 16);
-    if (last) {
-        int64_t dq = (int64_t)n * S16L(C[27]) + (int32_t)C[28];
-        mac0_chk(dq);
-        MAC0 = (int32_t)dq;
-        int64_t ir0 = dq >> 12;
-        if (ir0 < 0) { FLAG |= 1u << 12; ir0 = 0; }
-        if (ir0 > 0x1000) { FLAG |= 1u << 12; ir0 = 0x1000; }
-        IR0 = (int32_t)ir0;
-    } else {
-        MAC0 = (int32_t)sx;
-    }
+    int64_t dq = (int64_t)n * S16L(C[27]) + (int32_t)C[28];
+    mac0_chk(dq);
+    MAC0 = (int32_t)dq;
+    int64_t ir0 = dq >> 12;
+    if (ir0 < 0) { FLAG |= 1u << 12; ir0 = 0; }
+    if (ir0 > 0x1000) { FLAG |= 1u << 12; ir0 = 0x1000; }
+    IR0 = (int32_t)ir0;
 }
 
 /* Matrix * vector + translation, the core of MVMVA and lighting. */
@@ -228,8 +234,8 @@ void gte_command(uint32_t op) {
     int sh = sf ? 12 : 0;
     FLAG = 0;
     switch (op & 0x3F) {
-    case 0x01: rtp(0, sf, lm, 1); break;
-    case 0x30: rtp(0, sf, lm, 0); rtp(1, sf, lm, 0); rtp(2, sf, lm, 1); break;
+    case 0x01: rtp(0, sf, lm); break;
+    case 0x30: rtp(0, sf, lm); rtp(1, sf, lm); rtp(2, sf, lm); break;
     case 0x06: {
         int32_t x0 = S16L(D[12]), y0 = S16H(D[12]), x1 = S16L(D[13]), y1 = S16H(D[13]), x2 = S16L(D[14]), y2 = S16H(D[14]);
         int64_t v = (int64_t)x0 * y1 + (int64_t)x1 * y2 + (int64_t)x2 * y0 - (int64_t)x0 * y2 - (int64_t)x1 * y0 - (int64_t)x2 * y1;

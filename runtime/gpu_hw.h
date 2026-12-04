@@ -45,8 +45,10 @@ void hw_set_scale(int scale);
 int  hw_scale(void);
 void hw_tris(const HwVert *v, int n, const HwPrim *p);   /* n = 3 * triangles */
 void hw_fill(int x, int y, int w, int h, uint16_t col);
-void hw_copy(int sx, int sy, int dx, int dy, int w, int h);
-void hw_upload(int x, int y, int w, int h, int mask_set);  /* from g_vram */
+/* VRAM copy and CPU upload honour GP0(E6h): mask_set forces bit 15 on the
+ * written pixels, mask_check leaves pixels whose bit 15 is set */
+void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check);
+void hw_upload(int x, int y, int w, int h, int mask_set, int mask_check);  /* from g_vram */
 void hw_readback(int x, int y, int w, int h);              /* into g_vram */
 void hw_present(int x, int y, int w, int h, int depth24, int enabled, double aspect);
 void hw_capture(uint32_t *out, int *w, int *h);            /* last presented image */

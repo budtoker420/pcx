@@ -61,7 +61,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\embed_hlsl.ps1 runtime
 set "SHADER_DEF="
 where fxc >nul 2>nul && (
   for %%s in (vs_prim vs_full) do fxc /nologo /O3 /T vs_5_0 /E %%s /Vn g_%%s /Fh obj\shaders\%%s.h runtime\gpu_d3d11.hlsl >nul || goto :err
-  for %%s in (ps_prim ps_upload ps_readback ps_display ps_blit ps_fill) do fxc /nologo /O3 /T ps_5_0 /E %%s /Vn g_%%s /Fh obj\shaders\%%s.h runtime\gpu_d3d11.hlsl >nul || goto :err
+  for %%s in (ps_prim ps_upload ps_copy ps_readback ps_display ps_blit ps_fill) do fxc /nologo /O3 /T ps_5_0 /E %%s /Vn g_%%s /Fh obj\shaders\%%s.h runtime\gpu_d3d11.hlsl >nul || goto :err
   set "SHADER_DEF=/DPCX_FXC_SHADERS"
   echo shaders: precompiled with fxc
 ) || echo note: fxc not found, shaders will be compiled at run time

@@ -9,13 +9,24 @@ uint16_t g_vram[512 * 1024];
 #define VRAM(x, y) g_vram[(((y) & 511) << 10) | ((x) & 1023)]
 
 /* draw state */
-static int tp_x, tp_y, semi_mode, tex_depth, dither, draw_to_disp, tex_disable;
+static int tp_x, tp_y, semi_mode, tex_depth, dither, draw_to_disp, tex_y2;
 static int rect_flip_x, rect_flip_y;
 static int tw_mask_x, tw_mask_y, tw_off_x, tw_off_y;
 static int da_x1, da_y1, da_x2, da_y2;
 static int off_x, off_y;
 static int mask_set, mask_check;
 static uint32_t e1_raw;
+/* GP0(E2h)-(E5h) parameters as written, for GP1(10h): a v2 GPU returns 20
+ * bits of texture window and drawing area and 22 bits of offset */
+static uint32_t e2_raw, e3_raw, e4_raw, e5_raw;
+/* GP1(09h) bit 0: allow texture page Y base 2 (E1h bit 11, 2 MB VRAM) */
+static int vram2mb;
+/* E1h bit 11 selects texture page Y base 2, the second megabyte of VRAM on
+ * 2 MB units. What a retail (1 MB) console draws when GP1(09h) allows it is
+ * not documented (older notes call it "texture disable"), so PCX gives the
+ * bit no drawing effect: dropping primitives on a guess could make a game's
+ * textures vanish. The bit is still stored and reported in GPUSTAT. */
+static int tex_absent(int y2) { (void)y2; (void)vram2mb; return 0; }
 
 /* display state */
 static int disp_x, disp_y, h_range1 = 0x260, h_range2 = 0xC60, v_range1 = 0x10, v_range2 = 0x100;
@@ -517,13 +528,14 @@ static void cmd_polygon(void) {
                 pa.smode = (tp >> 5) & 3; pa.depth = (tp >> 7) & 3;
                 /* polygon tpage also updates the global draw mode */
                 tp_x = pa.tpx; tp_y = pa.tpy; semi_mode = pa.smode; tex_depth = pa.depth;
-                tex_disable = (tp >> 11) & 1;
+                tex_y2 = (tp >> 11) & 1;
             }
         } else {
             v[k].u = v[k].v = 0;
         }
     }
     if (pa.depth == 3) pa.depth = 2;
+    if (textured && tex_absent(tex_y2)) return;
     if (raw && textured) { for (int k = 0; k < nv; k++) v[k].r = v[k].g = v[k].b = 128; }
     {   /* PSX_TRACE_SPIKES=1: log polygons with a very long edge (debugging) */
         static int on = -1, n;
@@ -547,52 +559,69 @@ static void cmd_polygon(void) {
 }
 
 /* --------------------------------------------------------------- lines */
-static void hw_line(Vtx a, Vtx b, int shaded, int semi) {
-    /* one pixel wide quad along the major axis, covering both end points */
-    if (!shaded) { b.r = a.r; b.g = a.g; b.b = a.b; }
-    uint32_t misc = hw_misc(0, 0, dither && shaded, semi, semi_mode);
-    HwPrim p = hw_prim(0, semi, semi_mode, 0, 0, 0, 0, 0);
-    int dx = b.x - a.x, dy = b.y - a.y;
-    HwVert q[6];
-    if (abs(dx) >= abs(dy)) {
-        if (dx < 0) { Vtx t = a; a = b; b = t; }
-        float x0 = (float)a.x, x1 = (float)b.x + 1;
-        q[0] = hw_vert(x0, (float)a.y, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[1] = hw_vert(x1, (float)b.y, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[2] = hw_vert(x0, (float)a.y + 1, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[3] = q[1];
-        q[4] = hw_vert(x1, (float)b.y + 1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[5] = q[2];
-    } else {
-        if (dy < 0) { Vtx t = a; a = b; b = t; }
-        float y0 = (float)a.y, y1 = (float)b.y + 1;
-        q[0] = hw_vert((float)a.x, y0, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[1] = hw_vert((float)a.x + 1, y0, a.r, a.g, a.b, 0, 0, 0, misc);
-        q[2] = hw_vert((float)b.x, y1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[3] = q[1];
-        q[4] = hw_vert((float)b.x + 1, y1, b.r, b.g, b.b, 0, 0, 0, misc);
-        q[5] = q[2];
+/* Pixel i (0..steps) of a line: both end points are drawn; colour of the
+ * first vertex if the vertices coincide (psx-spx). Shared by both renderers
+ * so they draw the same pixels in the same colours. */
+static void line_pixel(const Vtx *a, const Vtx *b, int shaded, int steps, int i, int *x, int *y, int *r, int *g, int *bl) {
+    int dx = b->x - a->x, dy = b->y - a->y;
+    *x = steps ? a->x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a->x;
+    *y = steps ? a->y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a->y;
+    *r = a->r; *g = a->g; *bl = a->b;
+    if (shaded && steps) {
+        *r = a->r + (b->r - a->r) * i / steps;
+        *g = a->g + (b->g - a->g) * i / steps;
+        *bl = a->b + (b->b - a->b) * i / steps;
     }
-    hw_tris(q, 6, &p);
-    hw_clock((abs(dx) > abs(dy) ? abs(dx) : abs(dy)) + 1, 0, semi);
 }
 
+/* Hardware renderer: the line's pixels as flat-coloured runs (a run grows
+ * along a row or a column while the colour stays the same), so every pixel
+ * and colour is exact on any GPU; dithering is applied per pixel by the
+ * shader exactly as shade() does. */
+static void hw_line(Vtx a, Vtx b, int shaded, int semi, int steps) {
+    static HwVert q[6 * 1024];
+    int n = 0;
+    uint32_t misc = hw_misc(0, 0, dither, semi, semi_mode);
+    HwPrim p = hw_prim(0, semi, semi_mode, 0, 0, 0, 0, 0);
+    int rx1 = 0, ry1 = 0, rx2 = -1, ry2 = 0, rr = 0, rg = 0, rb = 0, have = 0;
+    for (int i = 0; i <= steps + 1; i++) {
+        int x = 0, y = 0, r = 0, g = 0, bl = 0, in = 0;
+        if (i <= steps) {
+            line_pixel(&a, &b, shaded, steps, i, &x, &y, &r, &g, &bl);
+            in = x >= da_x1 && x <= da_x2 && y >= da_y1 && y <= da_y2;
+            if (in && have && r == rr && g == rg && bl == rb &&
+                ((ry1 == ry2 && y == ry1 && (x == rx2 + 1 || x == rx1 - 1)) ||
+                 (rx1 == rx2 && x == rx1 && (y == ry2 + 1 || y == ry1 - 1)))) {
+                if (x < rx1) rx1 = x; if (x > rx2) rx2 = x;
+                if (y < ry1) ry1 = y; if (y > ry2) ry2 = y;
+                continue;
+            }
+        }
+        if (have) {   /* emit the finished run */
+            float x0 = (float)rx1, y0 = (float)ry1, x1 = (float)(rx2 + 1), y1 = (float)(ry2 + 1);
+            q[n++] = hw_vert(x0, y0, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x1, y0, rr, rg, rb, 0, 0, 0, misc);
+            q[n++] = hw_vert(x0, y1, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x1, y0, rr, rg, rb, 0, 0, 0, misc);
+            q[n++] = hw_vert(x1, y1, rr, rg, rb, 0, 0, 0, misc); q[n++] = hw_vert(x0, y1, rr, rg, rb, 0, 0, 0, misc);
+            have = 0;
+        }
+        if (in) { rx1 = rx2 = x; ry1 = ry2 = y; rr = r; rg = g; rb = bl; have = 1; }
+    }
+    if (n) hw_tris(q, n, &p);
+    hw_clock(steps + 1, 0, semi);
+}
+
+/* Lines longer than 1023 x 511 are not drawn; only the part inside the
+ * drawing area is. Monochrome and shaded lines are both dithered. */
 static void draw_line(Vtx a, Vtx b, int shaded, int semi) {
     int dx = b.x - a.x, dy = b.y - a.y;
     if (abs(dx) >= 1024 || abs(dy) >= 512) return;
-    if (g_gpu_hw) { hw_line(a, b, shaded, semi); return; }
     int steps = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    if (g_gpu_hw) { hw_line(a, b, shaded, semi, steps); return; }
     for (int i = 0; i <= steps; i++) {
-        int x = steps ? a.x + (dx * i + (dx >= 0 ? steps / 2 : -steps / 2)) / steps : a.x;
-        int y = steps ? a.y + (dy * i + (dy >= 0 ? steps / 2 : -steps / 2)) / steps : a.y;
+        int x, y, r, g, bl;
+        line_pixel(&a, &b, shaded, steps, i, &x, &y, &r, &g, &bl);
         if (x < da_x1 || x > da_x2 || y < da_y1 || y > da_y2) continue;
-        int r = a.r, g = a.g, bl = a.b;
-        if (shaded && steps) {
-            r = a.r + (b.r - a.r) * i / steps;
-            g = a.g + (b.g - a.g) * i / steps;
-            bl = a.b + (b.b - a.b) * i / steps;
-        }
-        plot(x, y, shade(r, g, bl, x, y, dither && shaded), semi, semi_mode);
+        plot(x, y, shade(r, g, bl, x, y, dither), semi, semi_mode);
     }
 }
 
@@ -629,6 +658,7 @@ static void cmd_rect(void) {
     case 2: w = h = 8; break;
     default: w = h = 16; break;
     }
+    if (textured && tex_absent(tex_y2)) return;
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
     if (g_gpu_hw) {
@@ -691,7 +721,7 @@ static void cmd_copy(void) {
     int w = cmd[3] & 0x3FF, h = (cmd[3] >> 16) & 0x1FF;
     if (!w) w = 0x400;
     if (!h) h = 0x200;
-    if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h); gpu_clk_pending += (uint64_t)w * h * 2; return; }
+    if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h, mask_set, mask_check); gpu_clk_pending += (uint64_t)w * h * 2; return; }
     static uint16_t line[1024];
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) line[i] = VRAM(sx + i, sy + j);
@@ -721,7 +751,8 @@ static void cmd_copy(void) {
 
 static void xfer_pixel(uint16_t px) {
     uint16_t *p = &VRAM(xfer_x + xfer_cx, xfer_y + xfer_cy);
-    if (!(mask_check && (*p & 0x8000))) {
+    if (g_gpu_hw) *p = px;   /* the upload applies mask set/check against GPU VRAM (g_vram may be stale) */
+    else if (!(mask_check && (*p & 0x8000))) {
         *p = px | (mask_set ? 0x8000 : 0);
         if (hs > 1) hv_block_set(xfer_x + xfer_cx, xfer_y + xfer_cy, *p);
     }
@@ -729,7 +760,7 @@ static void xfer_pixel(uint16_t px) {
         xfer_cx = 0;
         if (++xfer_cy >= xfer_h) {
             xfer_active = 0;
-            if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set);
+            if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set, mask_check);
         }
     }
 }
@@ -793,18 +824,19 @@ static void exec_cmd(void) {
         e1_raw = v;
         tp_x = (v & 15) * 64; tp_y = ((v >> 4) & 1) * 256;
         semi_mode = (v >> 5) & 3; tex_depth = (v >> 7) & 3;
-        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_disable = (v >> 11) & 1;
+        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_y2 = (v >> 11) & 1;
         rect_flip_x = (v >> 12) & 1; rect_flip_y = (v >> 13) & 1;
         break;
     }
     case 0xE2: {
         uint32_t v = cmd[0];
+        e2_raw = v & 0xFFFFF;
         tw_mask_x = v & 31; tw_mask_y = (v >> 5) & 31; tw_off_x = (v >> 10) & 31; tw_off_y = (v >> 15) & 31;
         break;
     }
-    case 0xE3: da_x1 = cmd[0] & 0x3FF; da_y1 = (cmd[0] >> 10) & 0x1FF; break;
-    case 0xE4: da_x2 = cmd[0] & 0x3FF; da_y2 = (cmd[0] >> 10) & 0x1FF; break;
-    case 0xE5: off_x = sext11(cmd[0]); off_y = sext11(cmd[0] >> 11); break;
+    case 0xE3: e3_raw = cmd[0] & 0xFFFFF; da_x1 = cmd[0] & 0x3FF; da_y1 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE4: e4_raw = cmd[0] & 0xFFFFF; da_x2 = cmd[0] & 0x3FF; da_y2 = (cmd[0] >> 10) & 0x1FF; break;
+    case 0xE5: e5_raw = cmd[0] & 0x3FFFFF; off_x = sext11(cmd[0]); off_y = sext11(cmd[0] >> 11); break;
     case 0xE6: mask_set = cmd[0] & 1; mask_check = (cmd[0] >> 1) & 1; break;
     default: break;
     }
@@ -817,7 +849,12 @@ void gpu_gp0(uint32_t v) {
         return;
     }
     if (poly_line_mode) {
-        if ((v & 0xF000F000u) == 0x50005000u && cmd_len > 0) { poly_line_mode = 0; cmd_len = 0; return; }
+        /* the terminator is recognised in the first word of a vertex (the
+         * colour word of a shaded polyline); the first two vertices are
+         * always taken as vertices */
+        if ((v & 0xF000F000u) == 0x50005000u && cmd_len > 0 && !(line_shaded && line_have_color)) {
+            poly_line_mode = 0; cmd_len = 0; return;
+        }
         if (line_shaded) {
             if (!line_have_color) { line_color = v; line_have_color = 1; return; }
             line_vertex(line_color, v, 0);
@@ -870,7 +907,9 @@ void gpu_gp1(uint32_t v) {
         disp_disabled = 1; dma_dir = 0; irq_flag = 0;
         disp_x = disp_y = 0; disp_mode = 0;
         h_range1 = 0x200; h_range2 = 0xC00; v_range1 = 0x10; v_range2 = 0x100;
-        tp_x = tp_y = semi_mode = tex_depth = dither = draw_to_disp = tex_disable = 0;
+        /* GP0(E1h)-(E6h) = 0 */
+        tp_x = tp_y = semi_mode = tex_depth = dither = draw_to_disp = tex_y2 = 0;
+        rect_flip_x = rect_flip_y = 0; e1_raw = e2_raw = e3_raw = e4_raw = e5_raw = 0;
         tw_mask_x = tw_mask_y = tw_off_x = tw_off_y = 0;
         da_x1 = da_y1 = da_x2 = da_y2 = 0; off_x = off_y = 0; mask_set = mask_check = 0;
         break;
@@ -882,13 +921,19 @@ void gpu_gp1(uint32_t v) {
     case 0x06: h_range1 = v & 0xFFF; h_range2 = (v >> 12) & 0xFFF; LOGN(3, "GPU h-range %X-%X", h_range1, h_range2); break;
     case 0x07: v_range1 = v & 0x3FF; v_range2 = (v >> 10) & 0x3FF; break;
     case 0x08: disp_mode = v & 0xFF; video_set_mode(v); break;   /* bit 3: PAL/NTSC timing */
-    case 0x10:
-        switch (v & 7) {
-        case 2: gpuread_latch = (tw_mask_x) | (tw_mask_y << 5) | (tw_off_x << 10) | (tw_off_y << 15); break;
-        case 3: gpuread_latch = da_x1 | (da_y1 << 10); break;
-        case 4: gpuread_latch = da_x2 | (da_y2 << 10); break;
-        case 5: gpuread_latch = (off_x & 0x7FF) | ((off_y & 0x7FF) << 11); break;
-        case 7: gpuread_latch = 2; break;
+    case 0x09: vram2mb = v & 1; break;   /* v2 GPU: allow texture page Y base 2 */
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
+    case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+        /* get GPU info (11h-1Fh mirror 10h). A v2 GPU decodes index bits 0-3;
+         * 0, 1, 6 and 9-F leave the previous GPUREAD value unchanged */
+        switch (v & 15) {
+        case 2: gpuread_latch = e2_raw; break;
+        case 3: gpuread_latch = e3_raw; break;
+        case 4: gpuread_latch = e4_raw; break;
+        case 5: gpuread_latch = e5_raw; break;
+        case 7: gpuread_latch = 2; break;   /* GPU version 2 */
+        case 8: gpuread_latch = 0; break;
+        default: break;
         }
         break;
     }
@@ -912,7 +957,7 @@ uint32_t gpu_stat(void) {
     s |= dither << 9 | draw_to_disp << 10 | mask_set << 11 | mask_check << 12;
     int interlace = (disp_mode >> 5) & 1;
     s |= (uint32_t)(interlace ? field : 0) << 13;
-    s |= (uint32_t)tex_disable << 15;
+    s |= (uint32_t)tex_y2 << 15;   /* texture page Y base 2 */
     s |= (uint32_t)((disp_mode >> 6) & 1) << 16;
     s |= (uint32_t)(disp_mode & 3) << 17;
     s |= (uint32_t)((disp_mode >> 2) & 1) << 19;

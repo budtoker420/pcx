@@ -39,6 +39,7 @@
 #include "shaders/vs_full.h"
 #include "shaders/ps_prim.h"
 #include "shaders/ps_upload.h"
+#include "shaders/ps_copy.h"
 #include "shaders/ps_readback.h"
 #include "shaders/ps_display.h"
 #include "shaders/ps_blit.h"
@@ -66,7 +67,7 @@ static uint32_t *u32_buf;                     /* upload conversion for R32_UINT 
 
 /* shaders and states */
 static ID3D11VertexShader *vs_prim, *vs_full;
-static ID3D11PixelShader *ps_prim, *ps_upload, *ps_readback, *ps_display, *ps_blit, *ps_fill;
+static ID3D11PixelShader *ps_prim, *ps_upload, *ps_copy, *ps_readback, *ps_display, *ps_blit, *ps_fill;
 static ID3D11InputLayout *layout;
 static ID3D11Buffer *cbuf, *vbuf;
 static ID3D11BlendState *bs_dual, *bs_sub, *bs_none;
@@ -76,6 +77,7 @@ static ID3D11SamplerState *smp_linear;
 /* VRAM resources */
 static int S = 1;                                   /* scale */
 static ID3D11Texture2D *vram_rt, *vram_tex, *vram_tmp;
+static ID3D11ShaderResourceView *tmp_srv;          /* vram_tmp: source of masked/wrapping copies */
 static ID3D11RenderTargetView *vram_rtv;
 static ID3D11ShaderResourceView *vram_srv;
 static ID3D11Texture2D *upload_tex;                 /* native R16_UINT */
@@ -135,7 +137,7 @@ static void recover(void);
 #ifdef PCX_FXC_SHADERS
 #define PRE(n) { #n, g_##n, sizeof g_##n }
 static const struct { const char *name; const BYTE *code; SIZE_T size; } kPre[] = {
-    PRE(vs_prim), PRE(vs_full), PRE(ps_prim), PRE(ps_upload), PRE(ps_readback), PRE(ps_display), PRE(ps_blit), PRE(ps_fill),
+    PRE(vs_prim), PRE(vs_full), PRE(ps_prim), PRE(ps_upload), PRE(ps_copy), PRE(ps_readback), PRE(ps_display), PRE(ps_blit), PRE(ps_fill),
 };
 #endif
 
@@ -318,7 +320,7 @@ static void d3d_shutdown(void) {
     free_vram();
     REL(upload_srv); REL(upload_tex); REL(rb_rtv); REL(rb_rt); REL(rb_staging);
     REL(soft_srv); REL(soft_tex);
-    REL(vs_prim); REL(vs_full); REL(ps_prim); REL(ps_upload); REL(ps_readback); REL(ps_display); REL(ps_blit); REL(ps_fill);
+    REL(vs_prim); REL(vs_full); REL(ps_prim); REL(ps_upload); REL(ps_copy); REL(ps_readback); REL(ps_display); REL(ps_blit); REL(ps_fill);
     REL(layout); REL(cbuf); REL(vbuf); REL(bs_dual); REL(bs_sub); REL(bs_none); REL(rs_scissor); REL(smp_linear);
     REL(bb_rtv); REL(swap); REL(infoq); REL(ctx1);
     if (ctx) { ID3D11DeviceContext_Flush(ctx); }
@@ -554,7 +556,7 @@ int d3d_init(void *hwnd) {
             { "GD", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 84, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         };
         if (!make_vs("vs_prim", &vs_prim, el, sizeof el / sizeof el[0]) || !make_vs("vs_full", &vs_full, NULL, 0) ||
-            !make_ps("ps_prim", &ps_prim) || !make_ps("ps_upload", &ps_upload) || !make_ps("ps_readback", &ps_readback) ||
+            !make_ps("ps_prim", &ps_prim) || !make_ps("ps_upload", &ps_upload) || !make_ps("ps_copy", &ps_copy) || !make_ps("ps_readback", &ps_readback) ||
             !make_ps("ps_display", &ps_display) || !make_ps("ps_blit", &ps_blit) || !make_ps("ps_fill", &ps_fill)) {
             log_msg("d3d11: shader creation failed");
             goto fail;
@@ -900,10 +902,32 @@ void hw_fill(int x, int y, int w, int h, uint16_t col) {
     }
 }
 
-void hw_copy(int sx, int sy, int dx, int dy, int w, int h) {
+/* Split a native rect that may cross the right or bottom VRAM edge into the
+ * pieces that lie inside VRAM (the PlayStation wraps coordinates). */
+#define FOR_WRAPPED_PIECES(x, y, w, h, rx, ry, pw, ph)     for (int py_ = (y); py_ < (y) + (h); py_ = (py_ | 511) + 1)         for (int ry = py_ & 511, ph = ((y) + (h) - py_) < 512 - ry ? ((y) + (h) - py_) : 512 - ry, px_ = (x); px_ < (x) + (w); px_ = (px_ | 1023) + 1)             for (int rx = px_ & 1023, pw = ((x) + (w) - px_) < 1024 - rx ? ((x) + (w) - px_) : 1024 - rx, once_ = 1; once_; once_ = 0)
+
+void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check) {
     ENSURE_DEVICE();
     if (!g_gpu_hw) return;
     flush();
+    if (mask_set || mask_check || sx + w > 1024 || dx + w > 1024 || sy + h > 512 || dy + h > 512) {
+        /* texel-exact shader copy from a snapshot of VRAM: honours the mask
+         * bits and wraps at the VRAM edges like the software renderer */
+        if (mask_check) sync_textures();   /* the destination's mask bits */
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)vram_tmp, (ID3D11Resource *)vram_rt);
+        bind_vram_target();
+        ID3D11DeviceContext_OMSetBlendState(ctx, bs_none, NULL, 0xFFFFFFFF);
+        set_cb(sx - dx, sy - dy, 0, 0, (mask_set ? 0x8000u : 0) | (mask_check ? 0x10000u : 0), 0, 0, 0, 1024.0f * S, 512.0f * S);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &vram_srv);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 2, 1, &tmp_srv);
+        FOR_WRAPPED_PIECES(dx, dy, w, h, rx, ry, pw, ph) {
+            scissor(rx * S, ry * S, (rx + pw) * S, (ry + ph) * S);
+            full_pass(ps_copy);
+            mark_dirty(rx, ry, rx + pw - 1, ry + ph - 1);
+        }
+        unbind_srvs();
+        return;
+    }
     if (sx + w > 1024) w = 1024 - sx;
     if (dx + w > 1024) w = 1024 - dx;
     if (sy + h > 512) h = 512 - sy;
@@ -915,10 +939,11 @@ void hw_copy(int sx, int sy, int dx, int dy, int w, int h) {
     mark_dirty(dx, dy, dx + w - 1, dy + h - 1);
 }
 
-void hw_upload(int x, int y, int w, int h, int mask_set) {
+void hw_upload(int x, int y, int w, int h, int mask_set, int mask_check) {
     ENSURE_DEVICE();
     if (!g_gpu_hw) return;
     flush();
+    if (mask_check) sync_textures();   /* the destination's mask bits */
     for (int py = y; py < y + h; py = (py | 511) + 1) {
         int ph = (y + h) - py, ry = py & 511;
         if (ry + ph > 512) ph = 512 - ry;
@@ -936,7 +961,8 @@ void hw_upload(int x, int y, int w, int h, int mask_set) {
             }
             bind_vram_target();
             ID3D11DeviceContext_OMSetBlendState(ctx, bs_none, NULL, 0xFFFFFFFF);
-            set_cb(0, 0, 0, 0, mask_set ? 0x8000 : 0, 0, 0, 0, 1024.0f * S, 512.0f * S);
+            set_cb(0, 0, 0, 0, (mask_set ? 0x8000u : 0) | (mask_check ? 0x10000u : 0), 0, 0, 0, 1024.0f * S, 512.0f * S);
+            ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &vram_srv);
             ID3D11DeviceContext_PSSetShaderResources(ctx, 1, 1, &upload_srv);
             scissor(rx * S, ry * S, (rx + pw) * S, (ry + ph) * S);
             full_pass(ps_upload);
@@ -975,7 +1001,7 @@ void hw_readback(int x, int y, int w, int h) {
 }
 
 static void free_vram(void) {
-    REL(vram_srv); REL(vram_rtv); REL(vram_rt); REL(vram_tex); REL(vram_tmp);
+    REL(vram_srv); REL(vram_rtv); REL(vram_rt); REL(vram_tex); REL(tmp_srv); REL(vram_tmp);
     REL(out_srv); REL(out_rtv); REL(out_rt); REL(out_staging);
 }
 
@@ -985,7 +1011,7 @@ static int alloc_vram(int s) {
     DXGI_FORMAT f = fmt_vram;
     return tex2d(1024 * s, 512 * s, f, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &vram_rt, &vram_rtv, NULL) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tex, NULL, &vram_srv) &&
-           tex2d(1024 * s, 512 * s, f, 0, D3D11_USAGE_DEFAULT, 0, &vram_tmp, NULL, NULL) &&
+           tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tmp, NULL, &tmp_srv) &&
            tex2d(out_w, out_h, f, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &out_rt, &out_rtv, &out_srv) &&
            tex2d(out_w, out_h, f, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &out_staging, NULL, NULL);
 }
@@ -1016,7 +1042,7 @@ int hw_start(int scale) {
         return 0;   /* the device stays up for software-renderer output */
     }
     g_gpu_hw = 1;
-    hw_upload(0, 0, 1024, 512, 0);
+    hw_upload(0, 0, 1024, 512, 0, 0);
     sync_textures();
     LOG("gpu: hardware renderer, %dx internal resolution", S);
     return 1;
@@ -1034,7 +1060,7 @@ void hw_set_scale(int s) {
     free_vram();
     if (!alloc_vram(s)) { LOG("d3d11: scale %d failed, back to 1", s); free_vram(); alloc_vram(1); }
     dirty = 0;
-    hw_upload(0, 0, 1024, 512, 0);
+    hw_upload(0, 0, 1024, 512, 0, 0);
     sync_textures();
     LOG("gpu: %dx internal resolution", S);
 }
