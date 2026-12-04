@@ -176,7 +176,7 @@ Snapshot: written against the runtime as of December 2026.
 | C(01h) | EnqueueSyscallHandler(prio) | implemented (syscalls are native) | bios.c:bios_more |
 | C(02h)/C(03h) | SysEnqIntRP / SysDeqIntRP(prio,struct) | implemented | bios.c:enq_int/deq_int |
 | C(04h)/C(05h) | get_free_EvCB_slot / get_free_TCB_slot | missing | - |
-| C(06h) | ExceptionHandler | missing | - |
+| C(06h) | ExceptionHandler | implemented (from a game's own 80000080h handler: runs the BIOS chain, then leaves the handler) | bios.c:bios_call, cpu.c:run_custom_vector |
 | C(07h) | InstallExceptionHandlers | partial (stub) | bios.c:bios_more |
 | C(08h) | SysInitMemory(addr,size) | partial (re-initialises the *user* heap) | bios.c:bios_more |
 | C(09h) | SysInitKernelVariables | partial (stub) | bios.c:bios_more |
@@ -195,12 +195,12 @@ Snapshot: written against the runtime as of December 2026.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| SYS(00h) | NoFunction | partial (logged) | cpu.c:do_syscall |
+| SYS(00h) | NoFunction | implemented | cpu.c:do_syscall |
 | SYS(01h) | EnterCriticalSection: clear IEc/IM2, return old state | implemented | cpu.c:do_syscall |
 | SYS(02h) | ExitCriticalSection | implemented | cpu.c:do_syscall |
-| SYS(03h) | ChangeThreadSubFunction(addr) | missing (logged only) | cpu.c:do_syscall |
-| SYS(04h+) | DeliverEvent(F0000010h,4000h) | missing | cpu.c:do_syscall |
-| BREAK | DeliverEvent(F0000010h,1000h) + SystemError; BRK 1C00h/1800h div checks | partial (logged, execution continues) | cpu.c:do_break |
+| SYS(03h) | ChangeThreadSubFunction(addr) | implemented (TCB address in kernel RAM -> ChangeTh) | cpu.c:do_syscall, bios.c:bios_change_thread_tcb |
+| SYS(04h+) | DeliverEvent(F0000010h,4000h) | implemented | cpu.c:do_syscall |
+| BREAK | DeliverEvent(F0000010h,1000h) + SystemError; BRK 1C00h/1800h div checks | partial (event delivered and logged; execution continues instead of the SystemError hang) | cpu.c:do_break |
 
 ### 1.5 Kernel events, threads, exceptions
 
@@ -212,11 +212,11 @@ Snapshot: written against the runtime as of December 2026.
 | Memory card events F0000011h / F4000001h (4, 100h, 2000h, 8000h) | card I/O completion | partial (only 4 / 100h / 8000h; no 2000h eject, no 8001h) | bios.c:card_events_raise |
 | Hardware events F0000001h-F000000Bh | BIOS default IRQ handlers | missing | - |
 | CD events F0000003h (10h,20h,40h,80h,8000h) | BIOS CD driver | missing | - |
-| Exception event F0000010h | BRK / bad syscall / overflow | missing | - |
-| EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | missing (state is host-side) | - |
+| Exception event F0000010h | BRK / bad syscall / overflow | partial (BRK 1000h and SYS(04h+) 4000h; no overflow or address-error exceptions) | cpu.c:do_syscall, do_break |
+| EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | implemented (PCB, TCB and EvCB copied to kernel RAM on every change; writes by the game are not read back; no ExCB) | bios.c:ev_store, tcb_store |
 | Interrupt chain (4 priorities) with verifier/handler pairs | SysEnqIntRP structures | implemented | bios.c:bios_irq |
 | Auto-acknowledge of VBlank/timer IRQs (ChangeClearPAD/RCnt) | | implemented | bios.c:bios_irq |
-| Exception vector 80000080h, games patching it | custom low-level handler | **missing** (IRQs always go to the HLE chain) | cpu.c:exception_irq |
+| Exception vector 80000080h, games patching it | custom low-level handler | implemented for IRQs (a changed vector runs in the interpreter; C(06h) passes on to the BIOS chain; syscalls stay native) | cpu.c:exception_irq |
 | COP0 EPC/Cause/BadVaddr on exceptions | | partial (Cause.IP2 only; EPC not written) | cpu.c:exception_irq |
 | CPU exceptions: overflow (ADD/ADDI/SUB), address error, bus error, COP unusable | | missing (overflow treated as ADDU; RI is fatal) | cpu.c:exec_one |
 | COP0 debug registers (BPC, BDA, DCIC) | hardware breakpoints | missing | - |
@@ -582,9 +582,9 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
    hangs there).
 4. ~~**(D) longjmp A(14h)**~~ Done for interpreted code (all code today);
    translated code will need a native unwind.
-5. **(D) Custom exception vector at 80000080h.** Games that install their own
-   handler, or that read TCB/EvCB structures in kernel RAM (table of tables at
-   100h), get the HLE chain instead.
+5. ~~**(D) Custom exception vector at 80000080h.**~~ Done for interrupts; the
+   PCB, TCB and EvCB arrays are mirrored into kernel RAM (table of tables at
+   100h).
 6. **(E) CD-ROM GetID region and disc type.** The drive always answers "SCEE".
    Neither the region of the disc nor the "no disc" and "audio disc" cases are
    reported.
@@ -616,8 +616,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     "copy between cards" screens see nothing in slot 2.
 18. **(D) DualShock commands 40h/41h/48h/4Fh and rumble output.** Some games
     query these during pad detection. Rumble is never felt.
-19. **(D) syscall 03h/04h+ and BREAK events.** No ChangeThreadSubFunction and
-    no exception event F0000010h. Division-by-zero BREAKs only log.
+19. ~~**(D) syscall 03h/04h+ and BREAK events.**~~ Done; a BREAK delivers its
+    event and continues rather than stopping in SystemError.
 20. **(E) XA resampling and ADPCM mute.** Linear resampling instead of the
     documented zigzag filter, and ADPCTL bit 0 is ignored. Quality issues, and
     some unwanted XA playback.

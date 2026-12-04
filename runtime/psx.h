@@ -48,6 +48,11 @@ void bios_init(void);
 int bios_call(CPU *c, uint32_t vec);      /* vec = 0xA0/0xB0/0xC0 */
 void bios_irq(CPU *c);                    /* runs chain + hooks; may longjmp */
 void bios_vblank_pads(void);
+int bios_vector_patched(void);            /* game installed its own 80000080h handler */
+void bios_change_thread_tcb(CPU *c, uint32_t tcb);
+void bios_deliver_event(uint32_t cls, uint32_t spec);
+int cpu_in_custom_exception(void);
+void cpu_exception_return(CPU *c);        /* leave the game's handler (longjmp) */
 
 /* dma.c / mem.c */
 void dma_write(uint32_t reg, uint32_t v);

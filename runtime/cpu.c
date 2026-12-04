@@ -2,6 +2,7 @@
  * BIOS HLE, the event scheduler and interrupt delivery. */
 #include "psx.h"
 #include <stdarg.h>
+#include <setjmp.h>
 
 void watch_init(void);
 static uint32_t ld_reg, ld_val, nl_reg, nl_val;   /* load delay slot (see LDSET) */
@@ -147,6 +148,28 @@ void run_events(CPU *c) {
     }
 }
 
+/* A game's own handler at 80000080h runs in the interpreter with EPC set to
+ * the host-return address: its final "jr k0; rfe" ends the call. If it
+ * passes the interrupt on to the BIOS (C(06h)), the BIOS chain runs and
+ * cpu_exception_return() leaves the handler from there. */
+static jmp_buf exc_jb;
+static int exc_custom;
+int cpu_in_custom_exception(void) { return exc_custom > 0; }
+void cpu_exception_return(CPU *c) { (void)c; longjmp(exc_jb, 1); }
+
+static void run_custom_vector(CPU *c) {
+    static int logged;
+    jmp_buf outer;
+    if (!logged) { logged = 1; LOG("cpu: the game installed its own exception handler at 80000080h"); }
+    memcpy(outer, exc_jb, sizeof outer);
+    exc_custom++;
+    c->cop0[14] = MAGIC_RET;
+    if (setjmp(exc_jb) == 0) cpu_call(c, 0x80000080u);
+    exc_custom--;
+    memcpy(exc_jb, outer, sizeof outer);
+    ld_reg = 0;                       /* a load pending in the handler is dropped */
+}
+
 /* Guest registers are saved around the interrupt handler; the BIOS HLE may
  * longjmp back here from ReturnFromException. */
 void exception_irq(CPU *c) {
@@ -154,7 +177,8 @@ void exception_irq(CPU *c) {
     memcpy(r, c->r, sizeof r);
     c->cop0[12] = (sr & ~0x3Fu) | ((sr << 2) & 0x3Cu);
     c->cop0[13] = (c->cop0[13] & ~0x7Cu) | 0x400u;
-    bios_irq(c);
+    if (bios_vector_patched()) run_custom_vector(c);
+    else bios_irq(c);
     memcpy(c->r, r, sizeof r);
     c->hi = hi; c->lo = lo;
     c->cop0[12] = sr;
@@ -188,14 +212,32 @@ void do_syscall(CPU *c, uint32_t pc) {
         c->cop0[12] = sr | 0x401u;
         irq_check_soon();
         break;
-    default: {
+    case 3: /* ChangeThreadSubFunction(tcb) */
+        bios_change_thread_tcb(c, c->r[5]);
+        break;
+    case 0: /* NoFunction */
+        break;
+    default: {  /* SYS(04h+): DeliverEvent(F0000010h, 4000h), then back to the program */
         static int n;
-        if (n++ < 20) LOG("syscall(%u) a1 %08X at %08X (ra %08X) not handled", c->r[4], c->r[5], pc, c->r[31]);
+        if (n++ < 20) LOG("syscall(%u) at %08X (ra %08X): unknown, exception event 4000h", c->r[4], pc, c->r[31]);
+        uint32_t save[32]; memcpy(save, c->r, sizeof save);
+        bios_deliver_event(0xF0000010u, 0x4000);
+        memcpy(c->r, save, sizeof save);
         break;
     }
     }
 }
-void do_break(CPU *c, uint32_t pc) { LOG("break at %08X", pc); }
+/* BREAK: the BIOS delivers DeliverEvent(F0000010h, 1000h) and then stops in
+ * SystemErrorUnresolvedException; here the program continues after the
+ * event (BRK 1C00h = division by zero, 1800h = division overflow). */
+void do_break(CPU *c, uint32_t pc) {
+    static int n;
+    uint32_t code = (mem_r32(pc) >> 6) & 0xFFFFF;
+    if (n++ < 20) LOG("break %X at %08X (ra %08X): exception event 1000h, continuing", code, pc, c->r[31]);
+    uint32_t save[32]; memcpy(save, c->r, sizeof save);
+    bios_deliver_event(0xF0000010u, 0x1000);
+    memcpy(c->r, save, sizeof save);
+}
 void bad_insn(CPU *c, uint32_t pc, uint32_t insn) {
     fatal("illegal instruction %08X at %08X", insn, pc);
 }

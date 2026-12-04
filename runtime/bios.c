@@ -10,16 +10,42 @@
 static void card_events_raise(uint32_t spec);
 static void card_queue(uint32_t spec);
 
+/* Kernel RAM. The event and thread control blocks are kept on the host, and
+ * copied to kernel RAM in the documented layout whenever they change, for
+ * games that read them; the table of tables at 100h points to them. */
+#define KRAM_EVCB 0x0000A000u     /* NEVENTS x 1Ch: class, status, spec, mode, func */
+#define KRAM_TCB  0x0000A400u     /* NTHREADS x C0h: status, -, r0-r31, epc, hi, lo, sr, cause */
+#define KRAM_PCB  0x0000AA00u     /* pointer to the current TCB */
+#define KSEG0(a) (0x80000000u | (a))
+
+/* The exception vector at 80000080h: by default four opcodes that enter the
+ * BIOS handler (C(06h)). A game that writes its own handler there gets it
+ * called on interrupts (cpu.c:exception_irq). */
+static const uint32_t exc_vector[4] = {
+    0x241A00C0u,   /* addiu k0, zero, 0C0h */
+    0x03400008u,   /* jr k0 */
+    0x24090006u,   /* addiu t1, zero, 6   (C(06h) ExceptionHandler) */
+    0x00000000u,
+};
+#define KRAM_EXC_COPY 0x00000E80u /* the same opcodes, where C(06h) points */
+
 /* ------------------------------------------------------------- events */
 typedef struct Event { uint32_t cls, spec, mode, func, status; } Event;
 #define NEVENTS 32
 static Event ev[NEVENTS];
 enum { EvStFREE = 0, EvStDISABLED = 0x1000, EvStACTIVE = 0x2000, EvStALREADY = 0x4000 };
 
+static void ev_store(int i) {
+    uint32_t a = KRAM_EVCB + (uint32_t)i * 0x1C;
+    mem_w32(a + 0x00, ev[i].cls); mem_w32(a + 0x04, ev[i].status); mem_w32(a + 0x08, ev[i].spec);
+    mem_w32(a + 0x0C, ev[i].mode); mem_w32(a + 0x10, ev[i].func);
+}
+
 static uint32_t open_event(uint32_t cls, uint32_t spec, uint32_t mode, uint32_t func) {
     for (int i = 0; i < NEVENTS; i++) {
         if (ev[i].status == EvStFREE) {
             ev[i] = (Event){ cls, spec, mode, func, EvStDISABLED };
+            ev_store(i);
             LOG("OpenEvent(%08X,%04X,%04X,%08X) -> %d", cls, spec, mode, func, i);
             return 0xF1000000u | i;
         }
@@ -31,7 +57,7 @@ static void deliver_event(CPU *c, uint32_t cls, uint32_t spec) {
     for (int i = 0; i < NEVENTS; i++) {
         Event *e = &ev[i];
         if (e->status != EvStACTIVE || e->cls != cls || e->spec != spec) continue;
-        if (e->mode == 0x2000) e->status = EvStALREADY;
+        if (e->mode == 0x2000) { e->status = EvStALREADY; ev_store(i); }
         else if (e->mode == 0x1000 && e->func) {
             uint32_t save[32]; memcpy(save, c->r, sizeof save);
             cpu_call(c, e->func);
@@ -146,6 +172,17 @@ void bios_vblank_pads(void) {
 typedef struct { int used, fresh; uint32_t r[32], hi, lo, pc, sr; void *fiber; } GThread;
 static GThread th[NTHREADS];
 static int th_cur;
+
+/* TCB in kernel RAM: 00h status (1000h free, 4000h used), 04h 1000h,
+ * 08h r0-r31, 88h epc, 8Ch hi, 90h lo, 94h sr */
+static void tcb_store(int i) {
+    uint32_t a = KRAM_TCB + (uint32_t)i * 0xC0;
+    mem_w32(a, th[i].used || i == 0 ? 0x4000 : 0x1000);
+    mem_w32(a + 4, 0x1000);
+    for (int k = 0; k < 32; k++) mem_w32(a + 8 + k * 4, th[i].r[k]);
+    mem_w32(a + 0x88, th[i].pc); mem_w32(a + 0x8C, th[i].hi); mem_w32(a + 0x90, th[i].lo); mem_w32(a + 0x94, th[i].sr);
+}
+static void pcb_store(void) { mem_w32(KRAM_PCB, KSEG0(KRAM_TCB + (uint32_t)th_cur * 0xC0)); }
 static void CALLBACK thread_entry(void *arg) {
     int i = (int)(intptr_t)arg;
     cpu_call(&g_cpu, th[i].pc);
@@ -158,6 +195,7 @@ static uint32_t open_thread(uint32_t pc, uint32_t sp, uint32_t gp) {
         th[i].used = 1; th[i].fresh = 1; th[i].pc = pc; th[i].hi = th[i].lo = 0;
         th[i].r[29] = th[i].r[30] = sp; th[i].r[28] = gp;
         if (th[i].fiber) { DeleteFiber(th[i].fiber); th[i].fiber = NULL; }
+        tcb_store(i);
         LOGN(2, "OpenThread(%08X, sp %08X, gp %08X) -> %d", pc, sp, gp, i);
         return 0xFF000000u | (uint32_t)i;
     }
@@ -174,6 +212,8 @@ static void change_thread(CPU *c, uint32_t h) {
     /* each thread has its own status register (interrupt enable); a new
      * thread starts with interrupts enabled, as the BIOS sets up its TCB */
     memcpy(from->r, c->r, sizeof c->r); from->hi = c->hi; from->lo = c->lo; from->sr = c->cop0[12];
+    from->pc = c->r[31];                     /* resumes where its ChangeThread returns */
+    tcb_store(th_cur);
     if (to->fresh) { to->sr = (c->cop0[12] & ~0x3Fu) | 0x401u; to->fresh = 0; }
     memcpy(c->r, to->r, sizeof c->r); c->hi = to->hi; c->lo = to->lo;
     cop0_write(c, 12, to->sr);
@@ -182,6 +222,7 @@ static void change_thread(CPU *c, uint32_t h) {
       LOGN(2, "ChangeThread %d -> %d (sr %08X -> %08X, imask %03X, istat %03X, ra %08X, frame %d)", th_cur, i,
            from->sr, to->sr, g_imask, g_istat, from->r[31], g_frame_no); }
     th_cur = i;
+    pcb_store();
     SwitchToFiber(to->fiber);
     /* switched back: our registers (with v0 = 1) were restored by the switcher */
 }
@@ -826,13 +867,13 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x0F: LOGN(2, "CloseThread(%08X) current %d", A0, th_cur);
                    /* a thread may close itself (it keeps running until it switches
                     * away); its slot is free for the next OpenThread from another thread */
-                   if ((A0 & 0xFFFF) && (A0 & 0xFFFF) < NTHREADS) th[A0 & 0xFFFF].used = 0;
+                   if ((A0 & 0xFFFF) && (A0 & 0xFFFF) < NTHREADS) { th[A0 & 0xFFFF].used = 0; tcb_store(A0 & 0xFFFF); }
                    RET(1); return 1;                                 /* CloseThread */
         case 0x10: change_thread(c, A0); return 1;                   /* ChangeThread */
         case 0x16: RET(pad_old_value); return 1;                     /* OutdatedPadGetButtons */
         case 0x20:                                                   /* UnDeliverEvent(class, spec) */
             for (int i = 0; i < NEVENTS; i++)
-                if (ev[i].status == EvStALREADY && ev[i].cls == a && ev[i].spec == b && ev[i].mode == 0x2000) ev[i].status = EvStACTIVE;
+                if (ev[i].status == EvStALREADY && ev[i].cls == a && ev[i].spec == b && ev[i].mode == 0x2000) { ev[i].status = EvStACTIVE; ev_store(i); }
             RET(0); return 1;
         case 0x37: RET(0); return 1;                                 /* ioctl */
         case 0x38: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
@@ -893,11 +934,11 @@ int bios_call(CPU *c, uint32_t vec) {
         switch (fn) {
         case 0x07: LOGN(3, "DeliverEvent(%08X, %04X)", A0, A1); deliver_event(c, A0, A1); RET(0); return 1;
         case 0x08: RET(open_event(A0, A1, A2, A3)); return 1;
-        case 0x09: if ((A0 & 0xFFFF) < NEVENTS) ev[A0 & 0xFFFF].status = EvStFREE; RET(1); return 1;
-        case 0x0A: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
-        case 0x0B: { Event *e = &ev[A0 & 0xFFFF]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; RET(1); } else RET(0); return 1; }
-        case 0x0C: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStACTIVE; RET(1); return 1; }
-        case 0x0D: { Event *e = &ev[A0 & 0xFFFF]; if (e->status != EvStFREE) e->status = EvStDISABLED; RET(1); return 1; }
+        case 0x09: if ((A0 & 0xFFFF) < NEVENTS) { ev[A0 & 0xFFFF].status = EvStFREE; ev_store(A0 & 0xFFFF); } RET(1); return 1;
+        case 0x0A: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; ev_store(i); RET(1); } else RET(0); return 1; }
+        case 0x0B: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status == EvStALREADY) { e->status = EvStACTIVE; ev_store(i); RET(1); } else RET(0); return 1; }
+        case 0x0C: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStACTIVE; ev_store(i); } RET(1); return 1; }
+        case 0x0D: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStDISABLED; ev_store(i); } RET(1); return 1; }
         case 0x12: LOG("BIOS InitPad(%08X, %u, %08X, %u)", A0, A1, A2, A3);
                    pad_buf[0] = A0; pad_siz[0] = A1; pad_buf[1] = A2; pad_siz[1] = A3; RET(2); return 1;
         case 0x13: pad_started = 1; RET(1); return 1;
@@ -971,6 +1012,12 @@ int bios_call(CPU *c, uint32_t vec) {
     } else if (vec == 0xC0) {
         switch (fn) {
         case 0x02: enq_int(A0, A1); RET(0); return 1;
+        case 0x06:                                            /* ExceptionHandler: the default handler, */
+            if (cpu_in_custom_exception()) {                  /* entered from a game's own 80000080h handler */
+                bios_irq(c);
+                cpu_exception_return(c);                      /* does not return */
+            }
+            RET(0); return 1;
         case 0x03: deq_int(A0, A1); RET(0); return 1;
         case 0x0A: { int n = A0 & 3; LOGN(1, "ChangeClearRCnt(%u, %u)", A0, A1); RET(clear_rcnt[n]); clear_rcnt[n] = A1 != 0; return 1; }
         }
@@ -990,4 +1037,33 @@ void bios_init(void) {
     for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, 0x00000E00);
     for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, 0x00000E00);
     for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, 0x00000E00);
+    /* exception vector, and C(06h) pointing at a copy of it, so a game's own
+     * handler can pass interrupts on to the BIOS */
+    for (int i = 0; i < 4; i++) { mem_w32(0x80 + i * 4, exc_vector[i]); mem_w32(KRAM_EXC_COPY + i * 4, exc_vector[i]); }
+    mem_w32(0x00000674 + 6 * 4, KSEG0(KRAM_EXC_COPY));
+    /* table of tables: (address, size) of the PCB, TCB and EvCB arrays */
+    mem_w32(0x108, KSEG0(KRAM_PCB)); mem_w32(0x10C, 4);
+    mem_w32(0x110, KSEG0(KRAM_TCB)); mem_w32(0x114, NTHREADS * 0xC0);
+    mem_w32(0x120, KSEG0(KRAM_EVCB)); mem_w32(0x124, NEVENTS * 0x1C);
+    for (int i = 0; i < NEVENTS; i++) ev_store(i);
+    th[0].used = 1;
+    for (int i = 0; i < NTHREADS; i++) tcb_store(i);
+    pcb_store();
 }
+
+/* 1 if the game replaced the exception vector at 80000080h */
+int bios_vector_patched(void) {
+    for (int i = 0; i < 4; i++) if (mem_r32(0x80 + i * 4) != exc_vector[i]) return 1;
+    return 0;
+}
+
+/* SYS(03h) ChangeThreadSubFunction(tcb): switch to the thread whose TCB
+ * is at that address */
+void bios_change_thread_tcb(CPU *c, uint32_t tcb) {
+    uint32_t o = (tcb & 0x1FFFFF) - KRAM_TCB;
+    if (o >= NTHREADS * 0xC0 || o % 0xC0) { LOG("ChangeThreadSubFunction(%08X): not a TCB", tcb); return; }
+    change_thread(c, 0xFF000000u | (o / 0xC0));
+}
+
+/* DeliverEvent for the CPU exception class (cpu.c: SYS(04h+), BREAK) */
+void bios_deliver_event(uint32_t cls, uint32_t spec) { deliver_event(&g_cpu, cls, spec); }
