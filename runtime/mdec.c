@@ -8,7 +8,6 @@
  * 1F801820) drains. Written from the documented behaviour of the hardware.
  */
 #include "psx.h"
-#include <math.h>
 
 static uint8_t qt_y[64], qt_c[64];
 static int16_t scale[64];
@@ -18,6 +17,7 @@ static uint32_t cmd, cmd_words_left;
 static uint32_t *in_buf;
 static uint32_t in_n, in_cap;
 static int busy;
+static int last_word;              /* status bit 30: the last parameter word arrived */
 
 /* output */
 static uint32_t *out_buf;
@@ -112,9 +112,11 @@ static void decode_macroblocks(const uint16_t *p, const uint16_t *end) {
             uint16_t px15[16 * 16];
             for (int yy = 0; yy < 16; yy++)
                 for (int xx = 0; xx < 16; xx++) {
+                    /* YCbCr to RGB in 8.8 fixed point: 1.402 Cr, -0.3437 Cb
+                     * -0.7143 Cr, 1.772 Cb (the documented factors) */
                     int R = cr[(yy / 2) * 8 + xx / 2], B = cb[(yy / 2) * 8 + xx / 2];
-                    int G = (int)lround(-0.3437 * B - 0.7143 * R);
-                    R = (int)lround(1.402 * R); B = (int)lround(1.772 * B);
+                    int G = (-88 * B - 183 * R + 128) >> 8;
+                    R = (359 * R + 128) >> 8; B = (454 * B + 128) >> 8;
                     int Y = y[(yy / 8) * 2 + xx / 8][(yy % 8) * 8 + xx % 8];
                     int r = clamp8(Y + R), g = clamp8(Y + G), b = clamp8(Y + B);
                     if (!out_signed) { r ^= 0x80; g ^= 0x80; b ^= 0x80; }
@@ -131,7 +133,8 @@ static void decode_macroblocks(const uint16_t *p, const uint16_t *end) {
             if (!decode_block(&p, end, qt_y, yb)) return;
             uint8_t b8[64];
             for (int i = 0; i < 64; i++) {
-                int v = clamp8(yb[i]);
+                int v = yb[i] & 0x1FF;           /* signed 9-bit, then saturated to 8 bits */
+                v = clamp8(v >= 0x100 ? v - 0x200 : v);
                 if (!out_signed) v ^= 0x80;
                 b8[i] = (uint8_t)v;
             }
@@ -169,10 +172,11 @@ static void execute(void) {
         memcpy(scale, in_buf, 128);
     }
     busy = 0;
+    last_word = 1;
 }
 
 static void reset(void) {
-    cmd = 0; cmd_words_left = 0; in_n = 0; busy = 0;
+    cmd = 0; cmd_words_left = 0; in_n = 0; busy = 0; last_word = 0;
     out_n = out_pos = 0;
 }
 
@@ -182,10 +186,20 @@ uint32_t mdec_read(uint32_t reg) {
     int out_empty = out_pos >= out_n;
     uint32_t s = 0;
     if (out_empty) s |= 1u << 31;
+    if (last_word) s |= 1u << 30;
     if (busy || !out_empty) s |= 1u << 29;
     if (dma_in_on && cmd_words_left) s |= 1u << 28;
     if (dma_out_on && !out_empty) s |= 1u << 27;
     s |= (uint32_t)out_depth << 25 | (uint32_t)out_signed << 24 | (uint32_t)out_bit15 << 23;
+    /* 18-16: block being output (Y1-Y4 = 0-3 by position in the 16x16
+     * macroblock; mono: 4), or with an empty output the next input block
+     * (colour starts with Cr = 4; mono Y = 4) */
+    uint32_t blk = 4;
+    if (!out_empty && out_depth >= 2) {
+        uint32_t per_mb = out_depth == 2 ? 192 : 128;
+        blk = (out_pos % per_mb) * 4 / per_mb;
+    }
+    s |= blk << 16;
     s |= cmd_words_left ? ((cmd_words_left - 1) & 0xFFFF) : 0xFFFF;
     return s;
 }
@@ -216,6 +230,7 @@ void mdec_write(uint32_t reg, uint32_t v) {
         else if (op == 3) cmd_words_left = 32;
         else cmd_words_left = 0;
         busy = cmd_words_left != 0;
+        last_word = 0;
         if (in_cap < cmd_words_left) { in_cap = cmd_words_left; in_buf = realloc(in_buf, in_cap * 4); }
         return;
     }
