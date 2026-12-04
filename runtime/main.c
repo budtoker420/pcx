@@ -324,7 +324,8 @@ void host_frame_pace(void) {
         g_title_t = now;
     }
     QueryPerformanceCounter(&now);
-    LONGLONG period = qpf.QuadPart / 50;
+    /* one video frame: 50 Hz (PAL) or about 59.8 Hz (NTSC) */
+    LONGLONG period = video_pal() ? qpf.QuadPart / 50 : qpf.QuadPart * video_frame_cycles() / CPU_HZ;
     if (g_fast_forward || g_turbo) { next_frame = now; return; }
     if (next_frame.QuadPart == 0 || now.QuadPart - next_frame.QuadPart > period * 5) next_frame = now;
     next_frame.QuadPart += period;

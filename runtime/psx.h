@@ -8,6 +8,10 @@
 #define PAL_LINES 314
 #define PAL_CYCLES_PER_LINE 2157           /* 33868800 / (50 * 314) */
 #define PAL_CYCLES_PER_FRAME (PAL_LINES * PAL_CYCLES_PER_LINE)
+/* NTSC: 263 lines of 3413 video clocks (53.693175 MHz), i.e. about 2153 CPU
+ * cycles per line and 59.8 frames per second. */
+#define NTSC_LINES 263
+#define NTSC_CYCLES_PER_LINE 2153
 
 #define MAGIC_RET 0xBFC0FFF0u              /* return address for host->guest calls */
 
@@ -54,6 +58,9 @@ uint32_t timers_read(uint32_t reg);
 void timers_write(uint32_t reg, uint32_t v);
 int video_line(void);
 uint64_t video_frame(void);
+int video_pal(void);                      /* 1 = PAL 50 Hz timing, 0 = NTSC 60 Hz */
+uint32_t video_frame_cycles(void);        /* CPU cycles per video frame */
+void video_set_mode(uint32_t gp1_08);     /* GP1(08h) written: PAL/NTSC, dot clock */
 
 /* gpu.c */
 void gpu_init(void);

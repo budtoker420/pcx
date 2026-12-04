@@ -264,7 +264,7 @@ Snapshot: written against the runtime as of December 2026.
 | 04h | DMA direction | implemented | gpu.c:gpu_gp1 |
 | 05h | display area start | implemented | gpu.c:gpu_gp1 |
 | 06h/07h | horizontal / vertical display range | implemented (vertical range sets the height) | gpu.c:gpu_gp1, gpu_get_display |
-| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | partial (stored; video timing stays PAL) | gpu.c:gpu_gp1, timers.c |
+| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | implemented (bit 3 switches the video timing between PAL and NTSC) | gpu.c:gpu_gp1, timers.c:video_set_mode |
 | 09h | allow texture disable (new GPU) | missing | - |
 | 0Ah-0Fh, 11h-1Fh, 20h | mirrors / unknown / VRAM size (arcade) | missing (ignored) | - |
 | 10h | get GPU info: 2 texwin, 3/4 draw area, 5 offset, 7 version | partial (0,1,6,8+ do not keep the previous value) | gpu.c:gpu_gp1 |
@@ -483,7 +483,7 @@ Snapshot: written against the runtime as of December 2026.
 
 | Bit | Source | Status | Where |
 |---|---|---|---|
-| 0 | VBlank | implemented (PAL 50 Hz only) | timers.c:vblank_event |
+| 0 | VBlank | implemented (PAL 50 Hz / NTSC 59.8 Hz) | timers.c:vblank_event |
 | 1 | GPU (GP0 1Fh) | implemented | gpu.c:exec_cmd |
 | 2 | CD-ROM | implemented | cdrom.c:deliver |
 | 3 | DMA | implemented | mem.c:dicr_update_master |
@@ -508,12 +508,12 @@ Snapshot: written against the runtime as of December 2026.
 | Mode bit 7 pulse/toggle, bit 10 IRQ line | | partial (bit 10 stays 1) | timers.c |
 | Mode bits 11/12 reached flags (clear on read) | | implemented | timers.c:timers_read |
 | Timer 0 source: system clock / dot clock | | partial (dot clock fixed, not per horizontal resolution) | timers.c:tick_div |
-| Timer 1 source: system clock / HBlank | | partial (PAL line length only) | timers.c:tick_div |
+| Timer 1 source: system clock / HBlank | | implemented (PAL or NTSC line length) | timers.c:tick_div |
 | Timer 2 source: system clock / clock/8 | | implemented | timers.c:tick_div |
 | Timer 0 sync modes 0-3 (HBlank pause/reset) | | missing | - |
 | Timer 1 sync modes 0-3 (VBlank pause/reset) | | missing | - |
 | Timer 2 sync modes (0/3 stop, 1/2 free run) | | implemented | timers.c:timers_write |
-| Video timing: NTSC 60 Hz / 263 lines | | **missing** (PAL 50 Hz / 314 lines always) | timers.c, psx.h |
+| Video timing: NTSC 60 Hz / 263 lines | | implemented (region from the serial prefix at boot, then GP1(08h) bit 3; NTSC 263 lines of 2153 cycles, PAL unchanged at 314 x 2157) | timers.c:timers_init, video_set_mode |
 
 ---
 
@@ -573,9 +573,8 @@ Snapshot: written against the runtime as of December 2026.
 Ordered by how likely each gap is to break commercial games. Owner groups:
 **(D)** BIOS/kernel/IRQ/DMA/timers, **(E)** CD-ROM/SPU/MDEC, **(C)** GPU/GTE.
 
-1. **(D) NTSC video timing.** VBlank, HBlank and timer 1 always run at PAL
-   rates (50 Hz, 314 lines). NTSC (US/Japan) games run about 17% slow and
-   their timer-based logic is off. `timers.c`, `psx.h`.
+1. ~~**(D) NTSC video timing.**~~ Done: NTSC discs (by serial prefix) and
+   GP1(08h) bit 3 select 263 lines at about 59.8 Hz; PAL is unchanged.
 2. **(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).** These are fatal now.
    Games that chain several executables (many RPGs and compilations) stop.
 3. **(D) "return 0" and SystemError entries cause a fatal error.** A(73h)-A(77h),

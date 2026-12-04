@@ -1,5 +1,6 @@
-/* Root counters (timers 0-2) and the PAL video frame clock. Counters are
- * evaluated lazily from the cycle count; IRQs are scheduled as events. */
+/* Root counters (timers 0-2) and the video frame clock (PAL 50 Hz or NTSC
+ * 60 Hz). Counters are evaluated lazily from the cycle count; IRQs are
+ * scheduled as events. */
 #include "psx.h"
 
 typedef struct Timer {
@@ -15,12 +16,26 @@ static uint64_t frame_start;
 static uint64_t frame_count;
 int g_flips;
 
+/* Video timing. The disc's region picks PAL or NTSC at boot; after that,
+ * GP1(08h) bit 3 (GPUSTAT bit 20) decides, as on the console. The dot
+ * clock is 8 video clocks per pixel (320 px). */
+static int vid_pal = 1;
+static uint32_t vid_lines = PAL_LINES, vid_line_cyc = PAL_CYCLES_PER_LINE;
+static int vid_dot_div = 8;
+
+int video_pal(void) { return vid_pal; }
+uint32_t video_frame_cycles(void) { return vid_lines * vid_line_cyc; }
+
 /* cycles per tick in 16.16 fixed point */
 static uint64_t tick_div(int n) {
     uint32_t src = (tm[n].mode >> 8) & 3;
     switch (n) {
-    case 0: return (src & 1) ? (uint64_t)(5.09 * 65536) : 65536;      /* dotclock (320 px) */
-    case 1: return (src & 1) ? (uint64_t)PAL_CYCLES_PER_LINE * 65536 : 65536; /* hblank */
+    case 0: {                                                         /* dot clock */
+        /* CPU cycles per video clock: PAL 5.09/8 (as before), NTSC 33.8688/53.693175 */
+        double per_clk = vid_pal ? 5.09 / 8 : 33.8688 / 53.693175;
+        return (src & 1) ? (uint64_t)(per_clk * vid_dot_div * 65536) : 65536;
+    }
+    case 1: return (src & 1) ? (uint64_t)vid_line_cyc * 65536 : 65536; /* hblank */
     default: return (src & 2) ? 8 * 65536 : 65536;
     }
 }
@@ -135,16 +150,16 @@ void timers_write(uint32_t r, uint32_t v) {
 
 /* --------------------------------------------------------------- video */
 int video_line(void) {
-    return (int)((g_cpu.cyc - frame_start) / PAL_CYCLES_PER_LINE) % PAL_LINES;
+    return (int)((g_cpu.cyc - frame_start) / vid_line_cyc) % vid_lines;
 }
 uint64_t video_frame(void) { return frame_count; }
 
 static void vblank_event(uint64_t when) {
     frame_start = when;
     frame_count++;
-    sched_set(EV_VBLANK, when + PAL_CYCLES_PER_FRAME, vblank_event);
+    sched_set(EV_VBLANK, when + video_frame_cycles(), vblank_event);
     irq_raise(IRQ_VBLANK);
-    { extern int g_flips; if (frame_count % 250 == 0) { extern int g_xa_sectors, g_xa_skipped, g_xa_peak_in, g_xa_peak_out; LOG("frame %llu: game fps = %.1f  xa decoded %d skipped %d peak in %d out %d", (unsigned long long)frame_count, g_flips / 5.0, g_xa_sectors, g_xa_skipped, g_xa_peak_in, g_xa_peak_out); g_xa_sectors = g_xa_skipped = g_xa_peak_in = g_xa_peak_out = 0; g_flips = 0; } }
+    { extern int g_flips; if (frame_count % 250 == 0) { extern int g_xa_sectors, g_xa_skipped, g_xa_peak_in, g_xa_peak_out; LOG("frame %llu: game fps = %.1f  xa decoded %d skipped %d peak in %d out %d", (unsigned long long)frame_count, g_flips * (vid_pal ? 50 : 60) / 250.0, g_xa_sectors, g_xa_skipped, g_xa_peak_in, g_xa_peak_out); g_xa_sectors = g_xa_skipped = g_xa_peak_in = g_xa_peak_out = 0; g_flips = 0; } }
     if (frame_count % 50 == 0) { extern void dbg_report_hot(void); dbg_report_hot(); }
     gpu_vblank();
     spu_run(when);
@@ -154,9 +169,47 @@ static void vblank_event(uint64_t when) {
     if (host_quit_requested()) exit(0);
 }
 
+static void video_set_pal(int pal) {
+    vid_pal = pal;
+    vid_lines = pal ? PAL_LINES : NTSC_LINES;
+    vid_line_cyc = pal ? PAL_CYCLES_PER_LINE : NTSC_CYCLES_PER_LINE;
+}
+
+/* GP1(08h): bit 3 selects PAL/NTSC timing. A timer counting HBlanks is
+ * rebased first, so lines already counted keep the old length. */
+void video_set_mode(uint32_t m) {
+    uint64_t now = g_cpu.cyc;
+    int pal = (m >> 3) & 1;
+    if (pal == vid_pal) return;
+    int t0 = (tm[0].mode & 0x100) != 0, t1 = (tm[1].mode & 0x100) != 0;
+    if (t0) timer_rebase(0, now);
+    if (t1) timer_rebase(1, now);
+    video_set_pal(pal);
+    LOG("video: GP1(08h) selects %s timing (%u lines, %.2f Hz)", pal ? "PAL" : "NTSC", vid_lines,
+        (double)CPU_HZ / video_frame_cycles());
+    uint64_t next = frame_start + video_frame_cycles();
+    sched_set(EV_VBLANK, next > now ? next : now + 1, vblank_event);
+    if (t0) timer_schedule(0, now);
+    if (t1) timer_schedule(1, now);
+}
+
+/* Region from the serial's prefix: Sony's European codes are PAL; the
+ * US, Japanese and Asian ones are NTSC. Unknown serials keep PAL. */
+static int serial_is_ntsc(const char *s) {
+    static const char *const ntsc[] = { "SLUS", "SCUS", "SLPS", "SCPS", "SLPM", "SCPM", "SIPS", "SLKA",
+                                        "SCKA", "PAPX", "PCPX", "SCAJ", "SLAJ", "PBPX", "SLPH", "SCZS" };
+    for (size_t i = 0; i < sizeof ntsc / sizeof ntsc[0]; i++)
+        if (!_strnicmp(s, ntsc[i], 4)) return 1;
+    return 0;
+}
+
 void timers_init(void) {
     memset(tm, 0, sizeof tm);
     for (int i = 0; i < 3; i++) tm[i].mode = 0x400;
     frame_start = 0;
-    sched_set(EV_VBLANK, PAL_CYCLES_PER_FRAME, vblank_event);
+    video_set_pal(!(g_game && serial_is_ntsc(g_game->serial)));
+    vid_dot_div = 8;
+    LOG("video: %s timing from the disc region (%u lines, %.2f Hz)", vid_pal ? "PAL" : "NTSC", vid_lines,
+        (double)CPU_HZ / video_frame_cycles());
+    sched_set(EV_VBLANK, video_frame_cycles(), vblank_event);
 }
