@@ -664,7 +664,7 @@ int main(int argc, char **argv) {
     QueryPerformanceFrequency(&qpf);
     timeBeginPeriod(1);
 
-    const char *disc_arg = NULL, *game_arg = NULL, *tty_arg = NULL;
+    const char *disc_arg = NULL, *game_arg = NULL, *tty_arg = NULL, *cd_arg = NULL;
     load_settings();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) g_exit_after = atoi(argv[++i]);
@@ -679,6 +679,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game_arg = argv[++i];
         else if (!strcmp(argv[i], "--disc2") && i + 1 < argc) g_disc2_arg = argv[++i];
         else if (!strcmp(argv[i], "--tty") && i + 1 < argc) tty_arg = argv[++i];
+        else if (!strcmp(argv[i], "--cd") && i + 1 < argc) cd_arg = argv[++i];
         else disc_arg = argv[i];
     }
     extern int g_gpu_scale;
@@ -692,7 +693,9 @@ int main(int argc, char **argv) {
     uint32_t size = 0;
     if (disc_arg && library_open_exe(disc_arg, &exe, &size)) {
         prof_start();
-        LOG("game: %s (%s), no disc", g_game_title, g_game->release);
+        LOG("game: %s (%s), %s", g_game_title, g_game->release, cd_arg ? cd_arg : "no disc");
+        /* --cd <image>: a disc in the drive for the program to read */
+        if (cd_arg && !cdrom_open(cd_arg)) msgbox_fatal("Could not open the disc image.");
     } else {
         if (!library_choose(disc_arg, game_arg, disc_path, sizeof disc_path)) return 0;
         prof_start();
