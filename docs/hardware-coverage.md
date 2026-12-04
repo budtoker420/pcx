@@ -38,7 +38,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(10h)/A(11h) | atoi / atol | implemented | bios.c:bios_libc |
 | A(12h) | atob(src,dst) | implemented | bios.c:bios_more |
 | A(13h) | setjmp(buf): saves ra,sp,fp,s0-s7,gp | implemented | bios.c:bios_call |
-| A(14h) | longjmp(buf,val) | **missing** (fatal) | bios.c:bios_call |
+| A(14h) | longjmp(buf,val) | implemented (interpreted code continues at the restored ra; val returned as is) | bios.c:bios_call, cpu.c:interp_run |
 | A(15h)-A(1Fh) | strcat, strncat, strcmp, strncmp, strcpy, strncpy, strlen, index, rindex, strchr, strrchr | implemented | bios.c:bios_libc |
 | A(20h)-A(23h) | strpbrk, strspn, strcspn, strtok | implemented | bios.c:bios_more |
 | A(24h) | strstr (bugged in the BIOS) | implemented (correct, not bug-compatible) | bios.c:bios_more |
@@ -58,7 +58,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(3Ah) | _exit | implemented (fatal) | bios.c:bios_more |
 | A(3Bh)-A(3Eh) | getchar, putchar, gets, puts | partial (output goes to the log, no input) | bios.c:bios_libc |
 | A(3Fh) | printf | partial (%s %d %i %c %u %x %X %o %p only) | bios.c:tty_printf |
-| A(40h) | SystemErrorUnresolvedException | implemented (fatal) | bios.c:bios_more |
+| A(40h) | SystemErrorUnresolvedException | implemented (fatal: the BIOS hangs) | bios.c:bios_more |
 | A(41h) | LoadTest(file,hdr) | implemented (`cdrom:` files; returns pc0) | bios.c:exe_load |
 | A(42h) | Load(file,hdr) | implemented (header + text from the disc's ISO 9660 tree; drops stale compiled code) | bios.c:exe_load |
 | A(43h) | Exec(hdr,p1,p2) | implemented (memfill, stack, gp; saves/restores sp,fp,gp,ra,s0; returns 1) | bios.c:exe_exec |
@@ -72,7 +72,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(4Ch) | gpu_abort_dma | partial (no-op) | bios.c:bios_more |
 | A(4Dh) | GetGPUStatus | implemented | bios.c:bios_more |
 | A(4Eh) | gpu_sync | partial (returns at once) | bios.c:bios_more |
-| A(4Fh)/A(50h)/A(53h) | SystemError | implemented (fatal) | bios.c:bios_more |
+| A(4Fh)/A(50h)/A(53h) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(51h) | LoadExec(file,sp,off) | implemented (on a load failure or return, the boot executable runs again) | bios.c:load_exec |
 | A(52h) | GetSysSp | implemented (fixed 801FFFF0h) | bios.c:bios_more |
 | A(54h)-A(5Ah) | _96_init, _bu_init, _96_remove, return 0 x4 | implemented (stubs, like the hardware) | bios.c:bios_more |
@@ -82,9 +82,9 @@ Snapshot: written against the runtime as of December 2026.
 | A(65h)-A(6Eh) | dev_card_open/read/write/close/firstfile/nextfile/erase/undelete/format/rename | missing | - |
 | A(6Fh) | card_clear_error(fcb) | missing | - |
 | A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (stubs) | bios.c:bios_call |
-| A(73h)-A(77h) | return 0 | **missing** (fatal instead of 0) | - |
+| A(73h)-A(77h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(78h) | CdAsyncSeekL | missing | - |
-| A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | missing (fatal instead of 0) | - |
+| A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(7Ch) | CdAsyncGetStatus | missing | - |
 | A(7Eh) | CdAsyncReadSector | missing | - |
 | A(81h) | CdAsyncSetMode | missing | - |
@@ -92,13 +92,13 @@ Snapshot: written against the runtime as of December 2026.
 | A(94h) | CdromGetInt5errCode | missing | - |
 | A(95h) | CdInitSubFunc | missing | - |
 | A(96h)-A(99h) | AddCDROMDevice, AddMemCardDevice, AddDuartTtyDevice, add_nullcon_driver | missing | - |
-| A(9Ah)/A(9Bh) | SystemError | missing (fatal anyway) | - |
+| A(9Ah)/A(9Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(9Ch) | SetConf(EvCB,TCB,stacktop) | partial (ignored) | bios.c:bios_more |
 | A(9Dh) | GetConf | implemented (10h EvCB, 4 TCB, 801FFF00h) | bios.c:bios_more |
 | A(9Eh) | SetCdromIrqAutoAbort | missing | - |
 | A(9Fh) | SetMem(MB) | partial (ignored) | bios.c:bios_more |
 | A(A0h) | _boot | missing | - |
-| A(A1h) | SystemError(type,code) | implemented (fatal) | bios.c:bios_more |
+| A(A1h) | SystemError(type,code) | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(A2h)/A(A3h) | EnqueueCdIntr / DequeueCdIntr | partial (no BIOS CD handler installed) | bios.c:bios_more |
 | A(A4h) | CdGetLbn(filename) | missing | - |
 | A(A5h) | CdReadSector(count,sector,buf) | missing | - |
@@ -108,7 +108,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_call |
 | A(ADh) | _card_auto(flag) | partial (ignored) | bios.c:bios_call |
 | A(AFh) | card_write_test | missing | - |
-| A(B0h), A(B1h), A(B3h) | return 0 | missing | - |
+| A(B0h), A(B1h), A(B3h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(B2h) | ioabort_raw | missing | - |
 | A(B4h) | GetSystemInfo(index) | partial (always 0) | bios.c:bios_more |
 | A(B5h)-A(BFh) | N/A (jump to 0) | missing (fatal) | - |
@@ -139,7 +139,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(17h) | ReturnFromException | implemented (longjmp out of the HLE IRQ) | bios.c:bios_call |
 | B(18h) | ResetEntryInt | implemented | bios.c:bios_call |
 | B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_call / bios_irq |
-| B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | missing (fatal anyway) | - |
+| B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(20h) | UnDeliverEvent | implemented | bios.c:bios_more |
 | B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` only; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
 | B(37h) | ioctl | partial (returns 0) | bios.c:bios_more |
@@ -159,7 +159,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (slot 1; completion event later) | bios.c:bios_call |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_call |
 | B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | **missing** (returns -1: no font ROM) | bios.c:bios_more |
-| B(52h), B(5Ah) | SystemError | missing | - |
+| B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(54h)/B(55h) | _get_errno / _get_error | partial (always 0) | bios.c:bios_more |
 | B(56h)/B(57h) | GetC0Table / GetB0Table | implemented (674h / 874h) | bios.c:bios_call |
 | B(58h) | _card_chan | partial (returns 0) | bios.c:bios_more |
@@ -181,10 +181,10 @@ Snapshot: written against the runtime as of December 2026.
 | C(08h) | SysInitMemory(addr,size) | partial (re-initialises the *user* heap) | bios.c:bios_more |
 | C(09h) | SysInitKernelVariables | partial (stub) | bios.c:bios_more |
 | C(0Ah) | ChangeClearRCnt(t,flag) | implemented | bios.c:bios_call |
-| C(0Bh) | SystemError | missing | - |
+| C(0Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | C(0Ch) | InitDefInt(prio) | partial (stub) | bios.c:bios_more |
 | C(0Dh) | SetIrqAutoAck(irq,flag) | partial (stub, no effect) | bios.c:bios_more |
-| C(0Eh)-C(11h), C(14h) | return 0 | missing (fatal) | - |
+| C(0Eh)-C(11h), C(14h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | C(12h)/C(13h) | InstallDevices / FlushStdInOutPut | partial (stubs) | bios.c:bios_more |
 | C(15h)-C(19h) | _cdevinput, _cdevscan, _circgetc, _circputc, _ioabort | missing | - |
 | C(1Ah)/C(1Dh) | set/get_card_find_mode | missing | - |
@@ -577,11 +577,11 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
    GP1(08h) bit 3 select 263 lines at about 59.8 Hz; PAL is unchanged.
 2. ~~**(D) LoadExec / Load / Exec (A(51h), A(42h), A(43h)).**~~ Done: executables
    are loaded from the disc's file system (`cdrom:` paths).
-3. **(D) "return 0" and SystemError entries cause a fatal error.** A(73h)-A(77h),
-   A(79h)-A(8Fh), C(0Eh)-C(11h) and others should return 0. One stray call
-   ends the game.
-4. **(D) longjmp A(14h)** is fatal. It is used for error recovery in some
-   libraries.
+3. ~~**(D) "return 0" and SystemError entries cause a fatal error.**~~ Done:
+   they return 0 and are logged once (A(40h) still ends the game, as the BIOS
+   hangs there).
+4. ~~**(D) longjmp A(14h)**~~ Done for interpreted code (all code today);
+   translated code will need a native unwind.
 5. **(D) Custom exception vector at 80000080h.** Games that install their own
    handler, or that read TCB/EvCB structures in kernel RAM (table of tables at
    100h), get the HLE chain instead.

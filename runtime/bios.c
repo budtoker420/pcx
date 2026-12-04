@@ -669,6 +669,33 @@ static int guest_cmp(CPU *c, uint32_t fn, uint32_t x, uint32_t y) {   /* call a 
 }
 static int in_set(uint32_t ch, uint32_t set) { for (uint32_t k; (k = mem_r8(set)) != 0; set++) if (k == ch) return 1; return 0; }
 
+/* Table entries the BIOS fills with dummies (psx-spx): "return 0" functions,
+ * and SystemError entries, which only report an error. Neither ends the
+ * game here: both return 0, and each is logged once. */
+static int bios_dummy(CPU *c, uint32_t vec, uint32_t fn) {
+    static uint8_t logged[3][256];
+    int sys_err = 0, ret0 = 0;
+    if (vec == 0xA0) {
+        ret0 = (fn >= 0x57 && fn <= 0x5A) || (fn >= 0x73 && fn <= 0x77) || (fn >= 0x79 && fn <= 0x7B) || fn == 0x7D ||
+               fn == 0x7F || fn == 0x80 || (fn >= 0x82 && fn <= 0x8F) || fn == 0xB0 || fn == 0xB1 || fn == 0xB3;
+        sys_err = fn == 0x4F || fn == 0x50 || fn == 0x53 || fn == 0x9A || fn == 0x9B || fn == 0xA1;
+    } else if (vec == 0xB0) {
+        sys_err = (fn >= 0x1A && fn <= 0x1F) || (fn >= 0x21 && fn <= 0x23) || fn == 0x2A || fn == 0x2B || fn == 0x52 || fn == 0x5A;
+    } else if (vec == 0xC0) {
+        ret0 = (fn >= 0x0E && fn <= 0x11) || fn == 0x14;
+        sys_err = fn == 0x0B;
+    }
+    if (!ret0 && !sys_err) return 0;
+    uint8_t *l = &logged[(vec >> 4) - 0xA][fn & 0xFF];
+    if (!*l) {
+        *l = 1;
+        if (sys_err) LOG("BIOS %02X:%02X: SystemError (a0=%08X a1=%08X, ra=%08X); continuing", vec, fn, A0, A1, c->r[31]);
+        else LOG("BIOS %02X:%02X: dummy function, returns 0 (ra=%08X)", vec, fn, c->r[31]);
+    }
+    RET(0);
+    return 1;
+}
+
 static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
     uint32_t a = A0, b = A1, n = A2;
     if (vec == 0xA0) {
@@ -751,8 +778,8 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
             }
             RET(0); return 1;
         }
-        case 0x40: case 0x4F: case 0x50: case 0x53: case 0xA1:
-            fatal("game reported a system error (BIOS %02X:%02X, a0=%08X)", vec, fn, a); return 1;
+        case 0x40:                                                   /* SystemErrorUnresolvedException: the BIOS hangs */
+            fatal("game reported an unresolved exception (BIOS A0:40, ra=%08X)", c->r[31]); return 1;
         case 0x46: case 0x47: {                                      /* GPU_dw / gpu_send_dma(x, y, w, h, src) */
             uint32_t src = mem_r32(c->r[29] + 16), words = (n * A3 + 1) / 2;
             gpu_gp0(0xA0000000u); gpu_gp0((b << 16) | (a & 0xFFFF)); gpu_gp0((A3 << 16) | (n & 0xFFFF));
@@ -825,7 +852,7 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
         }
     }
-    return 0;
+    return bios_dummy(c, vec, fn);
 }
 
 int bios_call(CPU *c, uint32_t vec) {
@@ -838,9 +865,16 @@ int bios_call(CPU *c, uint32_t vec) {
             for (int i = 0; i < 12; i++) mem_w32(A0 + i * 4, c->r[regs[i]]);
             RET(0); return 1;
         }
-        case 0x14:                                            /* longjmp(buf, val) */
-            fatal("longjmp (BIOS A0:14) is not supported yet (buf %08X, ra %08X)", A0, c->r[31]);
-            return 1;
+        case 0x14: {                                          /* longjmp(buf, val) */
+            /* restores ra, sp, fp, s0-s7, gp and "returns" from setjmp with
+             * val (not changed to 1 when 0, as in the BIOS). The interpreter
+             * continues at the restored ra. */
+            static const int regs[12] = { 31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28 };
+            uint32_t buf = A0, val = A1;
+            for (int i = 0; i < 12; i++) c->r[regs[i]] = mem_r32(buf + i * 4);
+            LOGN(2, "longjmp(%08X, %u) -> ra %08X sp %08X", buf, val, c->r[31], c->r[29]);
+            RET(val); return 1;
+        }
         case 0x39: heap_base = A0; heap_size = A1; heap_ready = 0; RET(0); return 1;
         case 0x44: overlay_flush(); RET(0); return 1;        /* FlushCache */
         case 0x49: gpu_gp1(0x04000000); gpu_gp0(A0); RET(0); return 1; /* GPU_cw */

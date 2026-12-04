@@ -573,9 +573,12 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         if (k == K_CALL) {
             uint32_t link = pc + 8;
             ld_flush(c);
-            if (bios) bios_call(c, tp);
-            else { RecompFn fn = func_lookup(tgt); if (fn) fn(c); else interp_call(c, tgt); }
-            pc = link;
+            if (bios) {
+                /* longjmp (A(14h)) changes ra: continue where it points */
+                uint32_t ra0 = c->r[31];
+                bios_call(c, tp);
+                pc = c->r[31] != ra0 ? c->r[31] : link;
+            } else { RecompFn fn = func_lookup(tgt); if (fn) fn(c); else interp_call(c, tgt); pc = link; }
         } else if (k == K_JR) {
             if (tgt == ret && c->r[29] >= sp0) { ld_flush(c); return; }
             RecompFn fn = func_lookup(tgt);
