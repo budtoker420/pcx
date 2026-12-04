@@ -507,11 +507,11 @@ Snapshot: written against the runtime as of December 2026.
 | Mode bit 6 repeat vs one-shot | | implemented | timers.c:timer_event |
 | Mode bit 7 pulse/toggle, bit 10 IRQ line | | partial (bit 10 stays 1) | timers.c |
 | Mode bits 11/12 reached flags (clear on read) | | implemented | timers.c:timers_read |
-| Timer 0 source: system clock / dot clock | | partial (dot clock fixed, not per horizontal resolution) | timers.c:tick_div |
+| Timer 0 source: system clock / dot clock | | implemented (divider from the GP1(08h) resolution: 10/8/7/5/4 video clocks; PAL or NTSC video clock) | timers.c:tick_div, video_set_mode |
 | Timer 1 source: system clock / HBlank | | implemented (PAL or NTSC line length) | timers.c:tick_div |
 | Timer 2 source: system clock / clock/8 | | implemented | timers.c:tick_div |
-| Timer 0 sync modes 0-3 (HBlank pause/reset) | | missing | - |
-| Timer 1 sync modes 0-3 (VBlank pause/reset) | | missing | - |
+| Timer 0 sync modes 0-3 (HBlank pause/reset) | | implemented (HBlank modelled as the first 853/3413 of each line) | timers.c:sync_cycles |
+| Timer 1 sync modes 0-3 (VBlank pause/reset) | | implemented (VBlank = the lines outside 240 NTSC / 288 PAL visible ones, from the VBlank IRQ) | timers.c:sync_cycles |
 | Timer 2 sync modes (0/3 stop, 1/2 free run) | | implemented | timers.c:timers_write |
 | Video timing: NTSC 60 Hz / 263 lines | | implemented (region from the serial prefix at boot, then GP1(08h) bit 3; NTSC 263 lines of 2153 cycles, PAL unchanged at 314 x 2157) | timers.c:timers_init, video_set_mode |
 
@@ -595,8 +595,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
    received sector again; here it returns the next one. Streaming code that
    pauses and resumes can skip sectors.
 9. ~~**(D) WaitEvent B(0Ah) does not block.**~~ Done.
-10. **(D) Timer 0/1 sync modes and dot-clock rate.** These are used for
-    raster effects, light guns and some timing loops.
+10. ~~**(D) Timer 0/1 sync modes and dot-clock rate.**~~ Done (blanking
+    windows approximated, not taken from GP1(06h)/GP1(07h)).
 11. **(E) SPU volume sweep.** Sweep is approximated as a fixed half volume, so
     fades and volume envelopes in music drivers sound wrong.
 12. **(E) SPU transfer mode / SPUSTAT busy and DMA bits.** Drivers that poll
