@@ -380,7 +380,7 @@ bit is reported in GPUSTAT bit 10.
 |---|---|---|---|
 | 00h Sync | INT5 invalid | implemented (INT5 40h) | cdrom.c:exec_command |
 | 01h Getstat (Nop) | INT3 stat; clears shell-open bit | implemented (bit 4 clears once the lid is closed) | cdrom.c:exec_command |
-| 02h Setloc mm,ss,ff | INT3 | implemented | cdrom.c:exec_command |
+| 02h Setloc mm,ss,ff | INT3; INT5 10h on bad BCD | implemented (packed BCD, ss < 60h, ff < 75h checked) | cdrom.c:exec_command |
 | 03h Play [track] | INT3, then INT1 reports / INT4 at end | implemented | cdrom.c:start_play, play_event |
 | 04h/05h Forward / Backward | INT3 | implemented | cdrom.c:exec_command |
 | 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector) | cdrom.c:read_event |
@@ -397,7 +397,7 @@ bit is reported in GPUSTAT bit 10.
 | 12h SetSession | INT3, INT2 | partial (single session only) | cdrom.c:exec_command |
 | 13h GetTN | first, last track | implemented | cdrom.c:exec_command |
 | 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track) | cdrom.c:exec_command |
-| 15h SeekL / 16h SeekP | INT3, INT2 | implemented (no seek error on audio) | cdrom.c:exec_command |
+| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (seek error past the end of the image; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
 | 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
@@ -411,12 +411,12 @@ bit is reported in GPUSTAT bit 10.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | stat bits 7/6/5 play/seek/read, 1 motor | | implemented | cdrom.c (stat) |
-| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4; no seek errors) | cdrom.c:resp_err, cdrom_open_shell |
-| Error 10h invalid parameter | | partial (GetTD only) | cdrom.c:exec_command |
+| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4, bit 2 in the seek-error INT5) | cdrom.c:resp_err, cdrom_open_shell |
+| Error 10h invalid parameter | | partial (GetTD, Setloc) | cdrom.c:exec_command |
 | Error 20h wrong parameter count | | implemented (MotorOn "already on" case not modelled) | cdrom.c:param_count |
 | Error 40h invalid command | | implemented | cdrom.c:exec_command |
 | Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; not during seeks) | cdrom.c:needs_disc |
-| Error 04h seek failed, 08h door opened | | partial (08h on shell open; no 04h) | cdrom.c:cdrom_open_shell |
+| Error 04h seek failed, 08h door opened | | implemented (04h when SeekL/SeekP/ReadN/ReadS target the lead-out or beyond; the drive keeps its old position; 08h on shell open) | cdrom.c:resp_seek_err, cdrom_open_shell |
 | HSTS (1F801800h) bits 0-1,3-7 | | implemented | cdrom.c:cdrom_read |
 | HSTS bit 2 ADPBUSY | | missing | - |
 | HINTMSK / HINTSTS, INT1-INT5, response queue | | implemented (queue of 4) | cdrom.c:push_resp, queue_pump |
