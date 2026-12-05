@@ -19,13 +19,15 @@ static uint32_t e1_raw;
 /* GP0(E2h)-(E5h) parameters as written, for GP1(10h): a v2 GPU returns 20
  * bits of texture window and drawing area and 22 bits of offset */
 static uint32_t e2_raw, e3_raw, e4_raw, e5_raw;
-/* GP1(09h) bit 0: allow texture page Y base 2 (E1h bit 11, 2 MB VRAM) */
+/* GP1(09h) bit 0 allows E1h bit 11 (older notes: "texture disable", on 2 MB
+ * units texture page Y base 2). ps1-tests gpu/gp0-e1, run on a console,
+ * shows that E1h and polygon texpage writes store bit 11 (GPUSTAT bit 15)
+ * only while GP1(09h) allows it, and that clearing the allow bit keeps the
+ * stored value until the next write. */
 static int vram2mb;
-/* E1h bit 11 selects texture page Y base 2, the second megabyte of VRAM on
- * 2 MB units. What a retail (1 MB) console draws when GP1(09h) allows it is
- * not documented (older notes call it "texture disable"), so PCX gives the
- * bit no drawing effect: dropping primitives on a guess could make a game's
- * textures vanish. The bit is still stored and reported in GPUSTAT. */
+/* What a retail (1 MB) console draws with the bit set is not shown by any
+ * test with real-hardware results, so PCX gives the bit no drawing effect:
+ * dropping primitives on a guess could make a game's textures vanish. */
 static int tex_absent(int y2) { (void)y2; (void)vram2mb; return 0; }
 
 /* display state */
@@ -546,7 +548,7 @@ static void cmd_polygon(void) {
                 pa.smode = (tp >> 5) & 3; pa.depth = (tp >> 7) & 3;
                 /* polygon tpage also updates the global draw mode */
                 tp_x = pa.tpx; tp_y = pa.tpy; semi_mode = pa.smode; tex_depth = pa.depth;
-                tex_y2 = (tp >> 11) & 1;
+                tex_y2 = vram2mb ? (tp >> 11) & 1 : 0;
             }
         } else {
             v[k].u = v[k].v = 0;
@@ -863,7 +865,7 @@ static void exec_cmd(void) {
         e1_raw = v;
         tp_x = (v & 15) * 64; tp_y = ((v >> 4) & 1) * 256;
         semi_mode = (v >> 5) & 3; tex_depth = (v >> 7) & 3;
-        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_y2 = (v >> 11) & 1;
+        dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_y2 = vram2mb ? (v >> 11) & 1 : 0;
         rect_flip_x = (v >> 12) & 1; rect_flip_y = (v >> 13) & 1;
         break;
     }
@@ -960,7 +962,7 @@ void gpu_gp1(uint32_t v) {
     case 0x06: h_range1 = v & 0xFFF; h_range2 = (v >> 12) & 0xFFF; LOGN(3, "GPU h-range %X-%X", h_range1, h_range2); break;
     case 0x07: v_range1 = v & 0x3FF; v_range2 = (v >> 10) & 0x3FF; break;
     case 0x08: disp_mode = v & 0xFF; video_set_mode(v); break;   /* bit 3: PAL/NTSC timing */
-    case 0x09: vram2mb = v & 1; break;   /* v2 GPU: allow texture page Y base 2 */
+    case 0x09: vram2mb = v & 1; break;   /* allow E1h bit 11; the stored bit stays */
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
     case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
         /* get GPU info (11h-1Fh mirror 10h). A v2 GPU decodes index bits 0-3;
