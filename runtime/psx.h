@@ -109,6 +109,15 @@ void sio_write(uint32_t reg, uint32_t v, int size);
 /* gte.c */
 void gte_init(void);
 
+/* memtime.c: memory access timing, pcx.ini [timing] memory (off by default) */
+extern int g_timing_mem;                  /* 1: loads and stores take their wait states */
+extern int g_mt_uncached;                 /* instruction cache off (cache control bit 11) */
+void mt_load(CPU *c, uint32_t addr, int bytes);   /* bytes 1-4 */
+void mt_store(CPU *c, uint32_t addr, int bytes);
+void mt_fetch(CPU *c, uint32_t pc);       /* uncached instruction fetch */
+void mt_ctrl_changed(const uint32_t *memctrl);
+void mt_cache_ctrl(uint32_t v);
+
 /* mdec.c */
 uint32_t mdec_read(uint32_t reg);
 void mdec_write(uint32_t reg, uint32_t v);

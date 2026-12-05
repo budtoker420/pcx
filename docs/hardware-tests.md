@@ -51,7 +51,7 @@ images are identical pixel for pixel.
 | cdrom/getloc | fail | 27 of 44 lines match (was 6, then 14). Fixed in `cdrom.c`: GetlocL fails with error 80h until a header has been read, SeekL updates GetlocL, failed seeks report stat 04h and make GetlocL/GetlocP fail, pregap Q positions and the lead-out track (AAh). Seeks now take a time that grows with the distance (see cdrom/timing), so the Getstat sent during the 40-minute seek shows 0x42, as on the console, and the rest of the log lines up. Init moves the head back to the start of the disc, and GetlocP then reads 00:01:67 as on the console (it read the last position before). After SeekL, GetlocP reads a few sectors before the target (the middle of the range psx-spx gives), and after Pause the last sector read. Still different: the test's driver reads only 7 response bytes, so the GetlocP absolute frame it prints is leftover buffer data, not drive output. Where the console lands varies from run to run (00:02:11 for a seek to 00:02:16, 00:00:33 for 00:00:30), and its GetlocL after a read or reset shows a header a few sectors back, from reading while it holds its position; PCX reports the last header it delivered. The reference disc accepts a seek to 74:00, past its 70:25 lead-out. None of the discs tried here reaches 74:00, and PCX rejects seeks past the lead-out. |
 | cdrom/terminal | can't run | Interactive UART terminal. |
 | cdrom/timing | fail | `cdrom.c` now uses the documented average response times: about 50440 cycles for a command (console: 24k-180k, average 46k-58k), 81136 for Init, and Init completes at about 400k (console average 476k). Pause completes after the documented 2.17M (single speed) / 1.10M (double) cycles. The test prints less, because it drops some 65536-cycle timer wraps during long waits. Lines still differ because the console varies from run to run and PCX does not. Seek times are not documented. PCX now uses a fixed part taken from this log, the average time to the first sector minus one sector period (332520 cycles at single speed, 639453 at double speed), plus 250000 cycles per mm of head travel. The first sector now comes after about 788000 cycles at single speed and 869000 at double speed (console averages 784104 and 865245; it was 472000 and 246000). |
-| cpu/access-time | fail | Every load costs one cycle. Real RAM, BIOS, expansion and I/O wait states (5-56 cycles) are not modelled. `cpu.c` / `mem.c` timing. |
+| cpu/access-time | fail | No assertions; the log lists cycles per load for 17 regions and 3 widths. 5 of 22 lines match with either setting (the fractions differ). By default (`[timing] memory = 0`) every load costs one cycle, so every region prints 1.0 (console 1-56). With `[timing] memory = 1` (`memtime.c`, see below) PCX prints RAM 5, BIOS ROM and expansion 1 7 / 13 / 25 (8 / 16 / 32 bits), expansion 3 6 / 6 / 10, CD-ROM 8 / 14 / 26, I/O ports 3, scratchpad and cache control 1, as on the console (within its 0.0-0.2 cycle noise). Still off by one: expansion 2 (12 / 27 / 57, console 11 / 26 / 56) and the SPU (18 / 18 / 40, console 18 / 18 / 39), from the recovery period after each access, which the test's loop does not quite cover in PCX. |
 | cpu/code-in-io | pass | Code in the scratchpad, the MDEC ports and the interrupt registers raises a bus error (IBE). Code in the DMA and SPU registers runs, as on the console. |
 | cpu/cop | pass | COP1-3 and LWC/SWC with the SR.CUn bit clear raise coprocessor unusable (LWC0/SWC0 need CU0 even in kernel mode). The invalid COP0 command `43E00000` does nothing on the console (no exception), and PCX does the same. Reserved instructions raise RI. The test's hook at kernel address 300h is called with the TCB holding EPC and Cause. |
 | cpu/io-access-bitwidth | fail | 51 of 64 lines match (was 40). Fixed: expansion 2 reads FFh, 16/32-bit CD-ROM stores become byte writes to the same port, the MDEC status after reset, SIO1 mode read-back. An 8/16-bit store to an I/O register now passes the CPU's whole register (`cpu.c`, `recomp.h`), so the DMA registers get the full value. JOY_MODE keeps only bits 0-5 and 8 (`sio.c`). Still wrong: no BIOS ROM to read (HLE BIOS), no open-bus upper halves (I_MASK, timers, SIO_CTRL) or expansion 3 pattern, GPUSTAT idle value (`gpu.c`). 32-bit stores to JOY_CTRL, SIO_CTRL and SPUCNT crash the console; PCX does not. |
@@ -176,3 +176,39 @@ The pixel counts include VRAM the test never writes (transparency always
 shows 447488 for that reason). Before these fixes, the hardware renderer's
 VRAM images were not read back from the graphics card. Its "before" counts
 come from the old renderer with that read-back added.
+
+## Memory timing (`[timing] memory`)
+
+`[timing] memory = 1` in `pcx.ini` (or `--timing-memory`, or
+`PSX_TIMING_MEMORY=1`) makes loads wait for the memory they read and sends
+stores through the 4-entry write queue (`memtime.c`). It is off by default.
+The access times come from psx-spx (memory control registers
+1F801000h-1F801020h, cache control FFFE0130h) and from the console results of
+cpu/access-time above; with it on, the HLE BIOS sets the boot values of those
+registers.
+
+The whole suite was run with both settings (`PSX_TIMING_MEMORY=1` for the
+second run):
+
+- Off: every result, console log and image is byte-identical to the build
+  before the setting was added.
+- On: the pass/fail counts are unchanged. timers matches 32 of 110 lines (37
+  with it off) and timer-dump 57 of 283 (60). The fixed-cycle delays read 2
+  cycles more than the console (1013 against 1011 for 1000 cycles): the
+  first counter read now takes 3 cycles, and the rest of PCX's loop costs 2
+  cycles more than the console's. Other changes: dma/chain-looping's work
+  loop takes 11008 ticks (7008 with it off, console 16040), cdrom/timing
+  shifts by under 100 cycles, cpu/io-access-bitwidth reads GPUSTAT bit 31
+  (odd/even line) at a different moment, and spu/toolbox shows the boot
+  values of the memory control registers. Line counts of all other tests
+  are the same.
+
+The seven test games were run for 3000 frames (`--fast --shot 300`) with
+both settings. Off: screenshots, VRAM, audio and logs are byte-identical to
+the build before. On: no crash, hang or broken picture, no XA sectors
+skipped. The CPU runs about 40% fewer instructions in the same game time,
+so loading and the intro movies reach each scene at a different frame.
+Crash Bandicoot's gameplay runs at a steady 25 fps (with it off it
+alternates between 25 and 33); the movies stay at 15 fps and Tekken 3 at
+20. The "VSync: timeout" message that every game's library prints at start
+with it off no longer appears.

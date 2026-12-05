@@ -584,11 +584,11 @@ same code paths but were not run.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | 2 MB RAM, mirrored in the first 8 MB, KUSEG/KSEG0/KSEG1 | | implemented | recomp.h:mem_r32 etc. |
-| RAM_SIZE register 1F801060h (mirroring config) | | partial (stored, no effect) | mem.c:io_write |
-| Memory control 1F801000h-1F801020h (base addresses, delays) | | partial (stored, no effect) | mem.c:io_write |
+| RAM_SIZE register 1F801060h (mirroring config) | | partial (stored, no effect on mirroring; reads 0B88h, the BIOS's value) | mem.c:io_write |
+| Memory control 1F801000h-1F801020h (base addresses, delays) | | partial (stored. With `[timing] memory = 1` the HLE BIOS sets the boot values (psx-spx) and the delay/size registers and COM_DELAY, as the program last set them, give the access times of expansion 1-3, the BIOS ROM, the SPU and the CD-ROM; see the timing row. With it off they read 0 until written, as before. Base addresses, window sizes and the DMA timing fields have no effect) | mem.c:io_write, memtime.c |
 | Scratchpad 1 KB at 1F800000h | | implemented (also reachable through KSEG1, which hardware does not allow) | recomp.h |
-| Cache control FFFE0130h (scratchpad / I-cache enable) | | partial (stored, no effect) | mem.c |
-| I-cache, cache isolation (SR bit 16) | | partial (isolated writes dropped; no I-cache) | recomp.h, cpu.c:cop0_write |
+| Cache control FFFE0130h (scratchpad / I-cache enable) | | partial (stored. With `[timing] memory = 1` the HLE BIOS sets 0001E988h and clearing bit 11 makes code fetches uncached; the scratchpad stays on) | mem.c, memtime.c |
+| I-cache, cache isolation (SR bit 16) | | partial (isolated writes dropped; no I-cache: every fetch from cached code costs nothing extra, so cache misses are not counted. With `[timing] memory = 1` a fetch from uncached code (KSEG1, or the cache off) costs a 32-bit load from its region) | recomp.h, cpu.c:cop0_write, interp_run |
 | BIOS ROM 1FC00000h (512 KB) | | not provided by design (reads 0: PCX does not ship ROM data; games reading the version string or Kanji font get nothing) | mem.c:io_read_ |
 | Expansion 1 1F000000h | | implemented (reads FFh, no ROM header) | mem.c:io_read_ |
 | Expansion 2 1F802000h (DUART, POST 1F802041h) | | partial (writes ignored, reads FFh: nothing connected) | mem.c:io_read_ |
@@ -598,6 +598,7 @@ same code paths but were not run.
 | Open bus (upper halves of 16-bit registers read as 32 bits, BIOS ROM, expansion 3) | | missing (read 0) | mem.c:io_read_ |
 | Unaligned access / bus error exceptions | | partial (bus error on instruction fetch from the scratchpad and I/O ports, see 1; no address-error or data bus-error exceptions) | cpu.c:interp_run |
 | Load delay slot | | implemented (interpreter) | cpu.c:step |
+| Memory access time (wait states) | RAM 5 cycles, scratchpad 1, I/O ports 3, expansion devices by their delay/size registers (ps1-tests cpu/access-time: 5-56); stores through a 4-entry write queue | partial (off by default; `[timing] memory = 1`, `--timing-memory` or `PSX_TIMING_MEMORY=1`. Loads stall by the region's time: RAM 5, I/O 3, cache control 1, scratchpad 1; BIOS ROM, expansion 1-3, SPU and CD-ROM from the psx-spx formula over the delay/size registers and COM_DELAY, with the recovery period between accesses and the 8/16-bit bus split into bus cycles; LWL/LWR/SWL/SWR count only the bytes they move. Stores cost one cycle unless the 4-entry write queue is full. Estimated, not documented: a queued store keeps the bus as long as a load would stall; loads do not wait for queued stores except on the expansion bus. Not modelled: RAM_SIZE bit 7, I-cache misses, DMA bus use. With it off every load and store costs one cycle, as before) | memtime.c, cpu.c:exec_one |
 
 ---
 

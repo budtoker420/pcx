@@ -494,7 +494,7 @@ static uint32_t io_read_(uint32_t p, int size) {
 void io_write(uint32_t p, uint32_t v, int size) {
     if (p >= 0x1F801000 && p < 0x1F803000) {
         uint32_t r = p - 0x1F801000;
-        if (r < 0x40) { memctrl[r >> 2] = v; return; }
+        if (r < 0x40) { memctrl[r >> 2] = v; mt_ctrl_changed(memctrl); return; }
         if (r >= 0x40 && r < 0x50) { sio_write(r, v, size); return; }
         if (r >= 0x50 && r < 0x60) {
             if (r == 0x58) sio1_mode = (uint16_t)(v & 0xFF);   /* bits 0-7 hold the mode */
@@ -536,5 +536,5 @@ void io_write(uint32_t p, uint32_t v, int size) {
         }
         return;
     }
-    if (p == 0x1FFE0130) { cache_ctrl = v; return; }
+    if (p == 0x1FFE0130) { cache_ctrl = v; mt_cache_ctrl(v); return; }
 }

@@ -9,6 +9,7 @@ void watch_init(void);
 static uint32_t ld_reg, ld_val, nl_reg, nl_val;   /* load delay slot (see LDSET) */
 static uint32_t g_wreg;                            /* register the current instruction wrote */
 static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt);
+static int exec_one_timed(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt);
 
 CPU g_cpu;
 uint32_t g_cpi = 384;   /* 1.5 cycles per instruction: the R3000A runs from its instruction cache at
@@ -435,10 +436,10 @@ void cpu_call(CPU *c, uint32_t addr) {
 /* ---------------------------------------------------------- interpreter */
 /* One instruction with the load delay: commit the previous instruction's
  * load after this one ran (unless this one overwrote the register). */
-static int step(CPU *c, uint32_t pc, uint32_t w, uint32_t *tgt) {
+static FORCEINLINE int step(CPU *c, uint32_t pc, uint32_t w, uint32_t *tgt) {
     uint32_t pr = ld_reg, pv = ld_val;
     nl_reg = 0; g_wreg = 0;
-    int k = exec_one(c, pc, w, tgt);
+    int k = g_timing_mem ? exec_one_timed(c, pc, w, tgt) : exec_one(c, pc, w, tgt);
     /* a write to the same register in the delay slot cancels the load */
     if (pr && g_wreg != pr) c->r[pr] = pv;
     ld_reg = nl_reg; ld_val = nl_val;
@@ -569,7 +570,15 @@ void watch_init(void) {
     if (e) { g_watch_addr = (uint32_t)strtoul(e, NULL, 16); const char *k = strchr(e, ','); if (k) g_watch_from = atoi(k + 1); }
 }
 
-static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
+/* Memory wait states (memtime.c), only with [timing] memory = 1. The
+ * instruction body is compiled twice, with and without them, so the default
+ * path runs the same code as without the setting. The base register is read
+ * again: the access left it unchanged, and a load writes its target only
+ * after the next instruction. */
+#define MT_LD(n) do { if (timed) mt_load(c, c->r[RS] + SIMM, (n)); } while (0)
+#define MT_ST(n) do { if (timed) mt_store(c, c->r[RS] + SIMM, (n)); } while (0)
+
+static FORCEINLINE int exec_body(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt, const int timed) {
     ADD_CYC(c, 1);
     switch (w >> 26) {
     case 0x00:
@@ -647,29 +656,31 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
         else if (RS & 0x10) gte_command(w & 0x1FFFFFF);
         else EXC(EXC_RI, 0);
         return K_NONE;
-    case 0x20: { uint32_t v = (uint32_t)(int8_t)mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
-    case 0x21: { uint32_t v = (uint32_t)(int16_t)mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
-    case 0x22: LDSET(RT, op_lwl(LDBASE(RT), c->r[RS] + SIMM)); return K_NONE;
-    case 0x23: { uint32_t v = mem_r32(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
-    case 0x24: { uint32_t v = mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
-    case 0x25: { uint32_t v = mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
-    case 0x26: LDSET(RT, op_lwr(LDBASE(RT), c->r[RS] + SIMM)); return K_NONE;
-    case 0x28: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFF); mem_w8(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
-    case 0x29: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFFFF); mem_w16(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
-    case 0x2A: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swl(c->r[RT], c->r[RS] + SIMM); return K_NONE;
-    case 0x2B: WSTORE(c->r[RS] + SIMM, c->r[RT]); mem_w32(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
-    case 0x2E: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swr(c->r[RT], c->r[RS] + SIMM); return K_NONE;
+    case 0x20: { uint32_t v = (uint32_t)(int8_t)mem_r8(c->r[RS] + SIMM); MT_LD(1); LDSET(RT, v); } return K_NONE;
+    case 0x21: { uint32_t v = (uint32_t)(int16_t)mem_r16(c->r[RS] + SIMM); MT_LD(2); LDSET(RT, v); } return K_NONE;
+    case 0x22: LDSET(RT, op_lwl(LDBASE(RT), c->r[RS] + SIMM)); MT_LD(((c->r[RS] + SIMM) & 3) + 1); return K_NONE;
+    case 0x23: { uint32_t v = mem_r32(c->r[RS] + SIMM); MT_LD(4); LDSET(RT, v); } return K_NONE;
+    case 0x24: { uint32_t v = mem_r8(c->r[RS] + SIMM); MT_LD(1); LDSET(RT, v); } return K_NONE;
+    case 0x25: { uint32_t v = mem_r16(c->r[RS] + SIMM); MT_LD(2); LDSET(RT, v); } return K_NONE;
+    case 0x26: LDSET(RT, op_lwr(LDBASE(RT), c->r[RS] + SIMM)); MT_LD(4 - ((c->r[RS] + SIMM) & 3)); return K_NONE;
+    case 0x28: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFF); mem_w8(c->r[RS] + SIMM, c->r[RT]); MT_ST(1); return K_NONE;
+    case 0x29: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFFFF); mem_w16(c->r[RS] + SIMM, c->r[RT]); MT_ST(2); return K_NONE;
+    case 0x2A: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swl(c->r[RT], c->r[RS] + SIMM); MT_ST(((c->r[RS] + SIMM) & 3) + 1); return K_NONE;
+    case 0x2B: WSTORE(c->r[RS] + SIMM, c->r[RT]); mem_w32(c->r[RS] + SIMM, c->r[RT]); MT_ST(4); return K_NONE;
+    case 0x2E: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swr(c->r[RT], c->r[RS] + SIMM); MT_ST(4 - ((c->r[RS] + SIMM) & 3)); return K_NONE;
     case 0x30: case 0x31: case 0x33: case 0x38: case 0x39: case 0x3B:   /* LWC/SWC 0, 1, 3: no effect */
         /* LWC0/SWC0 need SR.CU0 even in kernel mode (ps1-tests cpu/cop) */
         if (!((c->cop0[12] >> (28 + ((w >> 26) & 3))) & 1) && raise_exc(c, cur, EXC_CPU, (w >> 26) & 3, w, tgt) == K_EXC)
             return K_EXC;
         return K_NONE;
-    case 0x32: COP_CHECK(2); gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); return K_NONE;
-    case 0x3A: COP_CHECK(2); WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); return K_NONE;
+    case 0x32: COP_CHECK(2); gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); MT_LD(4); return K_NONE;
+    case 0x3A: COP_CHECK(2); WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); MT_ST(4); return K_NONE;
     default: EXC(EXC_RI, 0);
     }
     return K_NONE;
 }
+static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) { return exec_body(c, cur, w, tgt, 0); }
+static int exec_one_timed(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) { return exec_body(c, cur, w, tgt, 1); }
 
 /* Runs guest code from RAM until it returns to the caller's return address.
  * Used for code the static recompiler did not see (overlays loaded from the
@@ -696,6 +707,7 @@ static int fetch_error(CPU *c, uint32_t pc, uint32_t *tgt) {
  * where it was (the end of the function being run). */
 static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
     const uint32_t sp0 = c->r[29];
+    int uncached = 0;   /* [timing] memory: code fetched past the instruction cache (KSEG1 or cache off) */
     uint32_t p = pc & 0x1FFFFFFF;
     if (p < 0x200000 && !g_interp_seen[p >> 2]) {
         g_interp_seen[p >> 2] = 1;
@@ -708,10 +720,12 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         if (c->cyc >= c->evt) { g_event_pc = pc; ld_flush(c); run_events(c); }
         g_interp_insns++;
         uint32_t tgt = 0, t2 = 0;
+        if (uncached) mt_fetch(c, pc);
         int k = step(c, pc, mem_r32(pc), &tgt);
         if (k == K_NONE) { pc += 4; continue; }
         if (k != K_EXC) {
             g_in_delay = 1;   /* delay slot */
+            if (uncached) mt_fetch(c, pc + 4);
             if (step(c, pc + 4, mem_r32(pc + 4), &t2) == K_EXC) { k = K_EXC; tgt = t2; }
             g_in_delay = 0;
         }
@@ -759,5 +773,7 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
             pc = et;
             if (pc == ret && c->r[29] >= sp0) { ld_flush(c); return; }
         }
+        /* likewise, straight-line code stays in one segment */
+        uncached = g_timing_mem && (g_mt_uncached || (pc >> 29) == 5);
     }
 }

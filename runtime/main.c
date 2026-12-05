@@ -170,6 +170,9 @@ static void load_settings(void) {
         g_timing_gpu = GetPrivateProfileIntA("timing", "gpu", 0, host_ini_path()) != 0;
         if (e && *e) g_timing_gpu = atoi(e) != 0;
     }
+    /* memory wait states (memtime.c): [timing] memory = 1, PSX_TIMING_MEMORY=1 or --timing-memory */
+    g_timing_mem = GetPrivateProfileIntA("timing", "memory", 0, host_ini_path()) != 0;
+    { const char *e = getenv("PSX_TIMING_MEMORY"); if (e && *e) g_timing_mem = *e == '1'; }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -682,6 +685,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_level = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fast")) g_turbo = 1;
+        else if (!strcmp(argv[i], "--timing-memory")) g_timing_mem = 1;
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) { extern int g_gpu_scale; g_gpu_scale = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--cpi") && i + 1 < argc) g_cpi = (uint32_t)(atof(argv[++i]) * 256);
         else if (!strcmp(argv[i], "--input") && i + 1 < argc) parse_script(argv[++i]);
@@ -718,6 +722,7 @@ int main(int argc, char **argv) {
         snprintf(g_disc_path, sizeof g_disc_path, "%s", disc_path);
     }
     if (tty_arg) bios_set_tty(tty_arg);
+    if (g_timing_mem) LOG("timing: memory wait states on");
 
     g_frame = calloc((size_t)4096 * 2048, 4);
     cpu_init();

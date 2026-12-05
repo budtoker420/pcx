@@ -1362,6 +1362,19 @@ int bios_call(CPU *c, uint32_t addr) {
 }
 
 void bios_init(void) {
+    /* With memory timing on ([timing] memory = 1): memory control, DRAM
+     * control and cache control as the BIOS leaves them (psx-spx):
+     * expansion base addresses, the delay/size of each device on the
+     * expansion bus, COM_DELAY, and the instruction cache and scratchpad on.
+     * memtime.c takes the access times from them. With it off they stay 0
+     * (as before), since programs can read them back. */
+    if (g_timing_mem) {
+        static const uint32_t memctrl_boot[9] = { 0x1F000000, 0x1F802000, 0x0013243F, 0x00003022, 0x0013243F,
+                                                  0x200931E1, 0x00020843, 0x00070777, 0x00031125 };
+        for (int i = 0; i < 9; i++) io_write(0x1F801000 + i * 4, memctrl_boot[i], 4);
+        io_write(0x1F801060, 0x00000B88, 4);
+        io_write(0x1FFE0130, 0x0001E988, 4);
+    }
     memset(ev, 0, sizeof ev);
     memset(int_queue, 0, sizeof int_queue);
     hook_addr = 0;
