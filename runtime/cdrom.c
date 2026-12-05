@@ -62,6 +62,7 @@ static uint8_t data_fifo[2352];
 static int fifo_pos, fifo_len;
 static int sector_ready;
 static uint8_t last_header[8];
+static int header_valid;           /* a sector header has been read since power-on / disc change */
 
 /* Interrupt queue: a response waits while the previous IRQ is unacked. */
 typedef struct Resp { uint8_t irq; uint8_t n; uint8_t b[16]; } Resp;
@@ -96,8 +97,14 @@ static void queue_pump(void) {
 
 static void resp1(uint8_t irq, uint8_t a) { push_resp(irq, &a, 1); }
 static void resp_err(uint8_t code) { uint8_t b[2] = { (uint8_t)(stat | 1), code }; push_resp(5, b, 2); }
-/* Seek error (second response): INT5 with stat bit 2 and error 04h. */
-static void resp_seek_err(void) { uint8_t b[2] = { (uint8_t)(stat | 0x04), 0x04 }; push_resp(5, b, 2); }
+/* Seek error (second response): INT5 with stat bit 2 and error 04h. The
+ * drive stops its motor (the console then reports stat 04h); bit 2 stays
+ * until the next Getstat, seek, read or play. */
+static void resp_seek_err(void) {
+    stat = (uint8_t)((stat & ~0xE2) | 0x04);
+    uint8_t b[2] = { stat, 0x04 };
+    push_resp(5, b, 2);
+}
 
 /* ---------------------------------------------------------- disc i/o */
 /* A disc image is one or more BIN files (a cue sheet may give each track
@@ -431,7 +438,6 @@ static void read_event(uint64_t when) {
             /* ReadN/ReadS to a position past the lead-out: the seek fails
              * (INT5 stat+4, 04h) instead of the first INT1 */
             reading = 0;
-            stat &= ~0xE0;
             resp_seek_err();
             LOGN(2, "CD read: seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
             return;
@@ -466,6 +472,7 @@ static void read_event(uint64_t when) {
     }
     memcpy(last_header, tmp + 12, 4);
     memcpy(last_header + 4, tmp + 16, 4);
+    header_valid = 1;
     last_lba = cur_lba; have_last = 1;
     cur_lba++;
     sched_set(EV_CDREAD, when + sector_period(), read_event);
@@ -488,6 +495,7 @@ static void read_event(uint64_t when) {
 static void play_event(uint64_t when) {
     if (!playing) return;
     static uint8_t s[2352];
+    stat = (stat & ~0xE0) | 0x80 | 0x02;             /* the seek is over: playing */
     if (play_dir) {                                  /* fast forward / rewind */
         int64_t to = (int64_t)cur_lba + play_dir * 30;
         cur_lba = to < 0 ? 0 : (uint32_t)to;
@@ -537,7 +545,7 @@ static void start_play(uint32_t lba, int dir) {
     cur_lba = lba;
     play_track = track_of(lba);
     playing = 1; play_dir = dir;
-    stat = (stat & ~0xE0) | 0x80 | 0x02;             /* playing, motor on */
+    stat = (stat & ~0xE4) | 0x40 | 0x02;             /* seeking (only the seek bit), motor on */
     sched_set(EV_CDREAD, g_cpu.cyc + seek + sector_period(), play_event);
     LOGN(2, "CD play from sector %u (track %d)", lba, play_track);
 }
@@ -575,13 +583,22 @@ static int is_sbi(uint32_t lba) {
  * data with a failing CRC; the drive discards those and keeps reporting the
  * last valid Q, which is what the protection check looks for. */
 static void q_for_lba(uint32_t lba, uint8_t *q) {
-    while (lba > 0 && is_sbi(lba)) lba--;
-    int t = track_of(lba);
+    while (lba > 0 && lba < 0x80000000u && is_sbi(lba)) lba--;
+    if (lba < 0x80000000u && lba >= disc_sectors && disc_sectors) {   /* lead-out: track AAh */
+        uint32_t rel = lba - disc_sectors, ab = lba + 150;
+        q[0] = 0x41; q[1] = 0xAA; q[2] = 0x01;
+        q[3] = i2bcd(rel / 4500); q[4] = i2bcd((rel / 75) % 60); q[5] = i2bcd(rel % 75);
+        q[6] = 0;
+        q[7] = i2bcd(ab / 4500); q[8] = i2bcd((ab / 75) % 60); q[9] = i2bcd(ab % 75);
+        return;
+    }
+    int t = lba >= 0x80000000u ? 1 : track_of(lba);     /* before 00:02:00: track 1's pregap */
     /* within a track: relative time from INDEX 01; in the pregap before it
      * (INDEX 00) the relative time counts down to the track start */
-    int pregap = lba < tracks[t].start;
+    int pregap = (int32_t)lba < (int32_t)tracks[t].start;
     if (t < ntracks && lba >= tracks[t + 1].start - 150 && lba < tracks[t + 1].start && tracks[t + 1].audio) { t++; pregap = 1; }
-    uint32_t rel = pregap ? tracks[t].start - lba : lba - tracks[t].start, ab = lba + 150;
+    /* in the pregap the relative time counts down to 00:00:00 at its last sector */
+    uint32_t rel = pregap ? tracks[t].start - lba - 1 : lba - tracks[t].start, ab = lba + 150;
     q[0] = tracks[t].audio ? 0x01 : 0x41; q[1] = i2bcd(t); q[2] = pregap ? 0x00 : 0x01;
     q[3] = i2bcd(rel / 4500); q[4] = i2bcd((rel / 75) % 60); q[5] = i2bcd(rel % 75);
     q[6] = 0;
@@ -625,6 +642,7 @@ static void exec_command(uint8_t c) {
     case 0x01:                                                          /* Getstat (Nop) */
         resp1(3, stat);
         if (!shell_open) stat &= ~0x10;          /* shell-open flag clears once the lid is closed */
+        stat &= ~0x04;                           /* and the seek error flag */
         break;
     case 0x02:                                                          /* Setloc */
         /* packed BCD with ss < 60h and ff < 75h, else INT5(stat,10h) */
@@ -639,7 +657,9 @@ static void exec_command(uint8_t c) {
         break;
     case 0x06: case 0x1B:                                               /* ReadN/ReadS */
         resp1(3, stat);
-        stat = (stat & ~0xC0) | 0x02;
+        /* during the seek only the seek bit is set; read_event sets the
+         * read bit when the first sector arrives */
+        stat = (stat & ~0xE4) | 0x40 | 0x02;
         if (!seek_pending && !reading && have_last) cur_lba = last_lba;   /* resume: last sector once more */
         {
             uint32_t from = cur_lba, to = seek_pending ? seek_target : cur_lba;
@@ -681,9 +701,16 @@ static void exec_command(uint8_t c) {
         resp1(3, stat);
         break;
     case 0x0F: b[0] = stat; b[1] = mode; b[2] = 0; b[3] = filter_file; b[4] = filter_chan; push_resp(3, b, 5); break;
-    case 0x10: push_resp(3, last_header, 8); break;                     /* GetlocL */
+    case 0x10:                                                          /* GetlocL */
+        /* error 80h until a header has been read, during a seek (only
+         * subchannel data is decoded then), while playing CD-DA and with
+         * the disc spun down */
+        if (!header_valid || (stat & 0x40) || playing || !(stat & 0x02)) { resp_err(0x80); break; }
+        push_resp(3, last_header, 8);
+        break;
     case 0x11: {                                                        /* GetlocP */
         uint8_t q[10];
+        if (!(stat & 0x02)) { resp_err(0x80); break; }                  /* disc spun down */
         uint32_t lba = cur_lba > 0 ? cur_lba - (reading ? 1 : 0) : 0;
         q_for_lba(lba, q);
         b[0] = q[1]; b[1] = q[2]; b[2] = q[3]; b[3] = q[4]; b[4] = q[5]; b[5] = q[7]; b[6] = q[8]; b[7] = q[9];
@@ -705,7 +732,7 @@ static void exec_command(uint8_t c) {
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         have_last = 0;
-        stat = (stat & ~0xE0) | 0x40 | 0x02;
+        stat = (stat & ~0xE4) | 0x40 | 0x02;
         seek_failed = 0;
         if (seek_pending) {
             seek_pending = 0;
@@ -730,8 +757,8 @@ static void exec_command(uint8_t c) {
         uint32_t to = cur_lba;
         if (n >= 1 && n <= ntracks) { to = tracks[n].start; seek_pending = 0; }
         else if (seek_pending) { to = seek_target; seek_pending = 0; }
-        start_play(to, 0);
         resp1(3, stat);
+        start_play(to, 0);
         break;
     }
     case 0x04: case 0x05:                                               /* Forward / Backward */
@@ -743,6 +770,24 @@ static void exec_command(uint8_t c) {
         resp_err(0x40);
         break;
     }
+}
+
+/* SeekL ends on the target's data header, which GetlocL then reports.
+ * Sectors outside the image (the track 1 pregap) get a Mode 2 header with
+ * their position. */
+static void seekl_header(void) {
+    uint8_t s[2352];
+    if (tracks[track_of(cur_lba)].audio && cur_lba < 0x80000000u) return;
+    if (cdrom_read_raw_sector(cur_lba, s)) {
+        memcpy(last_header, s + 12, 4);
+        memcpy(last_header + 4, s + 16, 4);
+    } else {
+        uint32_t ab = cur_lba + 150;
+        memset(last_header, 0, sizeof last_header);
+        last_header[0] = i2bcd(ab / 4500); last_header[1] = i2bcd((ab / 75) % 60); last_header[2] = i2bcd(ab % 75);
+        last_header[3] = 2;
+    }
+    header_valid = 1;
 }
 
 /* When the first response to a command arrives (see the timing table). */
@@ -780,6 +825,7 @@ static void cmd_event(uint64_t when) {
         case 0x15: case 0x16:
             stat &= ~0x40;
             if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
+            if (pending_cmd == 0x15) seekl_header();                        /* SeekL finds the data header */
             resp1(2, stat);
             break;
         default:
@@ -815,7 +861,7 @@ int cdrom_close_shell(const char *path) {
     if (path) ok = cdrom_open(path);
     else close_disc();
     shell_open = 0;
-    cur_lba = 0; last_lba = 0;
+    cur_lba = 0; last_lba = 0; header_valid = 0;
     memset(xa_hist, 0, sizeof xa_hist);
     stat = (uint8_t)((stat & 0x10) | (ndfiles ? 0x02 : 0x00));   /* spins up; bit 4 until Getstat */
     LOG("CD: shell closed, %s", ndfiles ? "disc inserted" : "no disc");
@@ -922,4 +968,5 @@ void cdrom_init(void) {
     ie = 0x1F;
     nparams = nresp = resp_pos = 0;
     queue_len = 0;
+    header_valid = 0;
 }
