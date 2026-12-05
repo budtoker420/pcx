@@ -55,6 +55,7 @@ static void dma_schedule_done_at(int ch, uint64_t t) {
 }
 static void dma_schedule_done(int ch, uint32_t words) { dma_schedule_done_at(ch, g_cpu.cyc + 16 + words); }
 uint64_t mdec_out_finish(uint32_t n);
+uint32_t mdec_dma_read(void);
 
 static uint32_t ram_rd(uint32_t a) { uint32_t v; memcpy(&v, g_ram + (a & 0x1FFFFC), 4); return v; }
 static void ram_wr(uint32_t a, uint32_t v) { memcpy(g_ram + (a & 0x1FFFFC), &v, 4); WATCH(a & 0x1FFFFC); }
@@ -165,7 +166,7 @@ static void dma_run(int ch) {
     for (uint32_t i = 0; i < words; i++) {
         switch (ch) {
         case 0: mdec_write(0x820, ram_rd(addr)); break;
-        case 1: ram_wr(addr, mdec_read(0x820)); break;
+        case 1: ram_wr(addr, mdec_dma_read()); break;
         case 2: if (from_ram) gpu_gp0(ram_rd(addr)); else ram_wr(addr, gpu_read()); break;
         case 3: ram_wr(addr, cdrom_dma_read()); break;
         case 4: if (from_ram) spu_dma_write(ram_rd(addr)); else ram_wr(addr, spu_dma_read()); break;

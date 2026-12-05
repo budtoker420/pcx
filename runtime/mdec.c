@@ -23,6 +23,8 @@ static int last_word;              /* status bit 30: the last parameter word arr
 static uint32_t *out_buf;
 static uint32_t out_n, out_pos, out_cap;
 static int out_depth, out_signed, out_bit15;
+static uint32_t stat_cmd;          /* status bits 23-26: bits 25-28 of the last command word */
+static int no_cmd = 1;             /* no command since reset: status reads 80040000h */
 static int dma_in_on, dma_out_on;
 
 /* Decode speed: the MDEC needs about 448 cycles per 8x8 block, and stops
@@ -69,10 +71,14 @@ static int decode_block(const uint16_t **p, const uint16_t *end, const uint8_t *
         if (val < -0x400) val = -0x400;
         if (val > 0x3FF) val = 0x3FF;
         blk[q > 0 ? zagzig[k] : k] = val;
-        if (*p >= end) break;
+        /* the block is complete once its last coefficient (63) is written:
+         * no end code follows then (an FE00h that does is skipped as the
+         * next block's padding). Otherwise a code that takes k past 63
+         * ends it, normally FE00h. */
+        if (k >= 63 || *p >= end) break;
         n = *(*p)++;
         k += ((n >> 10) & 63) + 1;
-        if (k > 63) break;                   /* 0xFE00 ends the block */
+        if (k > 63) break;
         val = (sign10(n & 0x3FF) * qt[k] * q + 4) / 8;
     }
     /* separable IDCT with the uploaded scale table (basis[u][x] =
@@ -124,7 +130,14 @@ static void decode_macroblocks(const uint16_t *p, const uint16_t *end) {
                     px[(yy * 16 + xx) * 3] = (uint8_t)r;
                     px[(yy * 16 + xx) * 3 + 1] = (uint8_t)g;
                     px[(yy * 16 + xx) * 3 + 2] = (uint8_t)b;
-                    px15[yy * 16 + xx] = (uint16_t)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | (out_bit15 ? 0x8000 : 0));
+                    /* 8 to 5 bits rounds to nearest (saturating at 31):
+                     * measured against the console's 15-bit output, which is
+                     * on average half a step brighter than truncation */
+                    int r5 = (r + 4) >> 3, g5 = (g + 4) >> 3, b5 = (b + 4) >> 3;
+                    if (r5 > 31) r5 = 31;
+                    if (g5 > 31) g5 = 31;
+                    if (b5 > 31) b5 = 31;
+                    px15[yy * 16 + xx] = (uint16_t)(r5 | (g5 << 5) | (b5 << 10) | (out_bit15 ? 0x8000 : 0));
                 }
             if (out_depth == 2) emit_bytes(px, sizeof px);
             else for (int i = 0; i < 256; i += 2) out_push(px15[i] | ((uint32_t)px15[i + 1] << 16));
@@ -140,8 +153,11 @@ static void decode_macroblocks(const uint16_t *p, const uint16_t *end) {
             }
             if (out_depth == 1) emit_bytes(b8, 64);
             else {                           /* 4-bit: two pixels per byte, low nibble first */
-                uint8_t b4[32];
-                for (int i = 0; i < 32; i++) b4[i] = (uint8_t)((b8[i * 2] >> 4) | (b8[i * 2 + 1] & 0xF0));
+                /* 8 to 4 bits rounds to nearest, saturating at 15 (as the
+                 * console's 4-bit output shows) */
+                uint8_t b4[32], n4[64];
+                for (int i = 0; i < 64; i++) { int v = (b8[i] + 8) >> 4; n4[i] = (uint8_t)(v > 15 ? 15 : v); }
+                for (int i = 0; i < 32; i++) b4[i] = (uint8_t)(n4[i * 2] | (n4[i * 2 + 1] << 4));
                 emit_bytes(b4, 32);
             }
         }
@@ -176,12 +192,34 @@ static void execute(void) {
 }
 
 static void reset(void) {
+    stat_cmd = 0; no_cmd = 1;
     cmd = 0; cmd_words_left = 0; in_n = 0; busy = 0; last_word = 0;
     out_n = out_pos = 0;
 }
 
+/* Output word for DMA channel 1: colour macroblocks come out as 16x16
+ * pixels, row by row (the DMA puts the four 8x8 luma blocks in place). */
+uint32_t mdec_dma_read(void) { return out_pos < out_n ? out_buf[out_pos++] : 0; }
+
+/* Output word for a CPU read of 1F801820h: colour macroblocks come out as
+ * four 8x8 blocks (Y1 top left, Y2 top right, Y3, Y4), each row by row;
+ * the program puts them in place itself. Monochrome output is the same
+ * for both. */
+static uint32_t pio_read(void) {
+    if (out_pos >= out_n) return 0;
+    uint32_t i = out_pos++;
+    if (out_depth < 2) return out_buf[i];
+    uint32_t per_mb = out_depth == 2 ? 192 : 128;   /* words per macroblock */
+    uint32_t row8 = out_depth == 2 ? 6 : 4;          /* words per 8-pixel row */
+    uint32_t mb = i / per_mb, j = i % per_mb;
+    uint32_t blk = j / (per_mb / 4), k = j % (per_mb / 4);
+    uint32_t r = k / row8, c = k % row8;
+    uint32_t src = mb * per_mb + ((blk >> 1) * 8 + r) * row8 * 2 + (blk & 1) * row8 + c;
+    return src < out_n ? out_buf[src] : 0;
+}
+
 uint32_t mdec_read(uint32_t reg) {
-    if (reg == 0x820) return out_pos < out_n ? out_buf[out_pos++] : 0;
+    if (reg == 0x820) return pio_read();
     /* status */
     int out_empty = out_pos >= out_n;
     uint32_t s = 0;
@@ -190,7 +228,7 @@ uint32_t mdec_read(uint32_t reg) {
     if (busy || !out_empty) s |= 1u << 29;
     if (dma_in_on && cmd_words_left) s |= 1u << 28;
     if (dma_out_on && !out_empty) s |= 1u << 27;
-    s |= (uint32_t)out_depth << 25 | (uint32_t)out_signed << 24 | (uint32_t)out_bit15 << 23;
+    s |= stat_cmd;
     /* 18-16: block being output (Y1-Y4 = 0-3 by position in the 16x16
      * macroblock; mono: 4), or with an empty output the next input block
      * (colour starts with Cr = 4; mono Y = 4) */
@@ -200,11 +238,12 @@ uint32_t mdec_read(uint32_t reg) {
         blk = (out_pos % per_mb) * 4 / per_mb;
     }
     s |= blk << 16;
-    s |= cmd_words_left ? ((cmd_words_left - 1) & 0xFFFF) : 0xFFFF;
+    if (!no_cmd) s |= cmd_words_left ? ((cmd_words_left - 1) & 0xFFFF) : 0xFFFF;
     return s;
 }
 
 int mdec_out_ready(void) { return out_pos < out_n; }
+uint32_t mdec_out_avail(void) { return out_n - out_pos; }
 
 /* Cycle at which a DMA1 transfer of n words starting now is complete. */
 uint64_t mdec_out_finish(uint32_t n) {
@@ -223,6 +262,8 @@ void mdec_write(uint32_t reg, uint32_t v) {
     }
     if (!cmd_words_left) {                   /* new command */
         cmd = v;
+        stat_cmd = (v >> 2) & 0x07800000u;   /* shown in the status at once */
+        no_cmd = 0;
         uint32_t op = v >> 29;
         in_n = 0;
         if (op == 1) cmd_words_left = v & 0xFFFF;
