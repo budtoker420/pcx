@@ -32,13 +32,14 @@ SamplerState lin : register(s0);
    bits as in C, so every GPU gives the same colour and texel; float
    interpolation (the fallback) differs between vendors near texel edges. */
 struct VIn { float2 pos : POSITION; uint color : COLOR; float2 uv : TEXCOORD0; uint tex : TEX; uint misc : MISC;
-             int2 org : ORG; int4 ga : GA; int4 gb : GB; int4 gc : GC; int4 gd : GD; };
+             int2 org : ORG; int4 ga : GA; int4 gb : GB; int4 gc : GC; int4 gd : GD; int4 uvb : UVB; };
 /* w is always 1, so linear (noperspective) interpolation is exact and avoids a
    per-pixel divide whose precision is implementation-defined */
 struct VOut { float4 pos : SV_Position; noperspective float3 col : COLOR; noperspective float2 uv : TEXCOORD0;
               nointerpolation uint tex : TEX; nointerpolation uint misc : MISC;
               nointerpolation int2 org : ORG; nointerpolation int4 ga : GA; nointerpolation int4 gb : GB;
-              nointerpolation int4 gc : GC; nointerpolation int4 gd : GD; };
+              nointerpolation int4 gc : GC; nointerpolation int4 gd : GD;
+              nointerpolation int4 uvb : UVB; };
 
 VOut vs_prim(VIn i) {
   VOut o;
@@ -49,7 +50,7 @@ VOut vs_prim(VIn i) {
   o.pos = float4(p.x / rt_size.x * 2 - 1, 1 - p.y / rt_size.y * 2, 0, 1);
   o.col = float3(i.color & 255, (i.color >> 8) & 255, (i.color >> 16) & 255);
   o.uv = i.uv; o.tex = i.tex; o.misc = i.misc;
-  o.org = i.org; o.ga = i.ga; o.gb = i.gb; o.gc = i.gc; o.gd = i.gd;
+  o.org = i.org; o.ga = i.ga; o.gb = i.gb; o.gc = i.gc; o.gd = i.gd; o.uvb = i.uvb;
   return o;
 }
 
@@ -97,7 +98,14 @@ POut ps_prim(VOut i) {
   if ((misc & 32) && (word16(vram.Load(int3(hp.x & (1024 * scale - 1), hp.y & (512 * scale - 1), 0))) & 0x8000)) discard;   /* mask check */
   if (textured) {
     int2 uvi; uint2 frac16;
-    if (fixedp) { uvi = int2(at.w, atv) >> 12; frac16 = (uint2(atc) & 0xFFF) << 4; }
+    if (fixedp) {
+      /* up-scaled sub-pixels stay within the vertices' u, v range, as in
+         gpu.c raster(): past a top or left edge they would fetch a
+         neighbouring texel; the native sample is never changed */
+      int2 a = int2(at.w, atv);
+      if (!nat) a = clamp(a, i.uvb.xy, i.uvb.zw);
+      uvi = a >> 12; frac16 = (uint2(clamp(atc, i.uvb.xy, i.uvb.zw)) & 0xFFF) << 4;
+    }
     else {
       float2 uvb = i.uv + 1.0 / 512;
       float2 fl = floor(uvb);

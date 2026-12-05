@@ -104,6 +104,7 @@ typedef struct GpuVert {
     HwVert v;
     int32_t org[2];
     int32_t ga[4], gb[4], gc[4], gd[4];
+    int32_t uvb[4];     /* u, v range of the triangle's vertices (20.12): min u, min v, max u, max v */
 } GpuVert;
 
 typedef struct CB {
@@ -570,6 +571,7 @@ int d3d_init(void *hwnd) {
             { "GB", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 52, D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "GC", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 68, D3D11_INPUT_PER_VERTEX_DATA, 0 },
             { "GD", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 84, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            { "UVB", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 100, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         };
         if (!make_vs("vs_prim", &vs_prim, el, sizeof el / sizeof el[0]) || !make_vs("vs_full", &vs_full, NULL, 0) ||
             !make_ps("ps_prim", &ps_prim) || !make_ps("ps_upload", &ps_upload) || !make_ps("ps_copy", &ps_copy) || !make_ps("ps_readback", &ps_readback) ||
@@ -890,9 +892,19 @@ static void tri_setup(const HwVert *t, GpuVert *out) {
         for (int k = 0; k < 5; k++) { AA[0][k] = A[0][k]; AA[1][k] = A[i1][k]; AA[2][k] = A[i2][k]; }
         gpu_tri_planes(XX, YY, AA, gx, gy, base);
     }
+    /* as raster(): up-scaled sub-pixels stay within the vertices' u, v range */
+    int ulo = A[0][3], uhi = A[0][3], vlo = A[0][4], vhi = A[0][4];
+    for (int i = 1; i < 3; i++) {
+        if (A[i][3] < ulo) ulo = A[i][3];
+        if (A[i][3] > uhi) uhi = A[i][3];
+        if (A[i][4] < vlo) vlo = A[i][4];
+        if (A[i][4] > vhi) vhi = A[i][4];
+    }
     for (int i = 0; i < 3; i++) {
         GpuVert *g = &out[i];
         g->v = t[i];
+        g->uvb[0] = (int32_t)((uint32_t)ulo << 12); g->uvb[1] = (int32_t)((uint32_t)vlo << 12);
+        g->uvb[2] = (int32_t)((uint32_t)uhi << 12) | 0xFFF; g->uvb[3] = (int32_t)((uint32_t)vhi << 12) | 0xFFF;
         g->org[0] = X[0] * S; g->org[1] = Y[0] * S;
         for (int k = 0; k < 4; k++) { g->ga[k] = gx[k]; g->gb[k] = gy[k]; g->gc[k] = base[k]; }
         g->gd[0] = gx[4]; g->gd[1] = gy[4]; g->gd[2] = base[4]; g->gd[3] = area != 0;

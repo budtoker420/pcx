@@ -420,6 +420,20 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
     gpu_tri_planes(X, Y, A, gx, gy, base);
 
     int dith = st->dither && (pa->shaded || (pa->textured && !pa->raw));
+    /* Up-scaled sub-pixels take the plane at their centres, which along a
+     * triangle's top and left edges lie up to half a native pixel outside it:
+     * the texture coordinate there runs past the vertices' range and fetches
+     * a neighbouring texel of another image, seen as coloured dots along
+     * polygon seams. Those samples stay within the vertices' u and v range;
+     * the native sample (every pixel at 1x) is never changed. */
+    int32_t ulo = A[0][3], uhi = A[0][3], vlo = A[0][4], vhi = A[0][4];
+    for (int i = 1; i < 3; i++) {
+        if (A[i][3] < ulo) ulo = A[i][3];
+        if (A[i][3] > uhi) uhi = A[i][3];
+        if (A[i][4] < vlo) vlo = A[i][4];
+        if (A[i][4] > vhi) vhi = A[i][4];
+    }
+    ulo <<= 12; vlo <<= 12; uhi = (uhi << 12) | 0xFFF; vhi = (vhi << 12) | 0xFFF;
     int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
     for (int y = miny; y <= maxy; y++) {
         if (nth > 1 && ((y >> 3) % nth) != tid) continue;
@@ -455,6 +469,10 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
             int semi = pa->semi;
             int nx = x >> sh;   /* dither on the native pixel grid keeps the PS1 look */
             if (pa->textured) {
+                if (((x - v0.x) | (y - v0.y)) & ((1 << sh) - 1)) {   /* not the native sample */
+                    if (at[3] < ulo) at[3] = ulo; else if (at[3] > uhi) at[3] = uhi;
+                    if (at[4] < vlo) at[4] = vlo; else if (at[4] > vhi) at[4] = vhi;
+                }
                 uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pal);
                 if (sh == 0) gpu_clk_pending += 1;
                 if (!t) continue;
