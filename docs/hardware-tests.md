@@ -212,3 +212,23 @@ Crash Bandicoot's gameplay runs at a steady 25 fps (with it off it
 alternates between 25 and 33); the movies stay at 15 fps and Tekken 3 at
 20. The "VSync: timeout" message that every game's library prints at start
 with it off no longer appears.
+
+## All three timing settings together
+
+Run on the combined build (`gpu`, `dma` and `memory` merged), against the
+v0.3.0 build, with the cdrom tests reading the Crash Bandicoot disc:
+
+| Settings | Suite result lines that differ from v0.3.0 |
+|---|---|
+| All off (the default) | none; all 140 game screenshots and VRAM images are byte-identical too |
+| `gpu` only | none (only times inside gpu/bandwidth, dma/chopping and cpu/io-access-bitwidth output change) |
+| `dma` only | dma/chopping 1 -> 2 of 132 lines; dma/otc-test 15 of 15 checks; spu/memory-transfer 9 of 9 checks |
+| `memory` only | timers 37 -> 32 of 110 lines; timer-dump 60 -> 57 of 283 |
+| All three | dma/chopping 1 -> 4 of 132 lines, plus the `dma` and `memory` changes above |
+
+All seven games ran 3000 frames with each setting alone and with all three
+on: no crash, hang or error in the logs, and the pictures looked normal.
+Turning settings on moves each game's timing, so most screenshots land on
+other frames; Tekken 3's are unchanged with `gpu` alone. With all three on
+the interpreter runs about half as many instructions per frame as with all
+off (fewer cycles are free for the CPU), and fast-forward is faster.
