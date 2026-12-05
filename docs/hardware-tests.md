@@ -39,7 +39,7 @@ images are identical pixel for pixel.
 | GPU | 11 | 3 | 3 |
 | GTE | 2 | 0 | 0 |
 | MDEC | 0 | 9 | 0 |
-| SPU | 0 | 2 | 3 |
+| SPU | 1 | 1 | 3 |
 | Timers | 0 | 1 | 1 |
 | Input | 0 | 0 | 1 |
 
