@@ -100,12 +100,6 @@ Settings live in `pcx.ini` next to the exe, section `[video]`:
 
 `--renderer`, `--scale` and `--adapter` on the command line override them.
 
-Section `[timing]` turns on timing models that are still being tested. They
-are off by default:
-
-| Setting | Values |
-|---|---|
-| `gpu` | `0` (the default) or `1`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `--timing-gpu` on the command line or `PSX_TIMING_GPU=1` in the environment also turn it on |
 The log lists every adapter with its vendor and driver version and says which
 one is used. If the chosen card cannot run Direct3D 11 (feature level 11_0),
 the next card is tried, then WARP, then the software renderer. If the
@@ -119,10 +113,12 @@ Slot 2 holds a second card, `saves\<serial>\memcard2.mcd`, written only
 when a game saves to it; `[memcard] slot2 = 0` in `pcx.ini` leaves slot 2
 empty.
 
-Section `[timing]` holds console timing details that are off by default:
+Section `[timing]` turns on console timing models that are still being
+tested. They are off by default:
 
 | Setting | Values |
 |---|---|
+| `gpu` | `0` (the default) or `1`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `--timing-gpu` on the command line or `PSX_TIMING_GPU=1` in the environment also turn it on. |
 | `dma` | `0` (the default) or `1`: DMA transfers take the time they take on the console (per channel and block, with chopping), and the CPU waits while a transfer has the bus. `--timing-dma` or `PSX_TIMING_DMA=1` turns it on for one run. See [docs/hardware-coverage.md](docs/hardware-coverage.md), section 7. |
 
 ## Profiles (optional)
