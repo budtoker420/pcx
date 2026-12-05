@@ -56,6 +56,7 @@ static void dma_schedule_done_at(int ch, uint64_t t) {
 static void dma_schedule_done(int ch, uint32_t words) { dma_schedule_done_at(ch, g_cpu.cyc + 16 + words); }
 uint64_t mdec_out_finish(uint32_t n);
 uint32_t mdec_dma_read(void);
+uint32_t mdec_out_avail(void);
 
 static uint32_t ram_rd(uint32_t a) { uint32_t v; memcpy(&v, g_ram + (a & 0x1FFFFC), 4); return v; }
 static void ram_wr(uint32_t a, uint32_t v) { memcpy(g_ram + (a & 0x1FFFFC), &v, 4); WATCH(a & 0x1FFFFC); }
@@ -80,6 +81,8 @@ void dma_mdec_out_ready(void) {
     if (mdec_out_pending && (dma_chcr[1] & 0x01000000u)) { mdec_out_pending = 0; dma_run(1); }
 }
 
+static uint32_t ch1_left;   /* words still to move in a waiting MDEC-out transfer (0 = new) */
+
 static void dma_run(int ch) {
     uint32_t chcr = dma_chcr[ch];
     int sync = (chcr >> 9) & 3;
@@ -98,7 +101,7 @@ static void dma_run(int ch) {
         static uint16_t visit[0x80000];   /* walk number that last visited each word */
         static uint16_t walk;
         if (++walk == 0) { memset(visit, 0, sizeof visit); walk = 1; }
-        uint32_t n = 0, guard = 0;
+        uint32_t n = 0, guard = 0, sent = 0;
         for (;;) {
             if (visit[addr >> 2] == walk) {          /* back at a visited node: endless list */
                 dma_madr[ch] = addr;
@@ -114,6 +117,7 @@ static void dma_run(int ch) {
             g_gpu_packet_addr = addr;   /* for debugging: where the current packet lives */
             for (uint32_t i = 0; i < cnt; i++) gpu_gp0(ram_rd(addr + 4 + i * 4));
             n += cnt + 1;
+            sent += cnt;
             if ((hdr & 0x800000) || ++guard > 0x100000) break;
             addr = hdr & 0x1FFFFC;
         }
@@ -121,12 +125,13 @@ static void dma_run(int ch) {
         {
             extern uint64_t g_gpu_busy_until;
             uint64_t now = g_cpu.cyc;
-            uint32_t wait = g_gpu_busy_until > now + n ? (uint32_t)(g_gpu_busy_until - now) : n;
+            /* a list that carries no GP0 words does not wait for the GPU */
+            uint32_t wait = sent && g_gpu_busy_until > now + n ? (uint32_t)(g_gpu_busy_until - now) : n;
             dma_schedule_done(ch, wait);
         }
         return;
     }
-    if (ch == 4 && sync == 1 && !spu_dma_request(from_ram)) {
+    if (ch == 4 && (sync == 1 || !(chcr & 0x10000000u)) && !spu_dma_request(from_ram)) {
         /* SPU block transfers move only on the SPU's request, which it gives
          * in the matching transfer mode (SPUCNT bits 4-5: 2 = DMA write,
          * 3 = DMA read): until then the channel stays busy and waits */
@@ -151,8 +156,34 @@ static void dma_run(int ch) {
             static int warned;
             if (!warned) { warned = 1; LOG("DMA%d: chopping in sync mode %d (hangs on the console); ignored", ch, sync); }
         }
+        /* a block size or count of 0 means 10000h */
         uint32_t bs = dma_bcr[ch] & 0xFFFF, bc = dma_bcr[ch] >> 16;
+        if (!bs) bs = 0x10000;
+        if (!bc) bc = 0x10000;
         words = bs * bc;
+        if (words > 0x80000) {   /* more than all of RAM: only a program error asks for it */
+            static int warned;
+            if (!warned) { warned = 1; LOG("DMA%d: %u x %u words in sync mode 1; limited to 80000h", ch, bs, bc); }
+            words = 0x80000;
+        }
+        if (ch == 1 && ch1_left) { words = ch1_left; ch1_left = 0; }
+        if (ch == 1) {
+            /* MDEC out moves a block whenever the MDEC has data for it: a
+             * transfer longer than the decoded output takes what there is
+             * and then waits for more (the channel stays busy) */
+            uint32_t avail = mdec_out_avail();
+            if (avail < words) {
+                uint32_t n = avail;
+                for (uint32_t i = 0; i < n; i++) { ram_wr(addr, mdec_dma_read()); addr = (addr + step) & 0x1FFFFC; }
+                uint32_t left = words - n;
+                dma_madr[ch] = addr;
+                dma_bcr[ch] = (dma_bcr[ch] & 0xFFFF) | (((left + bs - 1) / bs) & 0xFFFF) << 16;
+                ch1_left = left;
+                mdec_out_pending = 1;
+                LOGN(2, "DMA1: %u of %u words available; waits for more MDEC output", n, words);
+                return;
+            }
+        }
     }
     if (ch == 6) {
         /* OTC: reverse-clear ordering table. */
@@ -160,6 +191,11 @@ static void dma_run(int ch) {
             ram_wr(addr, (i == words - 1) ? 0x00FFFFFF : ((addr - 4) & 0x1FFFFF));
             addr -= 4;
         }
+        /* On the console the CPU waits while the DMA owns the bus, so it
+         * never sees the channel busy. Completing at once with a CPU stall
+         * shifted two test games' audio by a few samples, so completion
+         * stays scheduled (16 + 1 cycle per word) until DMA stalls are
+         * modelled for every channel. */
         dma_schedule_done(ch, words);
         return;
     }
@@ -201,8 +237,36 @@ uint32_t dma_read(uint32_t r) {
     return 0;
 }
 
+/* Channels started (CHCR bit 24) while their DPCR enable bit was clear:
+ * they stay busy and begin when the enable bit is set. */
+static uint32_t dma_wait_enable;
+
+static void dma_start(int ch) {
+    uint32_t v = dma_chcr[ch];
+    int sync = (v >> 9) & 3;
+    if (!((dma_dpcr >> (ch * 4 + 3)) & 1)) {
+        dma_wait_enable |= 1u << ch;
+        LOGN(1, "DMA%d started with its DPCR enable clear (DPCR %08X): waits", ch, dma_dpcr);
+        return;
+    }
+    dma_wait_enable &= ~(1u << ch);
+    /* MDEC out waits for decoded data, as the hardware does */
+    if (ch == 1) LOGN(3, "MDEC out DMA start: %u words, output %s", (dma_bcr[1] & 0xFFFF) * (dma_bcr[1] >> 16),
+                      mdec_out_ready() ? "ready" : "not ready (waits)");
+    if (ch == 1 && !mdec_out_ready()) { mdec_out_pending = 1; return; }
+    /* sync mode 0 starts on the trigger bit (28); the SPU also starts it
+     * with its DMA request. The other modes start on the device's request. */
+    if (sync != 0 || (v & 0x10000000u) || ch == 4) dma_run(ch);
+    else if (ch == 6) LOGN(1, "OTC started without the trigger bit (CHCR %08X): waits", v);
+}
+
 void dma_write(uint32_t r, uint32_t v) {
-    if (r == 0xF0) { dma_dpcr = v; return; }
+    if (r == 0xF0) {
+        dma_dpcr = v;
+        for (int ch = 0; ch < 7; ch++)
+            if ((dma_wait_enable >> ch & 1) && ((v >> (ch * 4 + 3)) & 1) && (dma_chcr[ch] & 0x01000000u)) dma_start(ch);
+        return;
+    }
     if (r == 0xF4) {
         uint32_t ack = v & 0x7F000000u;
         dma_dicr = (dma_dicr & 0x7F000000u & ~ack) | (v & 0x00FF803Fu);
@@ -223,14 +287,9 @@ void dma_write(uint32_t r, uint32_t v) {
             g_gpu_dma_looping = 0;
             LOGN(1, "GPU DMA: endless linked list stopped by CHCR write %08X", v);
         }
-        if (v & 0x01000000u) {
-            int sync = (v >> 9) & 3;
-            /* MDEC out waits for decoded data, as the hardware does */
-            if (ch == 1) LOGN(3, "MDEC out DMA start: %u words, output %s", (dma_bcr[1] & 0xFFFF) * (dma_bcr[1] >> 16),
-                              mdec_out_ready() ? "ready" : "not ready (waits)");
-            if (ch == 1 && !mdec_out_ready()) { mdec_out_pending = 1; break; }
-            if (sync != 0 || (v & 0x10000000u) || ch == 6) dma_run(ch);
-        }
+        dma_wait_enable &= ~(1u << ch);
+        if (ch == 1) { ch1_left = 0; mdec_out_pending = 0; }
+        if (v & 0x01000000u) dma_start(ch);
         break;
     }
 }
