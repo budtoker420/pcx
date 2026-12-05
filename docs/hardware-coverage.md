@@ -472,18 +472,18 @@ same code paths but were not run.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented | mdec.c:decode_block |
-| Output depth 4/8/24/15 bit, signed, bit 15 | | implemented (15- and 4-bit round to nearest, as the console's output shows) | mdec.c:decode_macroblocks |
-| YUV to RGB | documented factors; exact fixed point unknown | implemented (8.8 fixed point; with the IDCT, about 63% of 24-bit output bytes match the console exactly, the rest are off by 1-3) | mdec.c:decode_macroblocks |
-| Cmd 2 quant tables (luma / chroma) | | implemented | mdec.c:execute |
-| Cmd 3 IDCT scale table | | implemented | mdec.c:execute |
+| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented | mdec.c:rle_halfword, idct |
+| Output depth 4/8/24/15 bit, signed, bit 15 | | implemented (15- and 4-bit round to nearest, as the console's output shows) | mdec.c:block_to_buffer |
+| YUV to RGB | documented factors; exact fixed point unknown | implemented (8.8 fixed point; with the IDCT, about 63% of 24-bit output bytes match the console exactly, the rest are off by 1-3; the IDCT in psx-spx and other roundings tried match less) | mdec.c:block_to_buffer |
+| Cmd 2 quant tables (luma / chroma) | | implemented | mdec.c:execute_table |
+| Cmd 3 IDCT scale table | | implemented | mdec.c:execute_table |
 | Cmd 0, 4-7 (no function) | | partial (ignored) | mdec.c:mdec_write |
 | Control 1F801824h reset, DMA in/out enable | | implemented | mdec.c:mdec_write |
 | Status bits 31, 29, 28, 27, 23-26, 0-15 | 23-26 from the command word at once; 80040000h after reset | implemented | mdec.c:mdec_read |
-| Status bit 30 (data-in FIFO full), 16-18 current block | | implemented (bit 30 = last word received) | mdec.c:mdec_read |
+| Status bit 30 (data-in FIFO full), 16-18 current block | | implemented (decode: the input FIFO holds 32 words, or the command's last words; tables: last word received. 16-18: the block in the block buffer, else the one being decoded) | mdec.c:mdec_read |
 | Decode speed pacing of DMA1 | | implemented (estimate) | mdec.c:mdec_out_finish |
 | Output order: DMA1 16x16 pixels, CPU reads four 8x8 blocks | | implemented | mdec.c:mdec_dma_read, pio_read |
-| Decoding while input arrives (32-word input FIFO, output FIFO) | | missing (a command is decoded when its last word arrives) | mdec.c:mdec_write |
+| Decoding while input arrives (32-word input FIFO, output FIFO) | | implemented (input read in 32-word pieces, one block in the run-length stage and one in the block buffer, 49-word output FIFO; sizes from the console's status in ps1-tests mdec/step-by-step-log, which PCX now matches at every step. DMA1 reads without the output limit) | mdec.c:run |
 
 ---
 
