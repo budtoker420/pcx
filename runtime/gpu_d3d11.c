@@ -30,6 +30,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "psx.h"
@@ -739,7 +740,7 @@ int d3d_present_soft(const uint32_t *px, int w, int h, double aspect) {
 /* ------------------------------------------------- hardware renderer */
 static GpuVert *verts;                /* pending batch */
 static int nverts, vb_pos;
-static int bat_blend, bat_x1, bat_y1, bat_x2, bat_y2, bat_valid;
+static int bat_blend, bat_x1, bat_y1, bat_x2, bat_y2, bat_valid, bat_wx;
 static int dirty, dx1, dy1, dx2, dy2;  /* native rect drawn since the last texture copy */
 
 static void mark_dirty(int x1, int y1, int x2, int y2) {   /* inclusive, native */
@@ -761,6 +762,23 @@ static void bind_vram_target(void) {
     viewport(0, 0, 1024.0f * S, 512.0f * S);
 }
 
+/* Primitives are drawn through a viewport larger than VRAM, so that no
+ * primitive the drawing area can show crosses its edge. Polygons, lines and
+ * rectangles are at most 1023 x 511 pixels, so one reaching the drawing area
+ * lies within x -1023..2046, y -511..1022 (native). Across the viewport edge a
+ * GPU may clip a triangle (WARP does; a large guard band does not), and the
+ * clipped edge, computed in floating point, can cover other pixels. Viewport
+ * sizes are powers of two, so positions stay exact, and at most 16384 pixels
+ * (the Direct3D 11 limit). The viewport starts at native (-1024, -512) and
+ * spans 4096 x 2048 native pixels; where 4096 does not fit (above 4x) it is
+ * a window at least 2048 wide that starts at bat_wx, a multiple of 1024 at or
+ * left of the primitives. */
+static int prim_vp_size(int native) {
+    int v = 1;
+    while (v < native * S && v < 16384) v <<= 1;
+    return v;
+}
+
 static void flush(void) {
     if (!nverts) return;
     UINT stride = sizeof(GpuVert), off = 0;
@@ -776,7 +794,12 @@ static void flush(void) {
     memcpy((GpuVert *)m.pData + vb_pos, verts, sizeof(GpuVert) * n);
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)vbuf, 0);
     bind_vram_target();
-    set_cb(0, 0, 0, 0, 0, 0, 0, 0, 1024.0f * S, 512.0f * S);
+    {
+        int vw = prim_vp_size(4096), vh = prim_vp_size(2048);
+        int vx = (vw >= 4096 * S ? -1024 : bat_wx) * S, vy = -512 * S;
+        viewport((float)vx, (float)vy, (float)vw, (float)vh);
+        set_cb(vx, vy, 0, 0, 0, 0, 0, 0, (float)vw, (float)vh);
+    }
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(ctx, layout);
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vbuf, &stride, &off);
@@ -860,6 +883,11 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p) {
         if (v[i].y > mxy) mxy = v[i].y;
     }
     int x1 = (int)mnx, y1 = (int)mny, x2 = (int)mxx, y2 = (int)mxy;
+    /* the viewport window used above 4x (see prim_vp_size) */
+    int wx = (int)floorf(mnx / 1024.0f) * 1024;
+    if (wx < -1024) wx = -1024;
+    if (wx > 1024) wx = 1024;
+    if (prim_vp_size(4096) >= 4096 * S) wx = 0;   /* one viewport covers all of it */
     if (x1 < p->da_x1) x1 = p->da_x1;
     if (y1 < p->da_y1) y1 = p->da_y1;
     if (x2 > p->da_x2) x2 = p->da_x2;
@@ -875,10 +903,10 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p) {
     else { passes[npass++] = 0; if (p->semi && p->smode == 0) passes[npass++] = 3; }
     for (int pi = 0; pi < npass; pi++) {
         int pass = passes[pi], blend = pass >= 2;
-        if (bat_valid && (blend != bat_blend || p->da_x1 != bat_x1 || p->da_y1 != bat_y1 ||
+        if (bat_valid && (blend != bat_blend || wx != bat_wx || p->da_x1 != bat_x1 || p->da_y1 != bat_y1 ||
                           p->da_x2 != bat_x2 || p->da_y2 != bat_y2)) flush();
         if (nverts + n > (1 << 16)) flush();
-        bat_blend = blend; bat_x1 = p->da_x1; bat_y1 = p->da_y1; bat_x2 = p->da_x2; bat_y2 = p->da_y2; bat_valid = 1;
+        bat_blend = blend; bat_wx = wx; bat_x1 = p->da_x1; bat_y1 = p->da_y1; bat_x2 = p->da_x2; bat_y2 = p->da_y2; bat_valid = 1;
         for (int i = 0; i + 2 < n; i += 3) {
             tri_setup(&v[i], &verts[nverts]);
             for (int k = 0; k < 3; k++, nverts++)
@@ -1135,11 +1163,17 @@ void hw_capture(uint32_t *out, int *w, int *h) {
     HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)out_staging, 0, D3D11_MAP_READ, 0, &m);
     if (FAILED(hr)) { check_hr(hr, "Map (capture)"); *w = *h = cap_w = cap_h = 0; return; }
     int bgra = fmt_vram == DXGI_FORMAT_B8G8R8A8_UNORM, ri = bgra ? 2 : 0, bi = bgra ? 0 : 2;
-    for (int j = 0; j < last_h; j++) {
-        const uint8_t *row = (const uint8_t *)m.pData + (size_t)j * m.RowPitch;
-        for (int i = 0; i < last_w; i++)
-            out[(size_t)j * last_w + i] = ((uint32_t)row[i * 4 + ri] << 16) | ((uint32_t)row[i * 4 + 1] << 8) | row[i * 4 + bi];
+    /* `out` holds at most 4096 x 2048 (main.c g_frame); at 8x a 640 x 480
+     * picture is 5120 x 3840, so it is saved at half size (every other pixel) */
+    int step = last_w > 4096 || last_h > 2048 ? 2 : 1, ow = last_w / step, oh = last_h / step;
+    for (int j = 0; j < oh; j++) {
+        const uint8_t *row = (const uint8_t *)m.pData + (size_t)j * step * m.RowPitch;
+        for (int i = 0; i < ow; i++) {
+            const uint8_t *px = row + (size_t)i * step * 4;
+            out[(size_t)j * ow + i] = ((uint32_t)px[ri] << 16) | ((uint32_t)px[1] << 8) | px[bi];
+        }
     }
+    *w = cap_w = ow; *h = cap_h = oh;
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)out_staging, 0);
 }
 

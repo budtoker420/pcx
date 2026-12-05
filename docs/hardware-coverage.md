@@ -298,6 +298,26 @@ bit is reported in GPUSTAT bit 10.
 | 29-30 | DMA direction | implemented | gpu.c:gpu_stat |
 | 31 | even/odd line | implemented (scanline parity / field) | gpu.c:gpu_stat |
 
+### 2.4 Host graphics (Direct3D 11)
+
+Not console hardware: how the hardware renderer uses the PC's graphics card.
+Checked on an AMD card and on WARP (December 2026); NVIDIA and Intel use the
+same code paths but were not run.
+
+| Item | Status | Where |
+|---|---|---|
+| Adapter choice | implemented (DXGI 1.6 high-performance order, else system order; pcx.ini `[video] adapter` = auto, warp, an index or part of a name; every adapter's vendor, memory and driver version is logged, and the one used with its feature level) | gpu_d3d11.c:enum_adapters, create_device, log_device |
+| Feature levels | implemented (11_1, then 11_0, on each hardware adapter, then WARP; if a hardware device cannot finish the set-up (swap chain, formats, shaders) WARP is tried next; without any device: GDI output and the software renderer) | gpu_d3d11.c:create_with, create_device, d3d_init |
+| Format support | implemented (every format is checked with CheckFormatSupport for the uses it has, with a second choice: VRAM RGBA8 or BGRA8, transfers R16_UINT or R32_UINT; no 16-bit colour format such as B5G5R5A1 is used) | gpu_d3d11.c:pick_format |
+| Cleared resources | implemented (every GPU texture is cleared when created; staging textures are only read after a full copy; buffers are written before use; the back buffer is cleared each frame) | gpu_d3d11.c:tex2d, blit |
+| Texel addressing | implemented (all VRAM, texture and palette reads are integer Load fetches; the only filtered read is the final scale to the window) | gpu_d3d11.hlsl |
+| Rasterisation | implemented (exact positions in power-of-two viewports larger than VRAM, so the GPU never clips a visible primitive; before, WARP clipped primitives that reached past VRAM and drew a few edge pixels differently) | gpu_d3d11.c:prim_vp_size, flush |
+| Swap chain | implemented (flip discard, then flip sequential, then blt discard; tearing allowed only when DXGI reports support; DXGI's Alt+Enter is turned off) | gpu_d3d11.c:create_swapchain |
+| Shaders | implemented (precompiled by fxc at build time when the Windows SDK is present; otherwise, or if the driver rejects the bytecode, compiled at run time with D3DCompile) | build.bat, gpu_d3d11.c:make_vs, make_ps |
+| Device loss | implemented (DXGI_ERROR_DEVICE_REMOVED, _RESET, _HUNG and _DRIVER_INTERNAL_ERROR from Present, Map, resizing or resource creation: the device and everything on it are recreated and VRAM is reloaded from the CPU copy; if no new device can be made, the game continues on the software renderer at the same internal resolution, up to 4x. Tested with PSX_FORCE_DEVICE_LOST, which simulates the loss at Present; a real driver reset (TDR) was not forced) | gpu_d3d11.c:check_hr, recover |
+| Debug layer | implemented, not run (on in `build.bat debug` builds and with PSX_D3D_DEBUG=1 when the Windows "Graphics Tools" optional feature is installed, else the device is made without it; errors and warnings go to the log through ID3D11InfoQueue, at most 500. The PC used for the checks did not have the layers) | gpu_d3d11.c:create_on, drain_info_queue |
+| Screenshots at 8x | implemented (saved at half size when larger than 4096 x 2048; before, at 8x a picture wider than 512 or taller than 256 native pixels overran the frame buffer and crashed PCX) | gpu_d3d11.c:hw_capture |
+
 ---
 
 ## 3. GTE (COP2)

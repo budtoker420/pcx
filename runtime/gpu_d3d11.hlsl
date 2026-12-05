@@ -41,7 +41,10 @@ struct VOut { float4 pos : SV_Position; noperspective float3 col : COLOR; nopers
 
 VOut vs_prim(VIn i) {
   VOut o;
-  float2 p = i.pos * scale + 0.5;   /* native integer grid on hi-res pixel centres */
+  /* native integer grid on hi-res pixel centres, relative to the viewport,
+     which starts at rect.xy (target pixels) and is rt_size big (powers of two,
+     so this is exact) */
+  float2 p = i.pos * scale + 0.5 - float2(rect.xy);
   o.pos = float4(p.x / rt_size.x * 2 - 1, 1 - p.y / rt_size.y * 2, 0, 1);
   o.col = float3(i.color & 255, (i.color >> 8) & 255, (i.color >> 16) & 255);
   o.uv = i.uv; o.tex = i.tex; o.misc = i.misc;

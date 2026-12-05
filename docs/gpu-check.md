@@ -62,6 +62,28 @@ Start the game normally (`pcx.exe`) and play for a few minutes:
   PCX runs. The game should carry on; PCX recovers if the graphics driver
   restarts.
 
+## Device loss check
+
+To check recovery from a lost graphics device without resetting the driver,
+set `PSX_FORCE_DEVICE_LOST` to a frame number before a headless run:
+
+```
+$env:PSX_FORCE_DEVICE_LOST = '450'
+pcx.exe --fast --frames 1800 --shot 300 --renderer hardware "<cue>"
+```
+
+The log shows `device lost at frame 450 ... recreating it` and then
+`recovered from the device loss`, and the screenshots after frame 450 are the
+same as those of a run without the variable. With `450,nodevice` PCX acts as
+if no new device could be made and continues on the software renderer. A
+screenshot taken in the frame of the loss repeats the previous one.
+
+Results on the PCs checked so far (December 2026): an AMD graphics card
+and WARP (`-Adapter warp`) both matched the reference on 100% of shot pixels
+in all images, for Crash Bandicoot and Tekken 3 at 1x and 4x. The device loss
+check gave screenshots identical to a run without a loss in all seven games
+tried.
+
 ## What to send back
 
 If anything fails, run the check again with `-Keep`. Then send:
