@@ -117,21 +117,16 @@ empty.
 `profiles/<id>/profile.ini` can describe a release: title, release text, whether
 an `.sbi` is required, and analysis hints (overlays, entry points) for the
 translator. A profile is matched by the SHA-1 of the disc's boot executable.
-Games run without one.
-
-| Profile | Game | Release |
-|---|---|---|
-| `profiles/spyro2-pal` | Spyro 2: Gateway to Glimmer | Europe (En,Fr,De,Es,It), SCES-02104 |
-| `profiles/tekken2-pal` | Tekken 2 | Europe, SCES-00255 |
-
-Also tested without a profile: Tekken 3 (Europe, Australia), SCES-01237.
+Games run without one. Profiles are not kept in git: write your own in
+`profiles/` (the format is in [profiles/README.md](profiles/README.md)), and
+`build.bat` compiles whatever is there into the exe.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `runtime/` | the program: CPU interpreter, BIOS, GPU (software and Direct3D 11), GTE, SPU, CD-ROM, MDEC, SIO, library and picker, Windows host |
-| `profiles/` | optional per-release profiles |
+| `profiles/` | optional per-release profiles (local, not in git) |
 | `tools/` | developer tools: disc reader, the MIPS-to-C reference recompiler and analysis (basis for the translator), test and profiling helpers |
 | `build/` | the program and your games, saves and settings (never commit or share) |
 | `obj/` | compiler output |

@@ -65,3 +65,7 @@ dist/
 .claude/
 # Release zips (tools/package.ps1)
 release/
+
+# Game profiles stay local: only the format description is tracked
+profiles/*
+!profiles/README.md
