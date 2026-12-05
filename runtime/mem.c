@@ -241,11 +241,16 @@ uint32_t dma_read(uint32_t r) {
 /* Channels started (CHCR bit 24) while their DPCR enable bit was clear:
  * they stay busy and begin when the enable bit is set. */
 static uint32_t dma_wait_enable;
+/* The real BIOS leaves DPCR at its reset value and the program's libraries
+ * enable the channels they use. The HLE BIOS may not do everything the real
+ * one does before a program starts, so channels count as enabled until the
+ * program writes DPCR for the first time. */
+static int dma_dpcr_written;
 
 static void dma_start(int ch) {
     uint32_t v = dma_chcr[ch];
     int sync = (v >> 9) & 3;
-    if (!((dma_dpcr >> (ch * 4 + 3)) & 1)) {
+    if (dma_dpcr_written && !((dma_dpcr >> (ch * 4 + 3)) & 1)) {
         dma_wait_enable |= 1u << ch;
         LOGN(1, "DMA%d started with its DPCR enable clear (DPCR %08X): waits", ch, dma_dpcr);
         return;
@@ -264,6 +269,7 @@ static void dma_start(int ch) {
 void dma_write(uint32_t r, uint32_t v) {
     if (r == 0xF0) {
         dma_dpcr = v;
+        dma_dpcr_written = 1;
         for (int ch = 0; ch < 7; ch++)
             if ((dma_wait_enable >> ch & 1) && ((v >> (ch * 4 + 3)) & 1) && (dma_chcr[ch] & 0x01000000u)) dma_start(ch);
         return;
