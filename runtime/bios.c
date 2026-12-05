@@ -18,17 +18,38 @@ static void card_queue(uint32_t spec);
 #define KRAM_PCB  0x0000AA00u     /* pointer to the current TCB */
 #define KSEG0(a) (0x80000000u | (a))
 
-/* The exception vector at 80000080h: by default four opcodes that enter the
- * BIOS handler (C(06h)). A game that writes its own handler there gets it
- * called on interrupts (cpu.c:exception_irq). */
+/* The exception vector at 80000080h: by default four opcodes that jump
+ * straight to the BIOS handler, whose address is also in the C(06h) table
+ * entry (as on the console, replacing that entry does not change where
+ * exceptions go). A game that writes its own handler there gets it called on
+ * interrupts (cpu.c:exception_irq). */
 static const uint32_t exc_vector[4] = {
-    0x241A00C0u,   /* addiu k0, zero, 0C0h */
+    0x3C1A8000u,   /* lui k0, 8000h */
+    0x275A0E80u,   /* addiu k0, k0, 0E80h  (KRAM_EXC_COPY: C(06h) ExceptionHandler) */
     0x03400008u,   /* jr k0 */
-    0x24090006u,   /* addiu t1, zero, 6   (C(06h) ExceptionHandler) */
     0x00000000u,
 };
-#define KRAM_EXC_COPY 0x00000E80u /* the same opcodes, where C(06h) points */
-#define KTABLE_BLANK  0x00000E00u /* where the A/B/C function table entries point */
+#define KRAM_EXC_COPY 0x00000E80u /* C(06h): handled by the HLE BIOS; holds a copy of the vector */
+
+/* The A, B and C function tables in kernel RAM (psx-spx: 200h, 874h, 674h).
+ * The code at A0h/B0h/C0h jumps through them, so a game that writes an entry
+ * replaces that function. Each entry starts out pointing at an address of
+ * its own in a stub area of kernel RAM; the CPU module hands a call or jump
+ * to any of these addresses (bios_entry) to the HLE function. A game that
+ * saves an entry and later calls it, after replacing it with its own
+ * function, so reaches the HLE function again. The stub area holds no code.
+ * C(06h), the exception handler, points at KRAM_EXC_COPY instead. */
+#define KTAB_A  0x00000200u
+#define KTAB_B  0x00000874u
+#define KTAB_C  0x00000674u
+#define NFN_A   0xC0u
+#define NFN_B   0x80u
+#define NFN_C   0x20u
+#define KSTUB_A 0x00001000u       /* NFN_A words */
+#define KSTUB_B 0x00001300u       /* NFN_B words */
+#define KSTUB_C 0x00001500u       /* NFN_C words, up to 1580h */
+#define KRAM_EXIT_DEFAULT 0x00000E00u /* ResetEntryInt's exit structure (30h bytes) */
+#define KRAM_VERSION      0x00000E40u /* GetSystemInfo(2)'s version string */
 
 /* ------------------------------------------------------------- events */
 typedef struct Event { uint32_t cls, spec, mode, func, status; } Event;
@@ -325,24 +346,31 @@ static int mc_select(const char *path) {
 }
 static uint8_t *mc_dir(int blk) { return mc + (blk + 1) * 128; }   /* blk 0..14 */
 
-static int mc_find(const char *name) {
+/* File names on the card have up to 20 characters. "?" matches any one
+ * character; "*" (firstfile2/nextfile only) matches all that follow. */
+static int name_match(const char *pat, const char *s, int star) {
+    for (int i = 0; i < 20; i++) {
+        if (star && pat[i] == '*') return 1;
+        if (pat[i] == '?' && s[i]) continue;
+        if (pat[i] != s[i]) return 0;
+        if (!pat[i]) return 1;
+    }
+    return 1;
+}
+/* first directory block with this status (51h a file, A1h a deleted file)
+ * whose name matches */
+static int mc_find(const char *name, uint8_t status) {
     for (int b = 0; b < 15; b++) {
         uint8_t *d = mc_dir(b);
-        if (d[0] == 0x51 && strncmp((char *)d + 10, name, 20) == 0) return b;
+        char nm[21]; memcpy(nm, d + 10, 20); nm[20] = 0;
+        if (d[0] == status && name_match(name, nm, 0)) return b;
     }
     return -1;
 }
 static int mc_next_block(int b) { uint16_t n; memcpy(&n, mc_dir(b) + 8, 2); return n == 0xFFFF ? -1 : n; }
-static int wildcard_match(const char *pat, const char *s) {
-    for (; *pat; pat++, s++) {
-        if (*pat == '*') return 1;
-        if (*pat == '?') { if (!*s) return 0; continue; }
-        if (*pat != *s) return 0;
-    }
-    return *s == 0;
-}
 
-typedef struct FileH { int used, first_blk, pos, size, mode, slot; } FileH;
+/* cd: a disc file; lba: its first sector; err: the handle's error number */
+typedef struct FileH { int used, first_blk, pos, size, mode, slot, cd; uint32_t lba, err; } FileH;
 static FileH fh[16];
 
 /* Card completion events are delivered on the next vblank, like the real
@@ -399,16 +427,46 @@ static const char *strip_dev(const char *p) {
     return col ? col + 1 : p;
 }
 
+/* File functions (B(32h)-B(36h), psx-spx "BIOS File Functions"). Handles
+ * 2-15 are files on a memory card ("bu00:", "bu10:") or on the disc
+ * ("cdrom:", read only, synchronous). Card files are read and written in
+ * whole 80h-byte sectors at 80h-aligned positions, as the BIOS requires.
+ * Failing calls set the error number that _get_errno (B(54h)) and, for a
+ * handle, _get_error (B(55h)) return. */
+enum { FE_NOENT = 0x02, FE_BADF = 0x09, FE_IO = 0x10, FE_EXIST = 0x11, FE_XDEV = 0x12,
+       FE_NODEV = 0x13, FE_INVAL = 0x16, FE_MFILE = 0x18, FE_NOSPC = 0x1C };
+static uint32_t file_errno;
+static uint32_t card_st[2] = { 1, 1 };   /* _card_status: 01h ready, 11h timeout (no card) */
+static uint32_t conf[3] = { 16, 4, 0x801FFF00u };   /* SetConf/GetConf: EvCBs, TCBs, stack top */
+static char cd_dir[128];                 /* B(40h) cd: current directory on the disc */
+static int disc_find(const char *path, uint32_t *lba, uint32_t *size);
+static int disc_user(uint32_t lba, uint8_t *out);
+
+static int is_cdrom(const char *path) { return !_strnicmp(path, "cdrom", 5) && strchr(path, ':'); }
+
 static int file_open(CPU *c, const char *path, uint32_t mode) {
-    if (mc_select(path) < 0) { LOG("open: unsupported device or no card: %s", path); return -1; }
+    (void)c;
+    if (is_cdrom(path)) {
+        uint32_t lba, size;
+        if (!disc_find(path, &lba, &size)) { file_errno = FE_NOENT; return -1; }
+        for (int i = 2; i < 16; i++) {
+            if (fh[i].used) continue;
+            fh[i] = (FileH){ 1, 0, 0, (int)size, (int)mode, 0, 1, lba, 0 };
+            return i;
+        }
+        file_errno = FE_MFILE;
+        return -1;
+    }
+    if (strncmp(path, "bu", 2) != 0) { LOG("open: unsupported device: %s", path); file_errno = FE_NODEV; return -1; }
+    if (mc_select(path) < 0) { LOG("open: no card: %s", path); file_errno = FE_IO; return -1; }
     const char *name = strip_dev(path);
-    int b = mc_find(name);
+    int b = mc_find(name, 0x51);
     if (mode & 0x200) {
-        if (b >= 0) return -1;
+        if (b >= 0) { file_errno = FE_EXIST; return -1; }
         int nblk = (mode >> 16) & 0xFFFF; if (!nblk) nblk = 1;
         int blocks[15], got = 0;
         for (int i = 0; i < 15 && got < nblk; i++) if ((mc_dir(i)[0] & 0xF0) == 0xA0) blocks[got++] = i;
-        if (got < nblk) return -1;
+        if (got < nblk) { file_errno = FE_NOSPC; return -1; }
         for (int i = 0; i < nblk; i++) {
             uint8_t *d = mc_dir(blocks[i]);
             memset(d, 0, 128);
@@ -423,20 +481,47 @@ static int file_open(CPU *c, const char *path, uint32_t mode) {
         b = blocks[0];
         LOG("open: created %s (%d blocks)", name, nblk);
     }
-    if (b < 0) return -1;
+    if (b < 0) { file_errno = FE_NOENT; return -1; }
     for (int i = 2; i < 16; i++) {
         if (!fh[i].used) {
             uint32_t sz; memcpy(&sz, mc_dir(b) + 4, 4);
-            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot };
+            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot, 0, 0, 0 };
             return i;
         }
     }
+    file_errno = FE_MFILE;
     return -1;
 }
 
+static FileH *file_handle(int fd) {
+    if (fd < 2 || fd >= 16 || !fh[fd].used) { file_errno = FE_BADF; return NULL; }
+    return &fh[fd];
+}
+static int file_fail(FileH *h, uint32_t err) { file_errno = err; h->err = err; return -1; }
+
 static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
-    if (fd < 2 || fd >= 16 || !fh[fd].used) return -1;
-    FileH *h = &fh[fd];
+    FileH *h = file_handle(fd);
+    if (!h) return -1;
+    if (h->cd) {                                   /* disc file: read only */
+        if (write) return 0;
+        if (len < 0 || h->pos >= h->size) return file_fail(h, FE_INVAL);
+        int done = 0;
+        uint8_t s[2048];
+        while (done < len && h->pos < h->size) {
+            if (!disc_user(h->lba + h->pos / 2048, s)) return file_fail(h, FE_IO);
+            int o = h->pos % 2048, n = 2048 - o;
+            if (n > len - done) n = len - done;
+            if (n > h->size - h->pos) n = h->size - h->pos;
+            for (int i = 0; i < n; i++) mem_w8(buf + done + i, s[o + i]);
+            done += n; h->pos += n;
+        }
+        LOG("read(fd %d, cdrom, buf %08X, len %d) -> %d", fd, buf, len, done);
+        return done;
+    }
+    if (len <= 0 || (len & 0x7F) || (h->pos & 0x7F) || h->pos >= h->size) {
+        LOG("%s(fd %d, len %d) at %d: not whole sectors inside the file", write ? "write" : "read", fd, len, h->pos);
+        return file_fail(h, FE_INVAL);
+    }
     int done = 0;
     mc_slot = h->slot;
     while (done < len && h->pos < h->size) {
@@ -462,22 +547,85 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
     return done;
 }
 
+/* lseek(fd, offset, type): 0 from the start, 1 from the current position.
+ * Type 2 (from the end) is bugged in the BIOS and leaves the position as it
+ * is here; others fail. A position past the end is not checked. */
+static int file_seek(int fd, int off, uint32_t type) {
+    FileH *h = file_handle(fd);
+    if (!h) return -1;
+    if (type == 0) h->pos = off;
+    else if (type == 1) h->pos += off;
+    else if (type != 2) return file_fail(h, FE_INVAL);
+    LOG("lseek(fd %d, %d, %u) -> %d", fd, off, type, h->pos);
+    return h->pos;
+}
+
+/* rename(old, new) on one card: 1, or 0 with the error number set */
+static int file_rename(const char *from, const char *to) {
+    if (strncmp(from, to, 5) != 0 || !strchr(to, ':')) { file_errno = FE_XDEV; return 0; }
+    if (mc_select(from) < 0) { file_errno = is_cdrom(from) ? FE_INVAL : FE_NODEV; return 0; }
+    int b = mc_find(strip_dev(from), 0x51);
+    if (b < 0) { file_errno = FE_NOENT; return 0; }
+    if (mc_find(strip_dev(to), 0x51) >= 0) { file_errno = FE_EXIST; return 0; }
+    uint8_t *d = mc_dir(b);
+    memset(d + 10, 0, 21);
+    strncpy((char *)d + 10, strip_dev(to), 20);
+    mc_checksum(d);
+    mc_save();
+    return 1;
+}
+
+/* erase(name): frees the file's blocks (status A1h/A2h/A3h: the links and
+ * the name stay, so undelete can bring it back) */
+static int file_erase(const char *path) {
+    if (mc_select(path) < 0) { file_errno = FE_NODEV; return 0; }
+    int b = mc_find(strip_dev(path), 0x51);
+    if (b < 0) { file_errno = FE_NOENT; return 0; }
+    for (int n = 0; b >= 0 && n < 15; n++) {
+        uint8_t *d = mc_dir(b); int nx = mc_next_block(b);
+        d[0] = 0xA0 | (d[0] & 0x0F); mc_checksum(d); b = nx;
+    }
+    mc_save();
+    return 1;
+}
+
+/* undelete(name): a deleted file whose blocks are all still free */
+static int file_undelete(const char *path) {
+    if (mc_select(path) < 0) { file_errno = FE_NODEV; return 0; }
+    const char *name = strip_dev(path);
+    int b = mc_find(name, 0xA1);
+    if (b < 0) { file_errno = FE_NOENT; return 0; }
+    uint8_t nm[21]; memcpy(nm, mc_dir(b) + 10, 20); nm[20] = 0;
+    if (mc_find((char *)nm, 0x51) >= 0) { file_errno = FE_EXIST; return 0; }
+    int chain[15], n = 0;
+    for (int k = b; k >= 0; k = mc_next_block(k)) {
+        uint8_t st = mc_dir(k)[0];
+        if (n == 15 || k > 14 || (st != (n ? 0xA2 : 0xA1) && st != 0xA3)) { file_errno = FE_IO; return 0; }
+        chain[n++] = k;
+        if (st == 0xA3) break;
+    }
+    for (int i = 0; i < n; i++) { uint8_t *d = mc_dir(chain[i]); d[0] = 0x50 | (d[0] & 0x0F); mc_checksum(d); }
+    mc_save();
+    return 1;
+}
+
 static uint32_t dir_iter_blk;
 static char dir_pattern[64];
 static uint32_t dir_entry_out;
 static int dir_slot;
+static uint32_t card_find_mode;          /* C(1Ah): 1 = firstfile2/nextfile find deleted files */
 
 static uint32_t dir_next(void) {
     mc_slot = dir_slot;
     for (; dir_iter_blk < 15; dir_iter_blk++) {
         uint8_t *d = mc_dir(dir_iter_blk);
-        if (d[0] != 0x51) continue;
+        if (d[0] != (card_find_mode == 1 ? 0xA1 : 0x51)) continue;
         char nm[21]; memcpy(nm, d + 10, 20); nm[20] = 0;
-        if (!wildcard_match(dir_pattern, nm)) continue;
+        if (!name_match(dir_pattern, nm, 1)) continue;
         uint32_t o = dir_entry_out, sz;
         memcpy(&sz, d + 4, 4);
         for (int i = 0; i < 20; i++) mem_w8(o + i, (uint8_t)nm[i]);
-        mem_w32(o + 20, 0x50);          /* attr */
+        mem_w32(o + 20, d[0] & 0xF0);   /* attr: 50h, or A0h for a deleted file */
         mem_w32(o + 24, sz);
         mem_w32(o + 28, 0);
         mem_w32(o + 32, dir_iter_blk + 1);
@@ -501,13 +649,19 @@ static int disc_user(uint32_t lba, uint8_t *out) {
     return 1;
 }
 
-/* "cdrom:\DIR\NAME.EXE;1" -> LBA and size of the file; 0 if not found */
+/* "cdrom:\DIR\NAME.EXE;1" -> LBA and size of the file; 0 if not found.
+ * A path without a leading "\" is in the directory set by cd (B(40h)). */
 static int disc_find(const char *path, uint32_t *lba, uint32_t *size) {
     uint8_t s[2048];
+    char full[256];
     const char *col = strchr(path, ':');
     if (col) {
         if (_strnicmp(path, "cdrom", 5) != 0) return 0;    /* cdrom: or cdrom0: only */
         path = col + 1;
+        if (*path != '\\' && *path != '/' && cd_dir[0]) {
+            snprintf(full, sizeof full, "%s\\%s", cd_dir, path);
+            path = full;
+        }
     }
     if (!disc_user(16, s) || memcmp(s + 1, "CD001", 5)) return 0;
     uint32_t dl, ds;
@@ -780,10 +934,6 @@ static int bios_libc(CPU *c, uint32_t fn) {
         for (uint32_t i = 0; p && a && i < old && i < b; i++) mem_w8(p + i, (uint8_t)mem_r8(a + i));
         if (a) heap_free(a);
         RET(p); return 1; }
-    case 0x3B: RET(0xFFFFFFFFu); return 1;                      /* std_in_getchar: no console input */
-    case 0x3C: tty_putc((int)a); RET(a); return 1;              /* std_out_putchar */
-    case 0x3D: if (a) mem_w8(a, 0); RET(a); return 1;           /* std_in_gets: empty line */
-    case 0x3E: tty_puts(a); RET(a); return 1;                   /* std_out_puts */
     case 0x3F: tty_printf(c); RET(0); return 1;                 /* printf */
     }
     return 0;
@@ -835,14 +985,7 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
     uint32_t a = A0, b = A1, n = A2;
     if (vec == 0xA0) {
         switch (fn) {
-        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: {   /* open/lseek/read/write/close: same as B32-B36 */
-            c->r[9] = 0x32 + fn;
-            return bios_call(c, 0xB0);
-        }
-        case 0x05: RET(0); return 1;                                 /* ioctl */
-        case 0x06: case 0x3A: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
-        case 0x08: RET(0xFFFFFFFFu); return 1;                       /* getc(fd): no input */
-        case 0x09: if (b == 1) tty_putc((int)a); RET(a); return 1;   /* putc(char, fd) */
+        case 0x3A: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
         case 0x0A: {                                                 /* todigit */
             int ch = (int)(a & 0xFF);
             RET(ch >= '0' && ch <= '9' ? ch - '0' : (ch >= 'a' && ch <= 'z' ? ch - 'a' + 10 : (ch >= 'A' && ch <= 'Z' ? ch - 'A' + 10 : 9999999)));
@@ -937,10 +1080,26 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x52: RET(0x801FFFF0u); return 1;                       /* GetSysSp */
         case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A: case 0x5B:
             RET(0); return 1;                                        /* _96_init/_bu_init/_96_remove/dummies */
-        case 0x9C: RET(0); return 1;                                 /* SetConf */
-        case 0x9D: mem_w32(a, 16); mem_w32(b, 4); mem_w32(n, 0x801FFF00u); RET(0); return 1;   /* GetConf */
+        case 0x9C: conf[0] = a; conf[1] = b; conf[2] = n; RET(0); return 1;   /* SetConf: values only */
+        case 0x9D: mem_w32(a, conf[0]); mem_w32(b, conf[1]); mem_w32(n, conf[2]); RET(0); return 1;   /* GetConf */
         case 0x9F: case 0xA2: case 0xA3: RET(0); return 1;           /* SetMemSize / (De)EnqueueCdIntr */
-        case 0xB4: RET(0); return 1;                                 /* GetSystemInfo */
+        case 0xB4: {                                                 /* GetSystemInfo(index) */
+            static const uint16_t half[9] = { 0, 0x400, 0, 0x200, 0, 0, 1, 1, 1 };   /* indices 6-0Eh */
+            RET(a == 0 ? 0x19951204u : a == 1 ? 3 : a == 2 ? KSEG0(KRAM_VERSION) : a == 5 ? 2048 :
+                a >= 6 && a <= 0x0E ? half[a - 6] : 0);
+            return 1;
+        }
+        case 0x35: {                                                 /* lsearch(key, base, n, size, cmp) */
+            uint32_t key = a, base = b, cnt = n, sz = A3, cmp = mem_r32(c->r[29] + 16);
+            for (uint32_t i = 0; i < cnt; i++)
+                if (!guest_cmp(c, cmp, key, base + i * sz)) { RET(base + i * sz); return 1; }
+            RET(0); return 1;
+        }
+        case 0xAF: {                                                 /* card_write_test(port) */
+            uint32_t r = card_info(a);
+            card_st[(a >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
+            card_queue(r); RET(1); return 1;
+        }
         }
     } else if (vec == 0xB0) {
         switch (fn) {
@@ -973,12 +1132,18 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x38: fatal("game called exit (BIOS %02X:%02X)", vec, fn); return 1;
         case 0x3A: RET(0xFFFFFFFFu); return 1;                       /* getc(fd) */
         case 0x3B: if (b == 1) tty_putc((int)a); RET(a); return 1;   /* putc(char, fd) */
-        case 0x40: RET(1); return 1;                                 /* cd */
-        case 0x44: case 0x46: RET(0); return 1;                      /* rename / undelete: not supported, report failure */
+        case 0x40: {                                                 /* cd(path): the disc's current directory */
+            char d[128];
+            read_guest_str(a, d, sizeof d);
+            if (is_cdrom(d)) { strncpy(cd_dir, strip_dev(d), sizeof cd_dir - 1); LOG("cd(%s)", d); }
+            RET(1); return 1;
+        }
         case 0x47: case 0x48: case 0x49: RET(0); return 1;           /* AddDrv / DelDrv / PrintInstalledDevices */
         case 0x51: case 0x53: RET(0xFFFFFFFFu); return 1;            /* Krom2RawAdd / Krom2Offset: -1, not available.
                                                                       * PCX does not ship the BIOS ROM font (docs/LEGAL.md) */
-        case 0x54: case 0x55: RET(0); return 1;                      /* GetLastError / GetLastFileError */
+        case 0x54: RET(file_errno); return 1;                        /* _get_errno */
+        case 0x55: RET(a < 2 ? 0 : a < 16 && fh[a].used ? fh[a].err : 0xFFFFFFFFu); return 1;   /* _get_error(fd) */
+        case 0x39: RET(0); return 1;                                 /* isatty: no DUART TTY, no device sets the flag */
         case 0x58: RET(0); return 1;                                 /* get_bu_callback_port */
         }
     } else if (vec == 0xC0) {
@@ -986,14 +1151,28 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x00: case 0x01: case 0x07: case 0x09: case 0x0C: case 0x0D: case 0x12: case 0x13: case 0x1C:
             RET(0); return 1;          /* kernel setup calls: the replacement BIOS is already set up */
         case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
+        case 0x04: {                                                 /* get_free_EvCB_slot */
+            int i = 0; while (i < NEVENTS && ev[i].status != EvStFREE) i++;
+            RET(i < NEVENTS ? (uint32_t)i : 0xFFFFFFFFu); return 1;
+        }
+        case 0x05: {                                                 /* get_free_TCB_slot */
+            int i = 1; while (i < NTHREADS && (th[i].used || i == th_cur)) i++;
+            RET(i < NTHREADS ? (uint32_t)i : 0xFFFFFFFFu); return 1;
+        }
+        case 0x1A: card_find_mode = a; RET(0); return 1;             /* set_card_find_mode */
+        case 0x1D: RET(card_find_mode); return 1;                    /* get_card_find_mode */
         }
     }
     return bios_dummy(c, vec, fn);
 }
 
-int bios_call(CPU *c, uint32_t vec) {
-    uint32_t fn = c->r[9] & 0xFF;
+static uint32_t stub_addr(uint32_t vec, uint32_t fn);
+static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
     char path[128];
+    /* A(00h)-A(09h) and A(3Bh)-A(3Eh) are the B(32h)-B(3Bh) and
+     * B(3Ch)-B(3Fh) functions (psx-spx, C(1Ch) AdjustA0Table) */
+    if (vec == 0xA0 && fn <= 0x09) { vec = 0xB0; fn += 0x32; }
+    else if (vec == 0xA0 && fn >= 0x3B && fn <= 0x3E) { vec = 0xB0; fn += 1; }
     if (vec == 0xA0) {
         switch (fn) {
         case 0x13: {                                          /* setjmp(buf) */
@@ -1019,9 +1198,12 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x43: exe_exec(c, A0, A1, A2); return 1;                                             /* Exec */
         case 0x51: read_guest_str(A0, path, sizeof path); load_exec(c, path, A1, A2); return 1;   /* LoadExec */
         case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
-        case 0xAB: case 0xAC:                                 /* _card_info / _card_async_load_directory */
-            card_queue(card_info(A0));
+        case 0xAB: case 0xAC: {                               /* _card_info / _card_load */
+            uint32_t r = card_info(A0);
+            card_st[(A0 >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
+            card_queue(r);
             RET(1); return 1;
+        }
         case 0xAD: RET(0); return 1;                         /* set_card_auto_format */
         }
     } else if (vec == 0xB0) {
@@ -1041,21 +1223,20 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x17: /* ReturnFromException */
             if (in_irq) longjmp(irq_jb, 1);
             return 1;
-        case 0x18: hook_addr = 0; return 1;
+        case 0x18:                                             /* ResetEntryInt: the default exit */
+            hook_addr = 0;                                     /* (same as no hook: ReturnFromException) */
+            mem_w32(KRAM_EXIT_DEFAULT, stub_addr(0xB0, 0x17));
+            mem_w32(KRAM_EXIT_DEFAULT + 4, EXC_STACK - 4);
+            for (int i = 8; i < 0x30; i += 4) mem_w32(KRAM_EXIT_DEFAULT + i, 0);
+            RET(KSEG0(KRAM_EXIT_DEFAULT)); return 1;
         case 0x19: hook_addr = A0; LOG("SetCustomExitFromException(%08X) ra=%08X", A0, mem_r32(A0)); return 1;
         case 0x32: read_guest_str(A0, path, sizeof path); RET(file_open(c, path, A1)); LOG("open(%s,%X) -> %d", path, A1, (int)c->r[2]); return 1;
-        case 0x33: {
-            int fd = (int)A0;
-            if (fd < 2 || fd >= 16 || !fh[fd].used) { RET(-1); return 1; }
-            if (A2 == 0) fh[fd].pos = (int)A1; else if (A2 == 1) fh[fd].pos += (int)A1;
-            LOG("lseek(fd %d, %d, %d) -> %d", fd, (int)A1, (int)A2, fh[fd].pos);
-            RET(fh[fd].pos); return 1;
-        }
+        case 0x33: RET(file_seek((int)A0, (int)A1, A2)); return 1;
         case 0x34: RET(file_rw(c, (int)A0, A1, (int)A2, 0)); return 1;
         case 0x35:                                             /* write(fd, buf, len); fd 1 is the console */
             if (A0 == 1) { for (uint32_t i = 0; i < A2; i++) tty_putc((int)mem_r8(A1 + i)); RET(A2); return 1; }
             RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
-        case 0x36: if ((int)A0 >= 2 && (int)A0 < 16) fh[A0].used = 0; RET(A0); return 1;
+        case 0x36: if (file_handle((int)A0)) { fh[A0].used = 0; RET(A0); } else RET(-1); return 1;   /* close */
         case 0x42:
             read_guest_str(A0, path, sizeof path);
             if ((dir_slot = mc_select(path)) < 0) { dir_slot = 0; RET(0); return 1; }
@@ -1065,13 +1246,12 @@ int bios_call(CPU *c, uint32_t vec) {
             RET(dir_next());
             return 1;
         case 0x43: dir_entry_out = A0; RET(dir_next()); return 1;
-        case 0x45: {
-            read_guest_str(A0, path, sizeof path);
-            if (mc_select(path) < 0) { RET(0); return 1; }
-            int b = mc_find(strip_dev(path));
-            if (b < 0) { RET(0); return 1; }
-            while (b >= 0) { uint8_t *d = mc_dir(b); int nx = mc_next_block(b); d[0] = 0xA0 | (d[0] & 0x0F); mc_checksum(d); b = nx; }
-            mc_save(); RET(1); return 1;
+        case 0x45: read_guest_str(A0, path, sizeof path); RET(file_erase(path)); return 1;      /* erase */
+        case 0x46: read_guest_str(A0, path, sizeof path); RET(file_undelete(path)); return 1;   /* undelete */
+        case 0x44: {                                             /* rename(old, new) */
+            char to[128];
+            read_guest_str(A0, path, sizeof path); read_guest_str(A1, to, sizeof to);
+            RET(file_rename(path, to)); LOG("rename(%s, %s) -> %u", path, to, c->r[2]); return 1;
         }
         case 0x5B: LOGN(1, "ChangeClearPad(%u)", A0); clear_pad = A0 != 0; return 1;
         case 0x3C: RET(0xFFFFFFFFu); return 1;                     /* std_in_getchar: no console input */
@@ -1079,13 +1259,16 @@ int bios_call(CPU *c, uint32_t vec) {
         case 0x3E: if (A0) mem_w8(A0, 0); RET(A0); return 1;       /* std_in_gets: empty line */
         case 0x3F: tty_puts(A0); RET(A0); return 1;                /* std_out_puts */
         case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
-        case 0x4D:                                               /* _card_info(port) */
-            card_queue(card_info(A0));
+        case 0x4D: {                                             /* _card_info(port) */
+            uint32_t r = card_info(A0);
+            card_st[(A0 >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
+            card_queue(r);
             RET(1); return 1;
+        }
         case 0x4E: case 0x4F: {                                  /* _card_write / _card_read */
             uint32_t port = A0, sec = A1, buf = A2;
             int slot = (port >> 4) & 1;
-            if (!mc_present(slot)) { card_queue(0x0100); RET(0); return 1; }   /* no card: timeout */
+            if (!mc_present(slot)) { card_st[slot] = 0x11; card_queue(0x0100); RET(0); return 1; }   /* no card: timeout */
             mc_slot = slot; mc_load();
             if (sec >= 1024) { card_queue(0x8000); RET(0); return 1; }
             uint8_t *p = mc + sec * 128;
@@ -1094,16 +1277,16 @@ int bios_call(CPU *c, uint32_t vec) {
                 else mem_w8(buf + i, p[i]);
             }
             if (fn == 0x4E) mc_save();
+            card_st[slot] = 0x01;
             card_queue(0x0004);
             LOGN(2, "_card_%s(port %X, sector %u)", fn == 0x4E ? "write" : "read", port, sec);
             RET(1); return 1;
         }
         case 0x50: RET(1); return 1;                             /* _new_card */
-        case 0x5C: RET(1); return 1;                             /* _card_status */
-        case 0x5D: RET(1); return 1;                             /* _card_wait */
+        case 0x5C: case 0x5D: RET(card_st[A0 & 1]); return 1;    /* _card_status / _card_wait(slot): never busy here */
         case 0x41:                                               /* format(dev) */
             read_guest_str(A0, path, sizeof path);
-            if (mc_select(path) < 0) { RET(0); return 1; }
+            if (mc_select(path) < 0) { file_errno = FE_NODEV; RET(0); return 1; }
             mc_format(); mc_save(); RET(1); return 1;
         case 0x56: RET(0x00000674); return 1;   /* GetC0Table */
         case 0x57: RET(0x00000874); return 1;   /* GetB0Table */
@@ -1127,19 +1310,75 @@ int bios_call(CPU *c, uint32_t vec) {
     return 0;
 }
 
+/* The HLE function an address stands for: a stub address that a table
+ * entry starts out with, or C(06h)'s KRAM_EXC_COPY. 0 for other addresses. */
+static int stub_decode(uint32_t addr, uint32_t *vec, uint32_t *fn) {
+    uint32_t p = addr & 0x1FFFFFFFu;
+    if (p == KRAM_EXC_COPY) { *vec = 0xC0; *fn = 0x06; return 1; }
+    if (p < KSTUB_A || p >= KSTUB_C + NFN_C * 4 || (p & 3)) return 0;
+    if (p < KSTUB_B) { *vec = 0xA0; *fn = (p - KSTUB_A) / 4; }
+    else if (p < KSTUB_C) { *vec = 0xB0; *fn = (p - KSTUB_B) / 4; }
+    else { *vec = 0xC0; *fn = (p - KSTUB_C) / 4; }
+    return 1;
+}
+static uint32_t stub_addr(uint32_t vec, uint32_t fn) {
+    return (vec == 0xA0 ? KSTUB_A : vec == 0xB0 ? KSTUB_B : KSTUB_C) + fn * 4;
+}
+
+/* 1 if a call or jump to this address enters the BIOS: the A0h/B0h/C0h
+ * vectors, or the address of a BIOS function (cpu.c) */
+int bios_entry(uint32_t addr) {
+    uint32_t p = addr & 0x1FFFFFFFu, v, f;
+    return p == 0xA0 || p == 0xB0 || p == 0xC0 || stub_decode(p, &v, &f);
+}
+
+/* A call or jump to a bios_entry() address. Through A0h/B0h/C0h the
+ * function number in r9 selects the table entry in kernel RAM, as on the
+ * console: an entry the game has replaced runs the game's function (in place
+ * of the HLE one, with the caller's registers and return address); an entry
+ * pointing at a BIOS function's address runs that function. Function numbers
+ * past the end of a table go to the HLE function of that number. */
+int bios_call(CPU *c, uint32_t addr) {
+    uint32_t p = addr & 0x1FFFFFFFu, vec, fn;
+    if (p == 0xA0 || p == 0xB0 || p == 0xC0) {
+        vec = p; fn = c->r[9] & 0xFF;
+        uint32_t base = vec == 0xA0 ? KTAB_A : vec == 0xB0 ? KTAB_B : KTAB_C;
+        uint32_t n = vec == 0xA0 ? NFN_A : vec == 0xB0 ? NFN_B : NFN_C;
+        if (fn < n) {
+            uint32_t e = mem_r32(base + fn * 4);
+            if (!stub_decode(e, &vec, &fn)) {
+                static uint8_t logged[3][256];
+                uint8_t *l = &logged[(p >> 4) - 0xA][c->r[9] & 0xFF];
+                if (!*l) { *l = 1; LOG("BIOS %02X:%02X: the game replaced this function; calling %08X (ra=%08X)", p, c->r[9] & 0xFF, e, c->r[31]); }
+                call_addr(c, e);
+                return 1;
+            }
+        }
+    } else if (!stub_decode(p, &vec, &fn)) {
+        fatal("bios_call: %08X is not a BIOS entry", addr);
+        return 0;
+    }
+    return bios_hle(c, vec, fn);
+}
+
 void bios_init(void) {
     memset(ev, 0, sizeof ev);
     memset(int_queue, 0, sizeof int_queue);
     hook_addr = 0;
-    /* Function tables in kernel RAM: games only peek at them (e.g. the Psy-Q
-     * exception-handler patch), so point every entry at a blank area. */
-    for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, KTABLE_BLANK);
-    for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, KTABLE_BLANK);
-    for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, KTABLE_BLANK);
-    /* exception vector, and C(06h) pointing at a copy of it, so a game's own
-     * handler can pass interrupts on to the BIOS */
+    /* Function tables in kernel RAM: each entry holds its function's stub
+     * address (see KTAB_A); A(00h)-A(09h) and A(3Bh)-A(3Eh) hold those of
+     * B(32h)-B(3Bh) and B(3Ch)-B(3Fh), as after AdjustA0Table. */
+    for (uint32_t i = 0; i < NFN_A; i++) mem_w32(KTAB_A + i * 4, stub_addr(0xA0, i));
+    for (uint32_t i = 0; i <= 0x09; i++) mem_w32(KTAB_A + i * 4, stub_addr(0xB0, 0x32 + i));
+    for (uint32_t i = 0x3B; i <= 0x3E; i++) mem_w32(KTAB_A + i * 4, stub_addr(0xB0, i + 1));
+    for (uint32_t i = 0; i < NFN_B; i++) mem_w32(KTAB_B + i * 4, stub_addr(0xB0, i));
+    for (uint32_t i = 0; i < NFN_C; i++) mem_w32(KTAB_C + i * 4, stub_addr(0xC0, i));
+    /* exception vector, and C(06h) pointing at the handler it jumps to, so a
+     * game's own handler can pass interrupts on to the BIOS */
     for (int i = 0; i < 4; i++) { mem_w32(0x80 + i * 4, exc_vector[i]); mem_w32(KRAM_EXC_COPY + i * 4, exc_vector[i]); }
-    mem_w32(0x00000674 + 6 * 4, KSEG0(KRAM_EXC_COPY));
+    mem_w32(KTAB_C + 6 * 4, KSEG0(KRAM_EXC_COPY));
+    { static const char ver[] = "PCX HLE BIOS";               /* GetSystemInfo(2) */
+      for (int i = 0; i < (int)sizeof ver; i++) mem_w8(KRAM_VERSION + i, (uint8_t)ver[i]); }
     /* table of tables: (address, size) of the PCB, TCB and EvCB arrays */
     mem_w32(0x108, KSEG0(KRAM_PCB)); mem_w32(0x10C, 4);
     mem_w32(0x110, KSEG0(KRAM_TCB)); mem_w32(0x114, NTHREADS * 0xC0);
@@ -1152,11 +1391,11 @@ void bios_init(void) {
 
 /* The game's replacement for A(40h) SystemErrorUnresolvedException: the
  * entry at 300h in the A-function table, which the kernel calls for an
- * exception nobody handles. 0 while the entry still points at the blank
- * area (the BIOS's own function, which hangs). */
+ * exception nobody handles. 0 while the entry still points at the BIOS's own
+ * function, which hangs. */
 uint32_t bios_unresolved_hook(void) {
-    uint32_t a = mem_r32(0x00000200 + 0x40 * 4);
-    return a == KTABLE_BLANK ? 0 : a;
+    uint32_t a = mem_r32(KTAB_A + 0x40 * 4), v, f;
+    return stub_decode(a, &v, &f) && v == 0xA0 && f == 0x40 ? 0 : a;
 }
 
 /* 1 if the game replaced the exception vector at 80000080h */

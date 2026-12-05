@@ -43,7 +43,8 @@ void exception_irq(CPU *c);
 
 /* bios.c */
 void bios_init(void);
-int bios_call(CPU *c, uint32_t vec);      /* vec = 0xA0/0xB0/0xC0 */
+int bios_entry(uint32_t addr);            /* a call/jump here enters the BIOS */
+int bios_call(CPU *c, uint32_t addr);     /* addr: A0h/B0h/C0h or a BIOS function's address */
 void bios_irq(CPU *c);                    /* runs chain + hooks; may longjmp */
 void bios_vblank_pads(void);
 int bios_vector_patched(void);            /* game installed its own 80000080h handler */

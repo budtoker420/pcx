@@ -398,9 +398,8 @@ void overlay_stats(char *out, int n) {
 static void interp_call(CPU *c, uint32_t pc);
 
 void call_addr(CPU *c, uint32_t addr) {
-    uint32_t p = addr & 0x1FFFFFFF;
-    if (p == 0xA0 || p == 0xB0 || p == 0xC0) {
-        bios_call(c, p);
+    if (bios_entry(addr)) {
+        bios_call(c, addr);
         return;
     }
     RecompFn fn = func_lookup(addr);
@@ -416,9 +415,8 @@ void call_addr(CPU *c, uint32_t addr) {
 static int g_entry_is_jump;
 static void interp_run(CPU *c, uint32_t pc, uint32_t ret);
 void jump_addr(CPU *c, uint32_t addr, uint32_t entry_ra) {
-    uint32_t p = addr & 0x1FFFFFFF;
-    if (p == 0xA0 || p == 0xB0 || p == 0xC0) {   /* BIOS stubs: li t2, vec; jr t2 */
-        bios_call(c, p);
+    if (bios_entry(addr)) {                       /* BIOS stubs: li t2, vec; jr t2 */
+        bios_call(c, addr);
         return;
     }
     RecompFn fn = func_lookup(addr);
@@ -487,7 +485,7 @@ enum { K_NONE, K_JR, K_JUMP, K_CALL, K_EXC };
  *    any, and resumes at the TCB's EPC, which the hook may have changed.
  *    Without one the console hangs in the BIOS's own A(40h): PCX delivers
  *    event F0000010h/1000h and stops with an error. An entry still pointing
- *    at the HLE BIOS's blank area is not a hook. A coprocessor-unusable
+ *    at the BIOS's own A(40h) is not a hook. A coprocessor-unusable
  *    exception with nothing to handle it is logged and the instruction runs,
  *    as before. */
 enum { EXC_IBE = 6, EXC_RI = 10, EXC_CPU = 11 };
@@ -724,7 +722,7 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         }
         trace_xfer(k == K_CALL ? 'c' : (k == K_JR ? 'r' : 'j'), pc, tgt);
         uint32_t tp = tgt & 0x1FFFFFFF;
-        int bios = (tp == 0xA0 || tp == 0xB0 || tp == 0xC0);
+        int bios = bios_entry(tp);
         if (k == K_CALL) {
             uint32_t link = pc + 8;
             ld_flush(c);
@@ -744,6 +742,11 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
                 if (pc == ret && c->r[29] >= sp0) return;
             }
             else pc = tgt;   /* a load in the delay slot stays pending for the target */
+        } else if (bios) {                 /* a plain jump into the BIOS: as jr */
+            ld_flush(c);
+            bios_call(c, tp);
+            pc = c->r[31];
+            if (pc == ret && c->r[29] >= sp0) return;
         } else {
             pc = tgt;
         }

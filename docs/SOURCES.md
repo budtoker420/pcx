@@ -87,8 +87,6 @@ come from somewhere other than psx-spx are listed for review in the
   SDK libraries. Either confirm that this knowledge came from observing game
   code, and reword the comment, or rewrite it from the psx-spx controller
   documentation.
-- `runtime/bios.c`, comment in `bios_init`: "the Psy-Q exception-handler
-  patch" names an SDK library behaviour.
 - `runtime/bios.c`: several function names differ from psx-spx's names
   (`OutdatedPadInitAndStart`/`OutdatedPadGetButtons` for B(15h)/B(16h),
   `SetCustomExitFromException` for B(19h) HookEntryInt, `OpenThread`/

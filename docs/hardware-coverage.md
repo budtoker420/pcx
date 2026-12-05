@@ -11,9 +11,12 @@ implements. Status was found by reading the dispatch code, not by guessing:
 - **missing**: not handled. For BIOS calls this usually means
   `bios_call()` ends in `fatal("unimplemented BIOS call")`.
 
-Paths are relative to the repository root. `bios.c:bios_call` is the main
-switch, `bios.c:bios_libc` holds the A0 C library and `bios.c:bios_more` holds the
-less common calls. A call that none of the three switches handles is fatal.
+Paths are relative to the repository root. `bios.c:bios_call` looks up the
+function in the A, B or C table in kernel RAM, as the console does, and runs
+the game's function if the game has replaced the entry. Otherwise
+`bios.c:bios_hle` is the main switch, `bios.c:bios_libc` holds the A0 C
+library and `bios.c:bios_more` holds the less common calls. A call that none
+of the three switches handles is fatal.
 
 Snapshot: written against the runtime as of December 2026.
 
@@ -25,20 +28,15 @@ Snapshot: written against the runtime as of December 2026.
 
 | Fn | Spec summary | Status | Where |
 |---|---|---|---|
-| A(00h)-A(04h) | open/lseek/read/write/close (same as B(32h)-B(36h)) | partial (`bu00:` and `bu10:`; `cdrom:` fails) | bios.c:bios_more -> bios_call B32-B36 |
-| A(05h) | ioctl(fd,cmd,arg) | partial (returns 0) | bios.c:bios_more |
-| A(06h) | exit(code) | implemented (fatal, ends the program) | bios.c:bios_more |
-| A(07h) | isatty(fd) | missing | - |
-| A(08h) | getc(fd) | partial (always -1) | bios.c:bios_more |
-| A(09h) | putc(char,fd) | partial (TTY fd 1 only) | bios.c:bios_more |
+| A(00h)-A(09h) | open, lseek, read, write, close, ioctl, exit, isatty, getc, putc: the B(32h)-B(3Bh) functions (the table entries hold their addresses, as after C(1Ch) AdjustA0Table) | as B(32h)-B(3Bh) | bios.c:bios_hle |
 | A(0Ah) | todigit(char) | implemented | bios.c:bios_more |
 | A(0Bh) | atof (broken on hardware: no COP1) | missing (harmless) | - |
 | A(0Ch)/A(0Dh) | strtoul / strtol | implemented | bios.c:bios_more |
 | A(0Eh)/A(0Fh) | abs / labs | implemented | bios.c:bios_libc |
 | A(10h)/A(11h) | atoi / atol | implemented | bios.c:bios_libc |
 | A(12h) | atob(src,dst) | implemented | bios.c:bios_more |
-| A(13h) | setjmp(buf): saves ra,sp,fp,s0-s7,gp | implemented | bios.c:bios_call |
-| A(14h) | longjmp(buf,val) | implemented (interpreted code continues at the restored ra; val returned as is) | bios.c:bios_call, cpu.c:interp_run |
+| A(13h) | setjmp(buf): saves ra,sp,fp,s0-s7,gp | implemented | bios.c:bios_hle |
+| A(14h) | longjmp(buf,val) | implemented (interpreted code continues at the restored ra; val returned as is) | bios.c:bios_hle, cpu.c:interp_run |
 | A(15h)-A(1Fh) | strcat, strncat, strcmp, strncmp, strcpy, strncpy, strlen, index, rindex, strchr, strrchr | implemented | bios.c:bios_libc |
 | A(20h)-A(23h) | strpbrk, strspn, strcspn, strtok | implemented | bios.c:bios_more |
 | A(24h) | strstr (bugged in the BIOS) | implemented (correct, not bug-compatible) | bios.c:bios_more |
@@ -51,22 +49,22 @@ Snapshot: written against the runtime as of December 2026.
 | A(31h) | qsort(base,n,size,cmp) | partial (insertion sort, element size <= 256) | bios.c:bios_more |
 | A(32h) | strtod (broken on hardware) | missing (harmless) | - |
 | A(33h)/A(34h) | malloc / free on the InitHeap area | partial (host-side block list, not the BIOS heap layout in RAM) | bios.c:heap_alloc/heap_free |
-| A(35h) | lsearch | missing | - |
+| A(35h) | lsearch(key,base,n,size,cmp) | implemented | bios.c:bios_more |
 | A(36h) | bsearch | implemented | bios.c:bios_more |
 | A(37h)/A(38h) | calloc / realloc | implemented | bios.c:bios_libc |
-| A(39h) | InitHeap(addr,size) | implemented | bios.c:bios_call |
+| A(39h) | InitHeap(addr,size) | implemented | bios.c:bios_hle |
 | A(3Ah) | _exit | implemented (fatal) | bios.c:bios_more |
-| A(3Bh)-A(3Eh) | getchar, putchar, gets, puts | partial (output goes to the log, no input) | bios.c:bios_libc |
+| A(3Bh)-A(3Eh) | getchar, putchar, gets, puts: the B(3Ch)-B(3Fh) functions | partial (output goes to the log, no input) | bios.c:bios_hle |
 | A(3Fh) | printf | partial (%s %d %i %c %u %x %X %o %p only) | bios.c:tty_printf |
-| A(40h) | SystemErrorUnresolvedException | implemented (fatal: the BIOS hangs) | bios.c:bios_more |
+| A(40h) | SystemErrorUnresolvedException | implemented (fatal: the BIOS hangs; a game's replacement in the table runs instead, for a direct call and for an unhandled exception) | bios.c:bios_more, bios_call, cpu.c:raise_exc |
 | A(41h) | LoadTest(file,hdr) | implemented (`cdrom:` files; returns pc0) | bios.c:exe_load |
 | A(42h) | Load(file,hdr) | implemented (header + text from the disc's ISO 9660 tree; drops stale compiled code) | bios.c:exe_load |
 | A(43h) | Exec(hdr,p1,p2) | implemented (memfill, stack, gp; saves/restores sp,fp,gp,ra,s0; returns 1) | bios.c:exe_exec |
-| A(44h) | FlushCache | implemented (re-verifies overlays) | bios.c:bios_call -> cpu.c:overlay_flush |
+| A(44h) | FlushCache | implemented (re-verifies overlays) | bios.c:bios_hle -> cpu.c:overlay_flush |
 | A(45h) | init_a0_b0_c0_vectors | missing | - |
 | A(46h)/A(47h) | GPU_dw / gpu_send_dma (CPU->VRAM rectangle) | implemented (synchronous) | bios.c:bios_more |
 | A(48h) | SendGP1Command | implemented | bios.c:bios_more |
-| A(49h) | GPU_cw (GP0 word) | implemented | bios.c:bios_call |
+| A(49h) | GPU_cw (GP0 word) | implemented | bios.c:bios_hle |
 | A(4Ah) | GPU_cwp(src,n) | implemented | bios.c:bios_more |
 | A(4Bh) | send_gpu_linked_list | implemented (synchronous) | bios.c:bios_more |
 | A(4Ch) | gpu_abort_dma | partial (no-op) | bios.c:bios_more |
@@ -81,7 +79,7 @@ Snapshot: written against the runtime as of December 2026.
 | A(5Fh)-A(64h) | dev_cd_open/read/close/firstfile/nextfile/chdir | missing | - |
 | A(65h)-A(6Eh) | dev_card_open/read/write/close/firstfile/nextfile/erase/undelete/format/rename | missing | - |
 | A(6Fh) | card_clear_error(fcb) | missing | - |
-| A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (stubs) | bios.c:bios_call |
+| A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (stubs) | bios.c:bios_hle |
 | A(73h)-A(77h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(78h) | CdAsyncSeekL | missing | - |
 | A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | implemented (logged once) | bios.c:bios_dummy |
@@ -93,24 +91,24 @@ Snapshot: written against the runtime as of December 2026.
 | A(95h) | CdInitSubFunc | missing | - |
 | A(96h)-A(99h) | AddCDROMDevice, AddMemCardDevice, AddDuartTtyDevice, add_nullcon_driver | missing | - |
 | A(9Ah)/A(9Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
-| A(9Ch) | SetConf(EvCB,TCB,stacktop) | partial (ignored) | bios.c:bios_more |
-| A(9Dh) | GetConf | implemented (10h EvCB, 4 TCB, 801FFF00h) | bios.c:bios_more |
+| A(9Ch) | SetConf(EvCB,TCB,stacktop) | partial (the values are kept for GetConf; nothing is reallocated or reset) | bios.c:bios_more |
+| A(9Dh) | GetConf | implemented (10h EvCB, 4 TCB, 801FFF00h, or the SetConf values) | bios.c:bios_more |
 | A(9Eh) | SetCdromIrqAutoAbort | missing | - |
 | A(9Fh) | SetMem(MB) | partial (ignored) | bios.c:bios_more |
 | A(A0h) | _boot | missing | - |
 | A(A1h) | SystemError(type,code) | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(A2h)/A(A3h) | EnqueueCdIntr / DequeueCdIntr | partial (no BIOS CD handler installed) | bios.c:bios_more |
-| A(A4h) | CdGetLbn(filename) | missing | - |
+| A(A4h) | CdGetLbn(filename) | missing (the `cdrom:` file functions are there, see B(32h)) | - |
 | A(A5h) | CdReadSector(count,sector,buf) | missing | - |
 | A(A6h) | CdGetStatus | missing | - |
 | A(A7h)-A(AAh), A(AEh) | bufs_cb_0..4 (card callbacks) | missing | - |
 | A(ABh) | _card_info(port) | implemented (event shortly after; both slots, timeout if slot 2 is turned off) | bios.c:card_info |
-| A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_call |
-| A(ADh) | _card_auto(flag) | partial (ignored) | bios.c:bios_call |
-| A(AFh) | card_write_test | missing | - |
+| A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_hle |
+| A(ADh) | _card_auto(flag) | partial (ignored) | bios.c:bios_hle |
+| A(AFh) | card_write_test(port) | implemented (as _card_info: event shortly after; there is no card-changed flag to reset) | bios.c:bios_more |
 | A(B0h), A(B1h), A(B3h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | A(B2h) | ioabort_raw | missing | - |
-| A(B4h) | GetSystemInfo(index) | partial (always 0) | bios.c:bios_more |
+| A(B4h) | GetSystemInfo(index) | implemented (date 19951204h, flags 3, RAM 2048 KB and the documented halfwords; index 2 points at PCX's own version string, not Sony's) | bios.c:bios_more |
 | A(B5h)-A(BFh) | N/A (jump to 0) | missing (fatal) | - |
 
 ### 1.2 B0 functions (`call 0xB0`)
@@ -124,48 +122,48 @@ Snapshot: written against the runtime as of December 2026.
 | B(06h) | restart_timer | implemented | bios.c:bios_more |
 | B(07h) | DeliverEvent(class,spec) | implemented | bios.c:deliver_event |
 | B(08h) | OpenEvent(class,spec,mode,func), handle F1000000h+n | implemented (32 slots) | bios.c:open_event |
-| B(09h) | CloseEvent | implemented | bios.c:bios_call |
+| B(09h) | CloseEvent | implemented | bios.c:bios_hle |
 | B(0Ah) | WaitEvent (blocks until ready) | implemented (0 if disabled; blocks, skipping to the next hardware event; returns 0 for callback events and after 10 s instead of hanging) | bios.c:wait_event |
-| B(0Bh) | TestEvent | implemented | bios.c:bios_call |
-| B(0Ch)/B(0Dh) | EnableEvent / DisableEvent | implemented | bios.c:bios_call |
+| B(0Bh) | TestEvent | implemented | bios.c:bios_hle |
+| B(0Ch)/B(0Dh) | EnableEvent / DisableEvent | implemented | bios.c:bios_hle |
 | B(0Eh) | OpenTh(pc,sp,gp), handle FF000000h+n | implemented (8 slots, host fibers) | bios.c:open_thread |
 | B(0Fh) | CloseTh | implemented | bios.c:bios_more |
 | B(10h) | ChangeTh | partial (fatal inside an IRQ handler) | bios.c:change_thread |
 | B(11h), B(24h)-B(29h), B(2Ch)-B(31h) | jump to 0 | missing (fatal) | - |
-| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | implemented (port 2 = XInput controller 2 when connected, else absent) | bios.c:bios_call, bios_vblank_pads |
-| B(13h)/B(14h) | StartPAD2 / StopPAD2 | implemented | bios.c:bios_call |
-| B(15h) | PAD_init2(type,dest) | implemented | bios.c:bios_call |
+| B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | implemented (port 2 = XInput controller 2 when connected, else absent) | bios.c:bios_hle, bios_vblank_pads |
+| B(13h)/B(14h) | StartPAD2 / StopPAD2 | implemented | bios.c:bios_hle |
+| B(15h) | PAD_init2(type,dest) | implemented | bios.c:bios_hle |
 | B(16h) | PAD_dr | implemented | bios.c:bios_more |
-| B(17h) | ReturnFromException | implemented (longjmp out of the HLE IRQ) | bios.c:bios_call |
-| B(18h) | ResetEntryInt | implemented | bios.c:bios_call |
-| B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_call / bios_irq |
+| B(17h) | ReturnFromException | implemented (longjmp out of the HLE IRQ) | bios.c:bios_hle |
+| B(18h) | ResetEntryInt | implemented (returns the default exit structure: ReturnFromException, exception stack top - 4) | bios.c:bios_hle |
+| B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_hle / bios_irq |
 | B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(20h) | UnDeliverEvent | implemented | bios.c:bios_more |
-| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`; read/write synchronous; async mode returns 0 + event) | bios.c:file_open/file_rw |
+| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`: create, "?" in names, whole 80h-byte sectors at aligned positions, read/write synchronous, async mode returns 0 + event; `cdrom:` read only, synchronous, any length; error numbers set; no `tty:` device) | bios.c:file_open/file_rw/file_seek |
 | B(37h) | ioctl | partial (returns 0) | bios.c:bios_more |
 | B(38h) | exit | implemented (fatal) | bios.c:bios_more |
-| B(39h) | isatty | missing | - |
+| B(39h) | isatty | implemented (0: no device has the DUART TTY flag) | bios.c:bios_more |
 | B(3Ah)/B(3Bh) | getc / putc | partial | bios.c:bios_more |
-| B(3Ch)-B(3Fh) | getchar, putchar, gets, puts | partial (log only) | bios.c:bios_call |
-| B(40h) | cd(name) | partial (returns 1) | bios.c:bios_more |
-| B(41h) | format(dev) | implemented (`bu00:` / `bu10:`) | bios.c:bios_call |
-| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` and `bu10:`) | bios.c:dir_next |
-| B(44h) | rename | missing (returns failure) | bios.c:bios_more |
-| B(45h) | erase | implemented | bios.c:bios_call |
-| B(46h) | undelete | missing (returns failure) | bios.c:bios_more |
+| B(3Ch)-B(3Fh) | getchar, putchar, gets, puts | partial (log only) | bios.c:bios_hle |
+| B(40h) | cd(name) | implemented (`cdrom:` paths without a leading "\" are looked up there; returns 1) | bios.c:bios_more, disc_find |
+| B(41h) | format(dev) | implemented (`bu00:` / `bu10:`) | bios.c:bios_hle |
+| B(42h)/B(43h) | firstfile2 / nextfile | implemented (`bu00:` and `bu10:`; "?" and "*"; deleted files in find mode 1) | bios.c:dir_next |
+| B(44h) | rename | implemented (same card only; error numbers 02h, 11h, 12h) | bios.c:file_rename |
+| B(45h) | erase | implemented | bios.c:file_erase |
+| B(46h) | undelete | implemented (while all the file's blocks are still free) | bios.c:file_undelete |
 | B(47h)-B(49h) | AddDrv, DelDrv, PrintInstalledDevices | partial (stubs) | bios.c:bios_more |
-| B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_call |
-| B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_call |
-| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; completion event later) | bios.c:bios_call |
-| B(50h) | _new_card | partial (returns 1) | bios.c:bios_call |
+| B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_hle |
+| B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_hle |
+| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; completion event later) | bios.c:bios_hle |
+| B(50h) | _new_card | partial (returns 1) | bios.c:bios_hle |
 | B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | partial by design (returns -1, "not available": PCX does not ship Sony's font or ROM data, see [LEGAL.md](LEGAL.md)) | bios.c:bios_more |
 | B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
-| B(54h)/B(55h) | _get_errno / _get_error | partial (always 0) | bios.c:bios_more |
-| B(56h)/B(57h) | GetC0Table / GetB0Table | implemented (674h / 874h) | bios.c:bios_call |
+| B(54h)/B(55h) | _get_errno / _get_error(fd) | implemented (02h, 09h, 10h, 11h, 12h, 13h, 16h, 18h, 1Ch from the file functions; FFFFFFFFh for an unused handle) | bios.c:bios_more |
+| B(56h)/B(57h) | GetC0Table / GetB0Table | implemented (674h / 874h; entries the game writes are followed) | bios.c:bios_hle |
 | B(58h) | _card_chan | partial (returns 0) | bios.c:bios_more |
 | B(59h) | testdevice | missing | - |
-| B(5Bh) | ChangeClearPAD(int) | implemented | bios.c:bios_call |
-| B(5Ch)/B(5Dh) | _card_status / _card_wait | partial (return 1) | bios.c:bios_call |
+| B(5Bh) | ChangeClearPAD(int) | implemented | bios.c:bios_hle |
+| B(5Ch)/B(5Dh) | _card_status / _card_wait(slot) | implemented (01h ready, 11h after a timeout with no card; never busy, as card I/O completes at once here) | bios.c:bios_hle |
 | B(5Eh)-B(FFh) | N/A | missing (fatal) | - |
 
 ### 1.3 C0 functions (`call 0xC0`)
@@ -175,21 +173,21 @@ Snapshot: written against the runtime as of December 2026.
 | C(00h) | EnqueueTimerAndVblankIrqs(prio) | implemented (built into bios_irq) | bios.c:bios_more |
 | C(01h) | EnqueueSyscallHandler(prio) | implemented (syscalls are native) | bios.c:bios_more |
 | C(02h)/C(03h) | SysEnqIntRP / SysDeqIntRP(prio,struct) | implemented | bios.c:enq_int/deq_int |
-| C(04h)/C(05h) | get_free_EvCB_slot / get_free_TCB_slot | missing | - |
-| C(06h) | ExceptionHandler | implemented (from a game's own 80000080h handler: runs the BIOS chain, then leaves the handler) | bios.c:bios_call, cpu.c:run_custom_vector |
+| C(04h)/C(05h) | get_free_EvCB_slot / get_free_TCB_slot | implemented | bios.c:bios_more |
+| C(06h) | ExceptionHandler | implemented (from a game's own 80000080h handler: runs the BIOS chain, then leaves the handler; the vector at 80000080h jumps to it directly, so replacing the table entry does not change where exceptions go) | bios.c:bios_hle, cpu.c:run_custom_vector |
 | C(07h) | InstallExceptionHandlers | partial (stub) | bios.c:bios_more |
 | C(08h) | SysInitMemory(addr,size) | partial (re-initialises the *user* heap) | bios.c:bios_more |
 | C(09h) | SysInitKernelVariables | partial (stub) | bios.c:bios_more |
-| C(0Ah) | ChangeClearRCnt(t,flag) | implemented | bios.c:bios_call |
+| C(0Ah) | ChangeClearRCnt(t,flag) | implemented | bios.c:bios_hle |
 | C(0Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | C(0Ch) | InitDefInt(prio) | partial (stub) | bios.c:bios_more |
 | C(0Dh) | SetIrqAutoAck(irq,flag) | partial (stub, no effect) | bios.c:bios_more |
 | C(0Eh)-C(11h), C(14h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | C(12h)/C(13h) | InstallDevices / FlushStdInOutPut | partial (stubs) | bios.c:bios_more |
 | C(15h)-C(19h) | _cdevinput, _cdevscan, _circgetc, _circputc, _ioabort | missing | - |
-| C(1Ah)/C(1Dh) | set/get_card_find_mode | missing | - |
+| C(1Ah)/C(1Dh) | set/get_card_find_mode | implemented (mode 1: firstfile2/nextfile find deleted files) | bios.c:bios_more |
 | C(1Bh) | KernelRedirect | missing | - |
-| C(1Ch) | AdjustA0Table | partial (stub) | bios.c:bios_more |
+| C(1Ch) | AdjustA0Table | implemented (the table already holds the B function addresses; nothing to do) | bios.c:bios_more |
 
 ### 1.4 SYSCALL and BREAK
 
@@ -216,11 +214,11 @@ Snapshot: written against the runtime as of December 2026.
 | EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | implemented (PCB, TCB and EvCB copied to kernel RAM on every change; writes by the game are not read back; no ExCB) | bios.c:ev_store, tcb_store |
 | Interrupt chain (4 priorities) with verifier/handler pairs | SysEnqIntRP structures | implemented | bios.c:bios_irq |
 | Auto-acknowledge of VBlank/timer IRQs (ChangeClearPAD/RCnt) | | implemented | bios.c:bios_irq |
-| Exception vector 80000080h, games patching it | custom low-level handler | implemented for IRQs (a changed vector runs in the interpreter; C(06h) passes on to the BIOS chain; syscalls stay native) | cpu.c:exception_irq |
+| Exception vector 80000080h, games patching it | custom low-level handler | implemented for IRQs (the default vector jumps straight to the C(06h) handler, as on the console; a changed vector runs in the interpreter; C(06h) passes on to the BIOS chain; syscalls stay native) | cpu.c:exception_irq |
 | COP0 EPC/Cause/BadVaddr on exceptions | | partial (RI, CpU and IBE set EPC, Cause (code, CE, BD) and BadVaddr for IBE; IRQs set Cause.IP2 only, EPC not written) | cpu.c:raise_exc, exception_irq |
 | CPU exceptions: overflow (ADD/ADDI/SUB), address error, bus error, COP unusable, reserved instruction | | partial (interpreter: reserved instructions raise RI; COP1-3 and LWC/SWC with SR.CUn clear raise CpU (LWC0/SWC0 need CU0 even in kernel mode); other COP0 commands than RFE do nothing, as on the console; instruction fetch from the scratchpad and I/O ports raises IBE, except in the DMA and SPU registers, where code runs as on the console. The exception goes to a game's own 80000080h handler, else the kernel saves the TCB and calls the game's replacement for A(40h) (its function-table entry at 300h); with neither, RI/IBE stop with an error, as the console hangs in the BIOS's own A(40h) and CpU runs the instruction. Overflow is treated as ADDU; no address-error or data bus-error exceptions; recompiled code still treats RI as fatal) | cpu.c:raise_exc, exec_one, interp_run |
 | COP0 debug registers (BPC, BDA, DCIC) | hardware breakpoints | missing | - |
-| Kernel RAM tables A0/B0/C0 at 200h/874h/674h | | partial (filled with a dummy address) | bios.c:bios_init |
+| Kernel RAM tables A0/B0/C0 at 200h/874h/674h | A0h/B0h/C0h jump through them | implemented (every entry holds an address of its own that the CPU module hands to the HLE function; calls through A0h/B0h/C0h follow the table, so an entry a game replaces runs the game's function, which may chain to the saved address; the stub area holds no code, so games that patch BIOS code through these addresses write to unused kernel RAM) | bios.c:bios_call, bios_init, cpu.c:call_addr |
 | PS-X EXE boot: header, t_addr, sp from header or SYSTEM.CNF | | implemented (BSS memfill in the header ignored, RAM starts zeroed) | main.c:main |
 | SYSTEM.CNF TCB/EVENT counts | | partial (STACK used; TCB/EVENT ignored) | main.c / library.c |
 
@@ -660,7 +658,9 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     that counts cycles per instruction first.
 25. ~~**(E) MDEC integer colour conversion and status bits 16-18/30.**~~ Done.
 
-Lower priority: SIO1 link cable; mouse, GunCon and multitap; BIOS
-`cdrom:` device and the A(A4h)-A(A6h) CD functions (rarely used by retail
-games, which use libcd); CPU overflow, address-error and data bus-error exceptions; COP0
+Lower priority: SIO1 link cable; mouse, GunCon and multitap; the BIOS CD
+functions A(A4h)-A(A6h) and A(78h)-A(81h) (rarely used by retail games, which
+program the drive themselves; the `cdrom:` file functions are done); code
+patches that games write into BIOS functions (psx-spx "BIOS Patches") land in
+unused kernel RAM and have no effect; CPU overflow, address-error and data bus-error exceptions; COP0
 breakpoints; expansion port devices.
