@@ -121,25 +121,28 @@ static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smod
     *p = c | (st->mask_set ? 0x8000 : 0);
 }
 
-/* fetch texel from native VRAM; returns 0 for transparent */
-static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, int clut_x, int clut_y) {
+/* The palette a primitive draws with is read when the primitive starts (the
+ * GPU's CLUT cache): ps1-tests gpu/clut-cache draws a rectangle over its own
+ * CLUT row, and the console keeps using the colours from before. The
+ * hardware renderer reads textures from a copy made before the primitive,
+ * which gives the same result. (The test also shows a cached CLUT surviving
+ * some VRAM writes between primitives; that is not modelled: see
+ * docs/hardware-tests.md.) */
+static void clut_load(uint16_t *pal, int depth, int clut_x, int clut_y) {
+    int n = depth == 0 ? 16 : depth == 1 ? 256 : 0;
+    for (int i = 0; i < n; i++) pal[i] = VRAM(clut_x + i, clut_y);
+}
+
+/* fetch texel from native VRAM (palette from clut_load); 0 is transparent */
+static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, const uint16_t *pal) {
     u = (u & ~(st->twmx * 8)) | ((st->twox & st->twmx) * 8);
     v = (v & ~(st->twmy * 8)) | ((st->twoy & st->twmy) * 8);
     u &= 255; v &= 255;
     int y = tpy + v;
     switch (depth) {
-    case 0: {
-        uint16_t w = VRAM(tpx + (u >> 2), y);
-        int idx = (w >> ((u & 3) * 4)) & 15;
-        return VRAM(clut_x + idx, clut_y);
-    }
-    case 1: {
-        uint16_t w = VRAM(tpx + (u >> 1), y);
-        int idx = (w >> ((u & 1) * 8)) & 255;
-        return VRAM(clut_x + idx, clut_y);
-    }
-    default:
-        return VRAM(tpx + u, y);
+    case 0: return pal[(VRAM(tpx + (u >> 2), y) >> ((u & 3) * 4)) & 15];
+    case 1: return pal[(VRAM(tpx + (u >> 1), y) >> ((u & 1) * 8)) & 255];
+    default: return VRAM(tpx + u, y);
     }
 }
 
@@ -227,6 +230,8 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
     int32_t gx[5], gy[5], base[5];
     gpu_tri_planes(X, Y, A, gx, gy, base);
 
+    uint16_t pal[256];
+    if (pa->textured) clut_load(pal, pa->depth, pa->clut_x, pa->clut_y);
     int dith = st->dither && (pa->shaded || (pa->textured && !pa->raw));
     int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
     for (int y = miny; y <= maxy; y++) {
@@ -263,7 +268,7 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
             int semi = pa->semi;
             int nx = x >> sh;   /* dither on the native pixel grid keeps the PS1 look */
             if (pa->textured) {
-                uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pa->clut_x, pa->clut_y);
+                uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pal);
                 if (sh == 0) gpu_clk_pending += 1;
                 if (!t) continue;
                 semi = semi && (t & 0x8000);
@@ -707,7 +712,8 @@ static void cmd_rect(void) {
           if (cx2 >= cx1 && cy2 >= cy1) hw_clock((int64_t)(cx2 - cx1 + 1) * (cy2 - cy1 + 1), textured, semi); }
         return;
     }
-    uint16_t flat = shade(r, g, b, 0, 0, 0);
+    uint16_t flat = shade(r, g, b, 0, 0, 0), pal[256];
+    if (textured) clut_load(pal, depth, clx, cly);
     for (int y = 0; y < h; y++) {
         int py = y0 + y;
         if (py < da_y1 || py > da_y2) continue;
@@ -718,7 +724,7 @@ static void cmd_rect(void) {
                 int u = rect_flip_x ? (u0 + 1 - x) : (u0 + x);
                 int v = rect_flip_y ? (v0 - y) : (v0 + y);
                 DS st = cur_ds();
-                uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, clx, cly);
+                uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, pal);
                 gpu_clk_pending += 1;
                 if (!t) continue;
                 uint16_t c = raw ? t : modulate(t, r, g, b, px, py, 0);
