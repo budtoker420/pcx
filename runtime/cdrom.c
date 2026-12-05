@@ -1,6 +1,7 @@
 /* CD-ROM controller reading straight from the user's BIN/CUE image.
  * Includes XA-ADPCM decoding and LibCrypt subchannel data from the SBI file. */
 #include "psx.h"
+#include <math.h>
 
 #define SECTOR_RATE_1X (CPU_HZ / 75)   /* = CPU clock * 930h / 4 / 44100 Hz, as documented */
 
@@ -21,6 +22,32 @@
 /* Init's second response depends on spin-up and seek time, which are not
  * documented; the ps1-tests console averages about 400000 cycles. */
 #define T_INIT_DONE   400000
+
+/* Seek times are not documented (psx-spx: the drive splits a seek into
+ * coarse and fine steps and some take over a second). The model:
+ * - a fixed part, from the ps1-tests console's cdrom/timing log: a ReadN
+ *   about 100 sectors back takes on average 784104 cycles at single speed
+ *   and 865245 at double speed until its first sector, one sector period of
+ *   which is the read itself;
+ * - plus a part for the head's travel across the disc. The radius grows
+ *   from 25 mm at 00:02:00 to 58 mm at 74:00:00 with the square root of the
+ *   sector number (constant linear velocity). The cdrom/getloc log shows
+ *   the console still seeking about 4M cycles after a ReadN from 00:02 to
+ *   40:00 (21 mm); 250000 cycles per mm makes that seek 5.6M cycles and a
+ *   full stroke about 8.6M (0.26 s).
+ * Where the console varies from run to run, these are averages. */
+#define T_SEEK_1X     332520     /* 784104 - one sector at single speed */
+#define T_SEEK_2X     639453     /* 865245 - one sector at double speed */
+#define T_SEEK_MM     250000
+/* After SeekL / SeekP the drive stays near the target: GetlocP reads N-8..N
+ * (SeekL) or N-9..N-1 (SeekP) at single speed, N-5..N+2 and N-2..N at
+ * double speed (psx-spx). The middle of each range is used. After Init the
+ * console reports 00:01:67-00:01:68 (cdrom/getloc), before 00:02:00. */
+#define PARK_SEEKL_1X (-4)
+#define PARK_SEEKL_2X (-2)
+#define PARK_SEEKP_1X (-5)
+#define PARK_SEEKP_2X (-1)
+#define PARK_INIT     (-8)
 
 static FILE *disc;
 static uint32_t disc_sectors;
@@ -49,6 +76,7 @@ static uint32_t last_lba;          /* most recently received sector (Read resume
 static int have_last;              /* last_lba is valid: no Setloc/seek since */
 static int seek_pending;
 static int seek_failed;            /* the running SeekL/SeekP target is outside the disc */
+static int park_ofs;               /* idle after a seek or Init: GetlocP is this many sectors from cur_lba */
 static int shell_open;             /* the lid is open (no disc can be read) */
 static uint8_t size_mode;          /* mode bit 5 as last set without the ignore bit (bit 4) */
 static int reading, playing_xa;
@@ -421,10 +449,27 @@ void cdrom_mix_audio(int16_t *out, int frames) {
 /* ------------------------------------------------------------ reading */
 static uint32_t sector_period(void) { return (mode & 0x80) ? SECTOR_RATE_1X / 2 : SECTOR_RATE_1X; }
 
+/* Radius of the track holding sector lba, in mm (see T_SEEK_MM) */
+static double track_radius(uint32_t lba) {
+    double n = (double)(int32_t)lba + 150;
+    if (n < 0) n = 0;
+    return sqrt(25.0 * 25.0 + n * (58.0 * 58.0 - 25.0 * 25.0) / (74.0 * 60 * 75));
+}
+
+/* Head travel time between two sectors, without the fixed part */
+static uint64_t travel_time(uint32_t from, uint32_t to) {
+    return (uint64_t)(fabs(track_radius(to) - track_radius(from)) * T_SEEK_MM);
+}
+
+/* Time from the start of a seek until the drive is at the target */
+static uint64_t seek_time(uint32_t from, uint32_t to) {
+    return ((mode & 0x80) ? T_SEEK_2X : T_SEEK_1X) + travel_time(from, to);
+}
+
 static void read_event(uint64_t when);
 
 static void start_reading(uint64_t delay) {
-    playing = 0; play_dir = 0;
+    playing = 0; play_dir = 0; park_ofs = 0;
     reading = 1;
     sched_set(EV_CDREAD, g_cpu.cyc + delay, read_event);
 }
@@ -539,10 +584,8 @@ static void play_event(uint64_t when) {
 static void start_play(uint32_t lba, int dir) {
     reading = 0; have_last = 0;
     sched_cancel(EV_CDREAD);
-    uint32_t dist = cur_lba > lba ? cur_lba - lba : lba - cur_lba;
-    uint64_t seek = 20000 + (uint64_t)dist * 8;
-    if (seek > 1000000) seek = 1000000;
-    cur_lba = lba;
+    uint64_t seek = seek_time(cur_lba, lba);
+    cur_lba = lba; park_ofs = 0;
     play_track = track_of(lba);
     playing = 1; play_dir = dir;
     stat = (stat & ~0xE4) | 0x40 | 0x02;             /* seeking (only the seek bit), motor on */
@@ -660,12 +703,15 @@ static void exec_command(uint8_t c) {
         /* during the seek only the seek bit is set; read_event sets the
          * read bit when the first sector arrives */
         stat = (stat & ~0xE4) | 0x40 | 0x02;
-        if (!seek_pending && !reading && have_last) cur_lba = last_lba;   /* resume: last sector once more */
         {
-            uint32_t from = cur_lba, to = seek_pending ? seek_target : cur_lba;
-            uint32_t dist = from > to ? from - to : to - from;
-            uint64_t seek = 20000 + (uint64_t)dist * 8;
-            if (seek > 1000000) seek = 1000000;
+            /* a new target, or a resume after Pause (the drive finds the
+             * last sector again), is a seek; a Read while reading, or right
+             * after SeekL/SeekP to the same place, starts at once */
+            int resume = !seek_pending && !reading && have_last;
+            uint32_t from = cur_lba, to = seek_pending ? seek_target : resume ? last_lba : cur_lba;
+            if (seek_out_of_disc(to)) to = disc_sectors;
+            if (resume) cur_lba = last_lba;                 /* last sector once more */
+            uint64_t seek = (seek_pending || resume) ? seek_time(from, to) : 20000;
             start_reading(seek + sector_period());
         }
         break;
@@ -690,7 +736,9 @@ static void exec_command(uint8_t c) {
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         mode = 0x00; size_mode = 0; stat = shell_open ? 0x10 : (uint8_t)(0x02 | (stat & 0x10));
-        second_response_later(T_INIT_DONE);
+        /* the head goes back to the start of the disc */
+        second_response_later(T_INIT_DONE + travel_time(cur_lba, 0));
+        cur_lba = 0; have_last = 0; park_ofs = PARK_INIT;
         break;
     case 0x0B: muted = 1; LOGN(2, "CD mute"); resp1(3, stat); break;
     case 0x0C: muted = 0; resp1(3, stat); break;
@@ -711,7 +759,10 @@ static void exec_command(uint8_t c) {
     case 0x11: {                                                        /* GetlocP */
         uint8_t q[10];
         if (!(stat & 0x02)) { resp_err(0x80); break; }                  /* disc spun down */
-        uint32_t lba = cur_lba > 0 ? cur_lba - (reading ? 1 : 0) : 0;
+        /* reading: the sector just read; paused: the last sector read
+         * (the drive holds that position); after a seek: near the target */
+        uint32_t lba = reading ? (cur_lba > 0 ? cur_lba - 1 : 0)
+                     : (!playing && have_last) ? last_lba : (uint32_t)((int32_t)cur_lba + park_ofs);
         q_for_lba(lba, q);
         b[0] = q[1]; b[1] = q[2]; b[2] = q[3]; b[3] = q[4]; b[4] = q[5]; b[5] = q[7]; b[6] = q[8]; b[7] = q[9];
         LOGN(2, "GetlocP lba=%u -> %02X %02X %02X:%02X:%02X %02X:%02X:%02X", lba, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
@@ -733,15 +784,19 @@ static void exec_command(uint8_t c) {
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         have_last = 0;
         stat = (stat & ~0xE4) | 0x40 | 0x02;
-        seek_failed = 0;
-        if (seek_pending) {
-            seek_pending = 0;
-            if (seek_out_of_disc(seek_target)) {
-                seek_failed = 1;
-                LOGN(2, "CD seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
-            } else cur_lba = seek_target;
+        seek_failed = 0; park_ofs = 0;
+        {
+            uint64_t seek = seek_time(cur_lba, cur_lba);
+            if (seek_pending) {
+                seek_pending = 0;
+                if (seek_out_of_disc(seek_target)) {
+                    seek_failed = 1;
+                    seek = seek_time(cur_lba, disc_sectors);
+                    LOGN(2, "CD seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
+                } else { seek = seek_time(cur_lba, seek_target); cur_lba = seek_target; }
+            }
+            second_response_later(seek);
         }
-        second_response_later(40000);
         break;
     case 0x19:                                                          /* Test */
         if (params[0] == 0x20) { b[0] = 0x97; b[1] = 0x01; b[2] = 0x10; b[3] = 0xC2; push_resp(3, b, 4); }
@@ -826,6 +881,8 @@ static void cmd_event(uint64_t when) {
             stat &= ~0x40;
             if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
             if (pending_cmd == 0x15) seekl_header();                        /* SeekL finds the data header */
+            park_ofs = pending_cmd == 0x15 ? ((mode & 0x80) ? PARK_SEEKL_2X : PARK_SEEKL_1X)
+                                           : ((mode & 0x80) ? PARK_SEEKP_2X : PARK_SEEKP_1X);
             resp1(2, stat);
             break;
         default:
@@ -861,7 +918,7 @@ int cdrom_close_shell(const char *path) {
     if (path) ok = cdrom_open(path);
     else close_disc();
     shell_open = 0;
-    cur_lba = 0; last_lba = 0; header_valid = 0;
+    cur_lba = 0; last_lba = 0; header_valid = 0; park_ofs = 0;
     memset(xa_hist, 0, sizeof xa_hist);
     stat = (uint8_t)((stat & 0x10) | (ndfiles ? 0x02 : 0x00));   /* spins up; bit 4 until Getstat */
     LOG("CD: shell closed, %s", ndfiles ? "disc inserted" : "no disc");

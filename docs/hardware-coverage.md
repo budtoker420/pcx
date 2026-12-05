@@ -407,17 +407,17 @@ same code paths but were not run.
 | 07h MotorOn | INT3, INT2 | implemented | cdrom.c:exec_command |
 | 08h Stop | INT3, INT2 | implemented (INT2 after the documented D38ACAh / 18A6076h cycles at single / double speed, 1D7Bh when already stopped) | cdrom.c:exec_command |
 | 09h Pause | INT3, INT2 | implemented (INT2 after the documented 21181Ch / 10BD93h cycles at single / double speed, 1DF2h when already paused) | cdrom.c:exec_command |
-| 0Ah Init | INT3, INT2; mode = 20h | partial (INT3 after the documented 13CCEh cycles, INT2 about 400000 later; mode is set to 0, not the documented 20h; a repeated Init is not dropped) | cdrom.c:exec_command |
+| 0Ah Init | INT3, INT2; mode = 20h | partial (INT3 after the documented 13CCEh cycles, INT2 about 400000 later plus the head's travel back to the start of the disc; GetlocP then reads 00:01:67, as on the console; mode is set to 0, not the documented 20h; a repeated Init is not dropped) | cdrom.c:exec_command |
 | 0Bh Mute / 0Ch Demute | INT3 | implemented | cdrom.c:exec_command |
 | 0Dh Setfilter file,chan | INT3 | implemented | cdrom.c:exec_command |
 | 0Eh Setmode | INT3 | implemented (see mode bits) | cdrom.c:exec_command |
 | 0Fh Getparam | stat,mode,0,file,chan | implemented | cdrom.c:exec_command |
 | 10h GetlocL | 8-byte header + subheader; INT5 80h during seeks, CD-DA play, spun down | implemented (also 80h until a header has been read since power-on or a disc change; SeekL reads the target's header) | cdrom.c:exec_command, seekl_header |
-| 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi; lead-out track AAh; INT5 80h when spun down) | cdrom.c:q_for_lba |
+| 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi; lead-out track AAh; INT5 80h when spun down; after Pause the last sector read; after SeekL / SeekP the middle of psx-spx's landing ranges: N-4 / N-5 at single speed, N-2 / N-1 at double speed) | cdrom.c:q_for_lba |
 | 12h SetSession | INT3, INT2 | partial (single session only) | cdrom.c:exec_command |
 | 13h GetTN | first, last track | implemented | cdrom.c:exec_command |
 | 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track) | cdrom.c:exec_command |
-| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (seek error past the end of the image, which stops the motor: stat 04h as on the console; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
+| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (INT2 after the seek time, see the timing row; seek error past the end of the image, which stops the motor: stat 04h as on the console; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
 | 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
@@ -451,7 +451,7 @@ same code paths but were not run.
 | Mode bit 4 ignore bit | | partial (keeps the previous sector size, INT1 stat bit 3; the random 0-3 sector offset is not modelled) | cdrom.c:exec_command |
 | Mode bit 2 report, bit 1 auto-pause | | implemented | cdrom.c:play_event |
 | Mode bit 0 CD-DA read (audio sectors via ReadN) | | partial (audio sectors need it, else error 40h; data is the raw sector, 800h/924h bytes) | cdrom.c:read_event |
-| Response / seek / read timing | | partial (first response after the documented 0C4E1h cycles, 05CF4h with the motor stopped, 13CCEh for Init and ReadTOC; documented GetID, Pause and Stop second responses; sector rate CPU clock * 930h / 4 / 44100; seeks a distance-based estimate, as seek times are not documented) | cdrom.c:first_response_delay, sector_period |
+| Response / seek / read timing | | partial (first response after the documented 0C4E1h cycles, 05CF4h with the motor stopped, 13CCEh for Init and ReadTOC; documented GetID, Pause and Stop second responses; sector rate CPU clock * 930h / 4 / 44100; seek times are not documented: a fixed part from the ps1-tests console averages, 332520 cycles at single speed and 639453 at double speed, plus 250000 cycles per mm of head travel, an estimate above the console's lower bound in cdrom/getloc; a 40-minute seek takes about 5.6M cycles, a full stroke about 8.6M; no spin-up time) | cdrom.c:first_response_delay, sector_period |
 
 ### 5.3 XA, CD-DA, subchannel
 
