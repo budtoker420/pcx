@@ -37,12 +37,30 @@ static void dma_complete(int ch) {
     dicr_update_master();
 }
 
+/* pcx.ini [timing] dma = 1 (or --timing-dma, PSX_TIMING_DMA=1): model the
+ * time a transfer takes and stall the CPU while the DMA has the bus (see
+ * dma_timed_finish). 0 keeps the fixed 16 + 1 cycle per word, CPU running. */
+int g_timing_dma;
+
+/* While the GPU channel walks an endless linked list (timing on), the CPU
+ * shares the bus with it: every DMA_LOOP_PERIOD cycles it loses
+ * DMA_LOOP_STALL. On the console (ps1-tests dma/chain-looping) a work loop
+ * takes 25632 ticks instead of 16040 then, 1.6 times as long: the CPU keeps
+ * 5/8 of the bus. */
+#define DMA_LOOP_PERIOD 256
+#define DMA_LOOP_STALL 96
+static uint64_t dma_loop_tick;
+
 static void dma_event(uint64_t when) {
     uint64_t next = UINT64_MAX;
     for (int ch = 0; ch < 7; ch++) {
         if (!dma_done_at[ch]) continue;
         if (dma_done_at[ch] <= when) { dma_done_at[ch] = 0; dma_complete(ch); }
         else if (dma_done_at[ch] < next) next = dma_done_at[ch];
+    }
+    if (dma_loop_tick) {
+        if (dma_loop_tick <= when) { g_cpu.cyc += DMA_LOOP_STALL; dma_loop_tick = when + DMA_LOOP_PERIOD; }
+        if (dma_loop_tick < next) next = dma_loop_tick;
     }
     if (next != UINT64_MAX) sched_set(EV_DMA, next, dma_event);
 }
@@ -53,8 +71,68 @@ static void dma_schedule_done_at(int ch, uint64_t t) {
     /* make sure an earlier pending channel still fires */
     for (int i = 0; i < 7; i++)
         if (dma_done_at[i] && dma_done_at[i] < t) sched_set(EV_DMA, dma_done_at[i], dma_event);
+    if (dma_loop_tick && dma_loop_tick < t) sched_set(EV_DMA, dma_loop_tick, dma_event);
 }
 static void dma_schedule_done(int ch, uint32_t words) { dma_schedule_done_at(ch, g_cpu.cyc + 16 + words); }
+
+/* ---- DMA time and CPU stalls (g_timing_dma)
+ *
+ * Bus time per word, in 1/16 cycle. RAM is read or written in page mode at
+ * about 17 cycles per 16 words (psx-spx, DMA channels); that is the rate of
+ * MDEC, GPU and OTC. The other devices are slower (psx-spx transfer-rate
+ * table): CD-ROM 24 cycles per word with the BIOS's DEV5 delay setting and
+ * 40 with the one most games write (1F801018h = 00020843h / 00020943h, told
+ * apart by bit 8), SPU 4, PIO 20. */
+static uint32_t dma_word_clk16(int ch) {
+    switch (ch) {
+    case 3: return (memctrl[0x18 >> 2] & 0x100) ? 40 * 16 : 24 * 16;
+    case 4: return 4 * 16;
+    case 5: return 20 * 16;
+    default: return 17;
+    }
+}
+/* Cycles between two sync-mode-1 blocks or two list nodes, while the
+ * channel waits for the next request (the CPU has the bus then). In
+ * ps1-tests dma/chopping (2048 words to the GPU) every halving of the block
+ * size adds about 10 cycles per extra block on the console. */
+#define DMA_BLOCK_GAP 10
+/* Extra cycles per CPU window when chopping: the same test gives
+ * C + 6 cycles per window of C cycles, for every window size. */
+#define DMA_CHOP_GAP 6
+/* SPU block transfers: after each block the SPU writes its FIFO to SPU RAM
+ * before it asks for the next one. ps1-tests spu/memory-transfer expects
+ * 256 words in 16-word blocks to take about 16 cycles per byte on the
+ * console (it accepts 0.1 to 1.1 times that): 64 per word, of which the
+ * bus takes 4. */
+#define DMA_SPU_SIDE 60
+
+/* Ends a transfer that has moved `words` words (data moves at once): the
+ * CPU is halted while the DMA has the bus, which it gives back between
+ * blocks (sync mode 1), list nodes (mode 2) and chopping windows. The
+ * stall is taken at once, as the CPU's cycle count jumps ahead; the time
+ * of the gaps is CPU time. `units` is the number of blocks or nodes;
+ * `device_done` the time the device lets the channel finish (MDEC output,
+ * GPU), 0 for none. A transfer that is over when the stall ends completes
+ * here, so the CPU never sees it busy (OTC, sync mode 0). */
+static void dma_timed_finish(int ch, uint32_t words, uint32_t units, uint64_t device_done) {
+    uint32_t chcr = dma_chcr[ch];
+    int sync = (chcr >> 9) & 3;
+    uint64_t bus = ((uint64_t)words * dma_word_clk16(ch) + 15) >> 4, gaps = 0;
+    static int said;
+    if (!said) { said = 1; LOG("DMA: transfer time and CPU stalls modelled ([timing] dma = 1)"); }
+    if (sync == 0 && (chcr & 0x100) && ch != 6) {
+        uint32_t dwin = 1u << ((chcr >> 16) & 7), cwin = 1u << ((chcr >> 20) & 7);
+        gaps = (uint64_t)((words + dwin - 1) / dwin - 1) * (cwin + DMA_CHOP_GAP);
+    } else if (sync != 0) {
+        gaps = (uint64_t)units * DMA_BLOCK_GAP;
+        if (ch == 4) gaps += (uint64_t)words * DMA_SPU_SIDE;
+    }
+    g_cpu.cyc += bus;
+    uint64_t end = g_cpu.cyc + gaps;
+    if (device_done > end) end = device_done;
+    if (end <= g_cpu.cyc) { dma_done_at[ch] = 0; dma_complete(ch); }
+    else dma_schedule_done_at(ch, end);
+}
 uint64_t mdec_out_finish(uint32_t n);
 uint32_t mdec_dma_read(void);
 uint32_t mdec_out_avail(void);
@@ -109,6 +187,11 @@ static void dma_run(int ch) {
                 dma_looping = 1;
                 g_gpu_dma_looping = 1;
                 dma_done_at[ch] = 0;
+                if (g_timing_dma) {   /* the walk goes on: it takes bus time from the CPU */
+                    g_cpu.cyc += ((uint64_t)n * 17 + 15) >> 4;
+                    dma_loop_tick = g_cpu.cyc + DMA_LOOP_PERIOD;
+                    sched_set(EV_DMA, dma_loop_tick, dma_event);
+                }
                 LOGN(1, "GPU DMA: linked list loops at %06X; channel stays busy until stopped", addr);
                 return;
             }
@@ -123,6 +206,11 @@ static void dma_run(int ch) {
             addr = hdr & 0x1FFFFC;
         }
         dma_madr[ch] = 0x00FFFFFF;
+        if (g_timing_dma) {   /* a list that carries no GP0 words does not wait for the GPU */
+            extern uint64_t g_gpu_busy_until;
+            dma_timed_finish(ch, n, guard + 1, sent ? g_gpu_busy_until : 0);
+            return;
+        }
         {
             extern uint64_t g_gpu_busy_until;
             uint64_t now = g_cpu.cyc;
@@ -141,14 +229,15 @@ static void dma_run(int ch) {
         return;
     }
     uint64_t chop_extra = 0;
+    uint32_t units = 1;   /* blocks, for the timing model */
     if (sync == 0) {
         words = dma_bcr[ch] & 0xFFFF;
         if (!words) words = 0x10000;
         if (chcr & 0x100) {
             /* Chopping: bursts of 1 << CHCR[16-18] words alternate with
              * 1 << CHCR[20-22] CPU cycles. The data still moves at once
-             * here (the CPU is never stalled); the windows only lengthen
-             * the time until the channel is done. */
+             * here; the windows only lengthen the time until the channel
+             * is done (with the timing model, see dma_timed_finish). */
             uint32_t dwin = 1u << ((chcr >> 16) & 7), cwin = 1u << ((chcr >> 20) & 7);
             chop_extra = (uint64_t)((words + dwin - 1) / dwin - 1) * cwin;
         }
@@ -168,6 +257,7 @@ static void dma_run(int ch) {
             words = 0x80000;
         }
         if (ch == 1 && ch1_left) { words = ch1_left; ch1_left = 0; }
+        units = (words + bs - 1) / bs;
         if (ch == 1) {
             /* MDEC out moves a block whenever the MDEC has data for it: a
              * transfer longer than the decoded output takes what there is
@@ -181,6 +271,7 @@ static void dma_run(int ch) {
                 dma_bcr[ch] = (dma_bcr[ch] & 0xFFFF) | (((left + bs - 1) / bs) & 0xFFFF) << 16;
                 ch1_left = left;
                 mdec_out_pending = 1;
+                if (g_timing_dma) g_cpu.cyc += ((uint64_t)n * 17 + 15) >> 4;   /* bus time of what moved */
                 LOGN(2, "DMA1: %u of %u words available; waits for more MDEC output", n, words);
                 return;
             }
@@ -193,10 +284,12 @@ static void dma_run(int ch) {
             addr -= 4;
         }
         /* On the console the CPU waits while the DMA owns the bus, so it
-         * never sees the channel busy. Completing at once with a CPU stall
-         * shifted two test games' audio by a few samples, so completion
-         * stays scheduled (16 + 1 cycle per word) until DMA stalls are
-         * modelled for every channel. */
+         * never sees the channel busy. With the timing model on, that is
+         * what happens (dma_timed_finish). Without it, completion stays
+         * scheduled 16 + 1 cycle per word later: completing at once with a
+         * CPU stall for OTC alone shifted two test games' audio by a few
+         * samples. */
+        if (g_timing_dma) { dma_timed_finish(ch, words, units, 0); return; }
         dma_schedule_done(ch, words);
         return;
     }
@@ -218,6 +311,7 @@ static void dma_run(int ch) {
         dma_madr[ch] = addr;
         dma_bcr[ch] &= 0xFFFF0000u;
     }
+    if (g_timing_dma) { dma_timed_finish(ch, words, units, ch == 1 ? mdec_out_finish(words) : 0); return; }
     if (ch == 1) {   /* paced by the MDEC's decode speed */
         uint64_t t = mdec_out_finish(words), m = g_cpu.cyc + 16 + words;
         dma_schedule_done_at(ch, (t > m ? t : m) + chop_extra);
@@ -262,7 +356,10 @@ static void dma_start(int ch) {
     if (ch == 1 && !mdec_out_ready()) { mdec_out_pending = 1; return; }
     /* sync mode 0 starts on the trigger bit (28); the SPU also starts it
      * with its DMA request. The other modes start on the device's request. */
-    if (sync != 0 || (v & 0x10000000u) || ch == 4) dma_run(ch);
+    /* With the timing model on, a GPU transfer in sync mode 0 also starts
+     * on the GPU's DMA request (GPUSTAT bit 25), as ps1-tests dma/chopping
+     * shows on the console. */
+    if (sync != 0 || (v & 0x10000000u) || ch == 4 || (g_timing_dma && ch == 2 && (gpu_stat() >> 25 & 1))) dma_run(ch);
     else if (ch == 6) LOGN(1, "OTC started without the trigger bit (CHCR %08X): waits", v);
 }
 
@@ -292,6 +389,7 @@ void dma_write(uint32_t r, uint32_t v) {
         if (ch == 2 && dma_looping) {            /* CPU stops (or restarts) the endless walk */
             dma_looping = 0;
             g_gpu_dma_looping = 0;
+            dma_loop_tick = 0;
             LOGN(1, "GPU DMA: endless linked list stopped by CHCR write %08X", v);
         }
         dma_wait_enable &= ~(1u << ch);

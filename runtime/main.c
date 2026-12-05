@@ -159,6 +159,11 @@ static void load_settings(void) {
     GetPrivateProfileStringA("video", "renderer", "hardware", r, sizeof r, host_ini_path());
     g_want_hw = _stricmp(r, "software") != 0;
     GetPrivateProfileStringA("video", "adapter", "auto", g_adapter, sizeof g_adapter, host_ini_path());
+    {   /* [timing] dma: DMA transfer time and CPU stalls (mem.c); PSX_TIMING_DMA overrides */
+        extern int g_timing_dma;
+        const char *e = getenv("PSX_TIMING_DMA");
+        g_timing_dma = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "dma", 0, host_ini_path()) != 0;
+    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -680,6 +685,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--disc2") && i + 1 < argc) g_disc2_arg = argv[++i];
         else if (!strcmp(argv[i], "--tty") && i + 1 < argc) tty_arg = argv[++i];
         else if (!strcmp(argv[i], "--cd") && i + 1 < argc) cd_arg = argv[++i];
+        else if (!strcmp(argv[i], "--timing-dma")) { extern int g_timing_dma; g_timing_dma = 1; }
         else disc_arg = argv[i];
     }
     extern int g_gpu_scale;

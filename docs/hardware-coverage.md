@@ -497,14 +497,14 @@ same code paths but were not run.
 | Ch3 CD-ROM to RAM | | implemented | mem.c:dma_run |
 | Ch4 SPU both directions | | implemented (block mode, and sync mode 0 without the trigger bit, wait for the SPU's DMA transfer mode) | mem.c:dma_run, dma_spu_request |
 | Ch5 PIO | | missing (ignored) | - |
-| Ch6 OTC (reverse clear, ends with FFFFFFh) | starts on the trigger bit | implemented (completes 16 + 1 cycle per word after the start, so the CPU can see it busy; on the console the CPU waits) | mem.c:dma_run, dma_start |
-| Sync mode 0 (manual, needs trigger bit 28) | | implemented | mem.c:dma_start |
+| Ch6 OTC (reverse clear, ends with FFFFFFh) | starts on the trigger bit | implemented (by default completes 16 + 1 cycle per word after the start, so the CPU can see it busy. With `[timing] dma = 1` the CPU waits while it runs and CHCR reads idle right after the start, as on the console) | mem.c:dma_run, dma_start |
+| Sync mode 0 (manual, needs trigger bit 28) | | implemented (with `[timing] dma = 1` a GPU transfer also starts on the GPU's DMA request without the trigger bit, as in ps1-tests dma/chopping on the console; by default it waits for the trigger bit) | mem.c:dma_start |
 | Sync mode 1 (blocks; MADR/BCR updated) | BS or BA 0 = 10000h | implemented (no DMA request pacing; more than 80000h words is cut there) | mem.c:dma_run |
 | Sync mode 2 (linked list) | | implemented | mem.c:dma_run |
-| CHCR step direction, chopping (bits 8, 16-22) | | partial (sync mode 0: the CPU windows lengthen the time to completion, MADR ends at the last address and the count at 0; the data still moves at once. Chopping in sync mode 1, which hangs the console's channel, is logged and ignored) | mem.c:dma_run |
+| CHCR step direction, chopping (bits 8, 16-22) | | partial (sync mode 0: the CPU windows lengthen the time to completion, MADR ends at the last address and the count at 0; the data still moves at once. With `[timing] dma = 1` each CPU window of C cycles costs C + 6 cycles and the CPU runs only in them. Chopping in sync mode 1, which hangs the console's channel, is logged and ignored) | mem.c:dma_run, dma_timed_finish |
 | DPCR priorities / enable bits | reset value 07654321h (all channels disabled) | partial (a start with the channel's enable bit clear waits, busy, until the bit is set. Priorities are stored, not applied: transfers run whole when started, so no two channels compete. The HLE BIOS does not set DPCR: a program that relies on the BIOS having enabled a channel waits there. The seven test games enable their channels themselves) | mem.c:dma_start, dma_write |
 | DICR force IRQ (15), enables (16-22), master enable (23), flags (24-30, write 1 to clear), master flag (31) | flag n set on completion only if bits 16+n and 23 are set; bit 31 = bit 15 OR (bit 23 AND any flag); IRQ3 on its 0-to-1 edge | implemented (bits 0-6 per-slice/list IRQ mode stored, not applied; bit 15 is never set by a bus error, addresses wrap in RAM) | mem.c:dma_complete, dicr_update_master |
-| Transfer timing / CPU stall | | partial (completion after 16 + 1 cycle per word for every channel, plus chopping windows; the CPU is not stalled. The documented per-channel rates (CD-ROM 24-40, SPU 4 cycles/word) and stalls are not applied: a test with stalls changed the screenshots and audio of all seven test games, and a stall for OTC alone shifted the audio of two of them by 1-3 samples, so it waits for a cycle-counting CPU model) | mem.c:dma_schedule_done_at |
+| Transfer timing / CPU stall | RAM side about 17 cycles per 16 words; CD-ROM 24 (BIOS DEV5 setting) or 40 (games) cycles per word, SPU 4, PIO 20; the CPU stops while the DMA has the bus and runs between blocks, list nodes and in chopping windows | partial, off by default (`pcx.ini [timing] dma`, `--timing-dma`, `PSX_TIMING_DMA=1`). Off: completion after 16 + 1 cycle per word for every channel, plus chopping windows; the CPU is not stalled (a stall for OTC alone shifted the audio of two test games by 1-3 samples). On: the CPU's cycle count jumps by the bus time of the transfer (the per-channel rates; the CD-ROM rate from bit 8 of 1F801018h), and the channel completes after the gaps: about 10 cycles per sync-mode-1 block or list node and C + 6 per chopping window (both fitted to ps1-tests dma/chopping; PCX is within about 2% of the console's 2196-81926 cycles), and for SPU block transfers 60 more cycles per word while the SPU writes its FIFO to SPU RAM (ps1-tests spu/memory-transfer accepts 6-70 cycles per word). A transfer that is over when the stall ends completes at once (OTC, sync mode 0). MDEC output and GPU lists still wait for the device. A looping GPU list takes 3/8 of the CPU's time (dma/chain-looping: work takes 1.6 times as long). Not modelled: data moves at once, the stall is taken in one piece, DPCR priorities) | mem.c:dma_timed_finish, dma_event |
 
 ---
 
@@ -651,8 +651,10 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 22. ~~**(E) SPU Gaussian interpolation and noise timing.**~~ Done.
 23. **(D) DMA chopping, DPCR priorities and CPU stalls.** Partly done: DICR
     flag/master rules, sync-mode-0 chopping windows and DPCR enable gating.
-    Open: CPU stalls and per-channel transfer rates (they shift every game's
-    timing; see 7) and DPCR priorities. Timing-sensitive games may race.
+    CPU stalls and per-channel transfer rates are modelled behind
+    `[timing] dma = 1` (off by default; see 7). Open: DPCR priorities and
+    data that moves over time rather than at once. Timing-sensitive games
+    may race.
 24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
     in geometry-heavy code. This rarely breaks games. It needs a CPU model
     that counts cycles per instruction first.

@@ -112,6 +112,12 @@ Slot 2 holds a second card, `saves\<serial>\memcard2.mcd`, written only
 when a game saves to it; `[memcard] slot2 = 0` in `pcx.ini` leaves slot 2
 empty.
 
+Section `[timing]` holds console timing details that are off by default:
+
+| Setting | Values |
+|---|---|
+| `dma` | `0` (the default) or `1`: DMA transfers take the time they take on the console (per channel and block, with chopping), and the CPU waits while a transfer has the bus. `--timing-dma` or `PSX_TIMING_DMA=1` turns it on for one run. See [docs/hardware-coverage.md](docs/hardware-coverage.md), section 7. |
+
 ## Profiles (optional)
 
 `profiles/<id>/profile.ini` can describe a release: title, release text, whether
