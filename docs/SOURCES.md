@@ -20,6 +20,9 @@ check the runtime against the documented behaviour of the hardware.
     `soundprocessingunitspu.md`, `macroblockdecodermdec.md`,
     `controllersandmemorycards.md`, `serialinterfacessio.md`,
     `memorymap.md`, `iomap.md`, `memorycontrol.md`, `expansionportpio.md`.
+    For the GPU's CLUT and texture caches, the "GPU Texture Caching",
+    GP0(01h) "Clear Cache" and GP1(00h)/(01h) sections of
+    `graphicsprocessingunitgpu.md` were read line by line.
   - **Licence:** none stated. The GitHub repository has no licence file. Its
     README says that no copyright or licence was obtained from the original
     author, and that the edition is republished under a fair-use /
@@ -38,7 +41,9 @@ check the runtime against the documented behaviour of the hardware.
   <https://github.com/JaCzekanski/ps1-tests>. Test programs with results
   recorded on a real console. They are run inside PCX by
   `tools/ps1tests.py`, and the results are in `docs/hardware-tests.md`. No
-  file of the suite is in this repository.
+  file of the suite is in this repository. The source of gpu/clut-cache was
+  read to learn what each of its rows draws (the CLUT cache rules in
+  `runtime/gpu.c` come from its console image).
 
 ## Data tables taken from public documentation
 

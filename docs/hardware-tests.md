@@ -24,7 +24,7 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 `library.c`) and `--tty` (`bios.c`), updated after the GTE and CPU
 exception fixes (`gte.c`, `cpu.c`), the DMA, I/O bus and MDEC fixes
 (`mem.c`, `mdec.c`) and the GPU fixes listed at the end. 48 test programs:
-**17 pass, 21 fail, 10 cannot run headless.**
+**18 pass, 20 fail, 10 cannot run headless.**
 
 The GPU tests were also run with `--renderer hardware` (Direct3D 11, 4x
 internal resolution; the VRAM image is read back from the graphics card).
@@ -36,7 +36,7 @@ images are identical pixel for pixel.
 | CD-ROM | 0 | 2 | 2 |
 | CPU | 2 | 2 | 0 |
 | DMA | 1 | 3 | 0 |
-| GPU | 11 | 3 | 3 |
+| GPU | 12 | 2 | 3 |
 | GTE | 2 | 0 | 0 |
 | MDEC | 0 | 9 | 0 |
 | SPU | 1 | 1 | 3 |
@@ -63,7 +63,7 @@ images are identical pixel for pixel.
 | gpu/bandwidth | fail | With the default settings, fills, copies and draws take almost no time (console: 23-779 MB/s); GPU drawing time is only estimated (`gpu.c:gpu_account`). With `[timing] gpu = 1` every one of the 14 measurements comes within 2.2% of the console (see "GPU timing model" below), in both renderers. The lines still differ, because they print the time to the microsecond. |
 | gpu/benchmark | can't run | Performance screen. The reference is a screenshot of timings. |
 | gpu/clipping | pass | |
-| gpu/clut-cache | fail | A primitive's palette is read when it starts, as on the console (a rectangle drawn over its own CLUT row keeps the old colours). The console's CLUT cache can also keep a palette across some later VRAM writes: it survives a fill (GP0(02h)) but not a line drawn over it, and in 4-bit and mode-3 draws it brings back colours from earlier primitives. PCX always reads the current palette, so 3 of the test's 18 rows differ (768 px, both renderers). Not modelled: the rule cannot be read off this test, and games change palettes by uploading them and expect the new colours. |
+| gpu/clut-cache | pass | 0 pixels differ in both renderers (768 before the CLUT cache). The CLUT cache keeps a palette across a fill and across draws over the CLUT row, reloads it for a different CLUT, after GP0(01h), and when an 8-bit draw follows a 4-bit one, and keeps it for a 4-bit draw after an 8-bit one and across E1h writes. See "CLUT cache" below. |
 | gpu/gp0-e1 | pass | |
 | gpu/lines | fail | Line pixels, Gouraud line colours and dithering match. Left: the closing segment of each of the two shaded triangle outlines (32 px each, 64 px). The program sends black for the last vertex, and PCX draws the segment from cyan to black. The reference image fades to about (204,0,100) instead, so it was probably recorded with a different build of the test. |
 | gpu/mask-bit | pass | |
@@ -177,6 +177,28 @@ The pixel counts include VRAM the test never writes (transparency always
 shows 447488 for that reason). Before these fixes, the hardware renderer's
 VRAM images were not read back from the graphics card. Its "before" counts
 come from the old renderer with that read-back added.
+
+## CLUT cache
+
+The GPU keeps the palette of 4-bit and 8-bit textures in a CLUT cache
+(psx-spx "GPU Texture Caching": kept between drawing commands, invalidated by
+a different CLUT or GP0(01h); GP1(01h) also resets it). Both renderers model
+it (`gpu.c:clut_use`). The console image of gpu/clut-cache gives the details:
+a 4-bit draw loads 16 entries, an 8-bit draw 256 and a 15-bit draw none, and
+the cache is reloaded only when the CLUT position differs, when it holds
+fewer entries than the draw needs, or after GP0(01h), GP1(00h) or GP1(01h).
+Fills and drawing over the CLUT row do not reach it until then. The test
+does not show CPU-to-VRAM uploads; psx-spx names no other invalidation, so
+PCX treats them the same way. The hardware renderer copies each loaded palette into a palette texture
+on the graphics card, from the texture copy of VRAM it already keeps, so no
+data is read back. It is always on.
+
+gpu/clut-cache: 768 -> 0 pixels differ in both renderers. No other test
+changed (whole suite, both renderers, before and after). Seven games (30
+seconds each, both renderers for three of them, 2x software for two) gave
+screenshots and VRAM images identical to the build before, at the same
+speed. The 2 KB texel cache is not modelled: see gap 16 in
+`hardware-coverage.md`.
 
 ## Memory timing (`[timing] memory`)
 

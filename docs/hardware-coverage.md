@@ -231,7 +231,7 @@ Snapshot: written against the runtime as of December 2026.
 | Cmd | Spec summary | Status | Where |
 |---|---|---|---|
 | 00h, 03h-1Eh, E0h, E7h-EFh | NOP / unused | implemented (ignored) | gpu.c:exec_cmd |
-| 01h | clear texture cache | partial (no texture cache is modelled; a primitive's palette is read when it starts) | gpu.c:exec_cmd, clut_load |
+| 01h | clear texture cache | partial (empties the CLUT cache, see the texture modes row; the 2 KB texel cache is not modelled, so texels always come from current VRAM) | gpu.c:exec_cmd, clut_invalidate |
 | 02h | fill VRAM rectangle (x&3F0h, width rounded to 16; ignores mask/clip) | implemented | gpu.c:cmd_fill |
 | 1Fh | GPU IRQ request | implemented (with `[timing] gpu = 1` raised when the command leaves the FIFO) | gpu.c:exec_cmd, gpu_gp0 |
 | 20h-3Fh | polygons: flat/gouraud, tri/quad, textured, semi-transparent, raw | implemented (quad split 0-1-2 / 1-2-3; size limit 1023x511; top-left fill rule; colour and UV stepped with 12 fractional bits, gradients truncated toward zero, values starting half a step up, as measured by ps1-tests; both renderers share the set-up; at higher internal resolutions sub-pixels sample at their centres, and the top-left one takes the exact native value) | gpu.c:cmd_polygon, raster, gpu_tri_planes |
@@ -248,7 +248,7 @@ Snapshot: written against the runtime as of December 2026.
 | E6h | mask set / check | implemented | gpu.c:put |
 | Dither (4x4 table) | 24-bit to 15-bit for shaded/modulated | implemented | gpu.c:shade |
 | Semi-transparency modes 0-3, per-texel bit 15 | | implemented | gpu.c:blend |
-| Texture modes 4/8/15 bit, CLUT | mode 3 reserved (same as 15 bit) | implemented (palette read when the primitive starts; the CLUT cache's survival across later VRAM writes is not modelled) | gpu.c:texel, clut_load |
+| Texture modes 4/8/15 bit, CLUT | mode 3 reserved (same as 15 bit); CLUT cache kept between drawing commands, invalidated by a different CLUT or GP0(01h) (psx-spx "GPU Texture Caching"), and by GP1(01h) | implemented, both renderers. CLUT cache as psx-spx and ps1-tests gpu/clut-cache show: a 4-bit draw loads 16 entries, an 8-bit draw 256, a 15-bit draw none; it reloads only when the CLUT position differs, the cache holds fewer entries than the draw needs, or after GP0(01h), GP1(00h) or GP1(01h). VRAM writes to the CLUT row (fills and drawing, shown by the test; CPU uploads too, since psx-spx names no other invalidation) do not reach the cache until then. The hardware renderer copies each loaded palette on the graphics card. Not modelled: the 2 KB texel cache (texels always come from current VRAM) | gpu.c:clut_use, texel, gpu_d3d11.c:hw_clut_load |
 | Drawing time / busy model | | partial. Default: an estimated pixel count, much faster than the console (see ps1-tests gpu/bandwidth in hardware-tests.md). With `[timing] gpu = 1`: a cost per command from its parameters, the same for both renderers, fitted to the console's gpu/bandwidth results (fills, VRAM copies, CPU-to-VRAM and VRAM-to-CPU, flat, semi-transparent and textured pixels, clipping to the drawing area, texture cache lines loaded); all 14 measurements come within 2.2% of the console. Not measured, so not modelled: Gouraud shading, dithering, CLUT loads, a cache that keeps texels between primitives | gpu.c:gpu_account, tm_account |
 | GP0 FIFO | 16 words; GP0(00h), (E3h)-(E5h) take no space | partial (with `[timing] gpu = 1` commands wait in it while the GPU is busy, and a linked-list DMA ends when its last word fits; the CPU is not stalled by a full FIFO, the command is taken anyway) | gpu.c:tm_account |
 
@@ -263,8 +263,8 @@ bit is reported in GPUSTAT bit 10.
 
 | Cmd | Spec summary | Status | Where |
 |---|---|---|---|
-| 00h | reset GPU | implemented | gpu.c:gpu_gp1 |
-| 01h | reset command buffer | implemented | gpu.c:gpu_gp1 |
+| 00h | reset GPU | implemented (also empties the CLUT cache) | gpu.c:gpu_gp1 |
+| 01h | reset command buffer | implemented (also empties the CLUT cache, as psx-spx says) | gpu.c:gpu_gp1 |
 | 02h | acknowledge IRQ | implemented | gpu.c:gpu_gp1 |
 | 03h | display enable | implemented | gpu.c:gpu_gp1 |
 | 04h | DMA direction | implemented | gpu.c:gpu_gp1 |
@@ -639,11 +639,19 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
 15. **(C) E1 draw-to-display bit (bit 10).** It has no drawing effect (see
     the note in 2.1). psx-spx does not document the rule. GP1(10h) indices,
     GP1(09h) and E1 bit 11 are done.
-16. **(C) GPU texture cache (GP0(01h)).** Partly: a primitive's palette is
-    read when it starts. Otherwise texels and palettes come from current VRAM;
-    code that writes VRAM and draws from it without clearing the cache sees
-    the new data, where hardware can show stale data (ps1-tests
-    gpu/clut-cache shows a cached palette surviving a fill).
+16. **(C) GPU texture cache (GP0(01h)).** Partly done. The CLUT cache is
+    modelled in both renderers and ps1-tests gpu/clut-cache matches the
+    console. The 2 KB texel cache is not: texels come from current VRAM, so
+    code that rewrites texture pixels the GPU still holds and draws them
+    without GP0(01h) sees the new texels, where the console can show old
+    ones. psx-spx gives the cache's size and block layout (64x64 texels at 4
+    bits, 32x64 at 8, 32x32 at 15; 256 entries of 8 bytes, one block's entry
+    per number), but not what else empties it (VRAM uploads, drawing into a
+    cached block, a texture page change) or when lines are loaded, and no
+    test with console results checks it. It says stale texels are "only
+    seen in some demos, and never in actual games". The hardware renderer
+    draws a primitive's pixels in parallel, so a cache whose contents depend
+    on pixel order would have to run serially there.
 17. ~~**(D) Memory card slot 2 and controller port 2.**~~ Done (port 2 is the
     second XInput controller).
 18. ~~**(D) DualShock commands 40h/41h/48h/4Fh and rumble output.**~~ Done as

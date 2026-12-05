@@ -276,19 +276,41 @@ static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smod
     *p = c | (st->mask_set ? 0x8000 : 0);
 }
 
-/* The palette a primitive draws with is read when the primitive starts (the
- * GPU's CLUT cache): ps1-tests gpu/clut-cache draws a rectangle over its own
- * CLUT row, and the console keeps using the colours from before. The
- * hardware renderer reads textures from a copy made before the primitive,
- * which gives the same result. (The test also shows a cached CLUT surviving
- * some VRAM writes between primitives; that is not modelled: see
- * docs/hardware-tests.md.) */
-static void clut_load(uint16_t *pal, int depth, int clut_x, int clut_y) {
+/* CLUT cache. psx-spx "GPU Texture Caching": "There is also a CLUT cache
+ * that is preserved between GPU drawing commands. The CLUT cache is
+ * invalidated when different CLUT index values are used or when GP0(01h) is
+ * issued"; GP1(01h) "Resets the command buffer and CLUT cache". ps1-tests
+ * gpu/clut-cache (recorded on a console) shows the rest of the rule:
+ *  - a 4-bit draw loads 16 entries, an 8-bit draw 256; a 15-bit draw loads
+ *    nothing and leaves the cache as it is;
+ *  - the palette is reloaded only when the CLUT position differs or the
+ *    cache holds fewer entries than the draw needs (4-bit after 8-bit keeps
+ *    the cache, 8-bit after 4-bit reloads it);
+ *  - a VRAM write to the CLUT row (a fill, a primitive drawn over it, even
+ *    the primitive using it) does not reach the cache until it is reloaded;
+ *  - E1h writes change nothing by themselves: the depth of the draw counts.
+ * The test does not show CPU-to-VRAM uploads; psx-spx names no other
+ * invalidation, so they do not reach the cache either. Entries wrap at the right edge of VRAM. Both renderers take their palette
+ * from here: the software renderer reads cc_pal, the hardware renderer keeps
+ * a copy on the graphics card made by hw_clut_load() at the same moment.
+ * The 2 KB texel cache is not modelled (texels come from current VRAM; see
+ * docs/hardware-coverage.md). */
+static uint16_t cc_pal[256];
+static int cc_n, cc_x, cc_y, cc_hw;   /* entries held (0 = empty), position, loaded by the hw renderer */
+static int cc_ref = -1;               /* cc_pal's index in pal_pool (hires replay), -1 if not there */
+
+static const uint16_t *clut_use(int depth, int clut_x, int clut_y) {
     int n = depth == 0 ? 16 : depth == 1 ? 256 : 0;
-    for (int i = 0; i < n; i++) pal[i] = VRAM(clut_x + i, clut_y);
+    if (!n || (cc_n >= n && cc_x == clut_x && cc_y == clut_y && cc_hw == g_gpu_hw)) return cc_pal;
+    cc_n = n; cc_x = clut_x; cc_y = clut_y; cc_hw = g_gpu_hw; cc_ref = -1;
+    if (g_gpu_hw) hw_clut_load(clut_x, clut_y, n);   /* g_vram is not current there */
+    else for (int i = 0; i < n; i++) cc_pal[i] = VRAM(clut_x + i, clut_y);
+    return cc_pal;
 }
 
-/* fetch texel from native VRAM (palette from clut_load); 0 is transparent */
+static void clut_invalidate(void) { cc_n = 0; }
+
+/* fetch texel from native VRAM (palette from clut_use); 0 is transparent */
 static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, const uint16_t *pal) {
     u = (u & ~(st->twmx * 8)) | ((st->twox & st->twmx) * 8);
     v = (v & ~(st->twmy * 8)) | ((st->twoy & st->twmy) * 8);
@@ -367,7 +389,7 @@ static inline int32_t hires_at(int32_t base, int32_t gx, int32_t gy, int dx, int
 
 /* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
  * Vertex coordinates are already in that buffer's pixel space. */
-static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth) {
+static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *pal, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth) {
     int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
     if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
     if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
@@ -397,8 +419,6 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
     int32_t gx[5], gy[5], base[5];
     gpu_tri_planes(X, Y, A, gx, gy, base);
 
-    uint16_t pal[256];
-    if (pa->textured) clut_load(pal, pa->depth, pa->clut_x, pa->clut_y);
     int dith = st->dither && (pa->shaded || (pa->textured && !pa->raw));
     int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
     for (int y = miny; y <= maxy; y++) {
@@ -458,7 +478,7 @@ typedef struct HOp {
     uint8_t type;
     DS st;
     union {
-        struct { Vtx v[3]; PolyAttr pa; } tri;
+        struct { Vtx v[3]; PolyAttr pa; int pal; } tri;   /* pal: index in pal_pool */
         struct { int16_t x, y; uint16_t c; uint8_t semi, smode; } blk;
         struct { int16_t x, y, w, h; uint16_t c; } fill;
     } u;
@@ -467,6 +487,10 @@ typedef struct HOp {
 #define MAX_OPS 65536
 static HOp *ops;
 static int nops;
+/* the cached palettes the recorded primitives drew with, 256 entries each */
+#define MAX_PALS 4096
+static uint16_t *pal_pool;
+static int npals;
 
 /* worker pool */
 #define MAX_WORKERS 16
@@ -493,7 +517,7 @@ static void run_ops(int tid, int nth) {
             v0.x <<= hs_shift; v0.y <<= hs_shift;
             v1.x <<= hs_shift; v1.y <<= hs_shift;
             v2.x <<= hs_shift; v2.y <<= hs_shift;
-            raster(v0, v1, v2, &o->u.tri.pa, &o->st, hv, hv_stride, hs_shift, tid, nth);
+            raster(v0, v1, v2, &o->u.tri.pa, pal_pool + (size_t)o->u.tri.pal * 256, &o->st, hv, hv_stride, hs_shift, tid, nth);
             break;
         }
         case OP_BLOCK: block_rows(o, tid, nth); break;
@@ -538,6 +562,7 @@ static void workers_start(void) {
 
 /* Render all recorded ops into the hires buffer. */
 static void hv_flush(void) {
+    npals = 0; cc_ref = -1;
     if (!nops || hs == 1) { nops = 0; return; }
     for (int i = 0; i < nworkers; i++) SetEvent(wk_go[i]);
     run_ops(nworkers, nworkers + 1);
@@ -545,8 +570,14 @@ static void hv_flush(void) {
     nops = 0;
 }
 
+/* the CLUT cache's palette in pal_pool (after new_op, which keeps room) */
+static int pal_ref(void) {
+    if (cc_ref < 0) { memcpy(pal_pool + (size_t)npals * 256, cc_pal, sizeof cc_pal); cc_ref = npals++; }
+    return cc_ref;
+}
+
 static HOp *new_op(int type) {
-    if (nops >= MAX_OPS) hv_flush();
+    if (nops >= MAX_OPS || npals >= MAX_PALS) hv_flush();
     HOp *o = &ops[nops++];
     o->type = (uint8_t)type;
     o->st = cur_ds();
@@ -634,13 +665,15 @@ static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
     if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
     if (maxx - minx >= 1024 || maxy - miny >= 512) return;
     if (g_timing_gpu) tm_triangle(&v0, &v1, &v2, pa);
+    const uint16_t *pal = pa->textured ? clut_use(pa->depth, pa->clut_x, pa->clut_y) : cc_pal;
     if (g_gpu_hw) { hw_triangle(v0, v1, v2, pa); return; }
     DS st = cur_ds();
-    raster(v0, v1, v2, pa, &st, g_vram, 1024, 0, 0, 1);
+    raster(v0, v1, v2, pa, pal, &st, g_vram, 1024, 0, 0, 1);
     if (hs > 1) {
         HOp *o = new_op(OP_TRI);
         o->u.tri.v[0] = v0; o->u.tri.v[1] = v1; o->u.tri.v[2] = v2;
         o->u.tri.pa = *pa;
+        o->u.tri.pal = pa->textured && pa->depth < 2 ? pal_ref() : 0;
     }
 }
 
@@ -677,6 +710,7 @@ void gpu_set_scale(int s) {
     g_gpu_scale = s;
     if (s > 1) {
         if (!ops) ops = malloc(sizeof(HOp) * MAX_OPS);
+        if (!pal_pool) pal_pool = malloc(sizeof(uint16_t) * 256 * MAX_PALS);
         workers_start();
         hv = malloc((size_t)hv_stride * (512 << sh) * 2);
         for (int y = 0; y < 512; y++)
@@ -932,6 +966,7 @@ static void cmd_rect(void) {
     if (textured && tex_absent(tex_y2)) return;
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
+    const uint16_t *pal = textured ? clut_use(depth, clx, cly) : cc_pal;
     if (g_timing_gpu) {   /* timing model: one texel per pixel, so w x h texels */
         int rows;
         int64_t px = tm_clip_rect(x0, y0, w, h, &rows);
@@ -952,8 +987,7 @@ static void cmd_rect(void) {
           if (cx2 >= cx1 && cy2 >= cy1) hw_clock((int64_t)(cx2 - cx1 + 1) * (cy2 - cy1 + 1), textured, semi); }
         return;
     }
-    uint16_t flat = shade(r, g, b, 0, 0, 0), pal[256];
-    if (textured) clut_load(pal, depth, clx, cly);
+    uint16_t flat = shade(r, g, b, 0, 0, 0);
     for (int y = 0; y < h; y++) {
         int py = y0 + y;
         if (py < da_y1 || py > da_y2) continue;
@@ -1102,6 +1136,7 @@ static void exec_cmd(void) {
         return;
     }
     switch (op) {
+    case 0x01: clut_invalidate(); break;   /* clear cache */
     case 0x02: cmd_fill(); break;
     case 0x1F: if (!g_timing_gpu) { irq_flag = 1; irq_raise(IRQ_GPU); } break;   /* timing model: when it runs */
     case 0xE1: {
@@ -1203,6 +1238,7 @@ void gpu_gp1(uint32_t v) {
     switch (op) {
     case 0x00:
         cmd_len = 0; xfer_active = 0; rd_active = 0; poly_line_mode = 0;
+        clut_invalidate();   /* includes GP1(01h) (psx-spx) */
         disp_disabled = 1; dma_dir = 0; irq_flag = 0;
         if (g_timing_gpu) { tm_reset(); sched_cancel(EV_GPU); }
         disp_x = disp_y = 0; disp_mode = 0;
@@ -1213,8 +1249,9 @@ void gpu_gp1(uint32_t v) {
         tw_mask_x = tw_mask_y = tw_off_x = tw_off_y = 0;
         da_x1 = da_y1 = da_x2 = da_y2 = 0; off_x = off_y = 0; mask_set = mask_check = 0;
         break;
-    case 0x01:
+    case 0x01:   /* psx-spx: "Resets the command buffer and CLUT cache" */
         cmd_len = 0; xfer_active = 0; poly_line_mode = 0;
+        clut_invalidate();
         if (g_timing_gpu) tm_reset();   /* the FIFO is emptied and drawing stops */
         break;
     case 0x02: irq_flag = 0; break;

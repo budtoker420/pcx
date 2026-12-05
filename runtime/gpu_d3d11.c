@@ -79,6 +79,11 @@ static ID3D11SamplerState *smp_linear;
 /* VRAM resources */
 static int S = 1;                                   /* scale */
 static ID3D11Texture2D *vram_rt, *vram_tex, *vram_tmp;
+/* CLUT cache copies (see hw_clut_load): one row per slot, 256 x scale wide */
+#define PAL_SLOTS 1024
+static ID3D11Texture2D *pal_tex;
+static ID3D11ShaderResourceView *pal_srv;
+static int pal_slot, pal_x, pal_y, pal_n, pal_stale;
 static ID3D11ShaderResourceView *tmp_srv;          /* vram_tmp: source of masked/wrapping copies */
 static ID3D11RenderTargetView *vram_rtv;
 static ID3D11ShaderResourceView *vram_srv;
@@ -806,6 +811,7 @@ static void flush(void) {
     ID3D11DeviceContext_VSSetShader(ctx, vs_prim, NULL, 0);
     ID3D11DeviceContext_PSSetShader(ctx, ps_prim, NULL, 0);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &vram_srv);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 3, 1, &pal_srv);
     ID3D11DeviceContext_RSSetState(ctx, rs_scissor);
     scissor(bat_x1 * S, bat_y1 * S, (bat_x2 + 1) * S, (bat_y2 + 1) * S);
     ID3D11DeviceContext_OMSetBlendState(ctx, bat_blend ? bs_sub : bs_dual, NULL, 0xFFFFFFFF);
@@ -826,6 +832,35 @@ static void sync_textures(void) {
 
 static int overlaps_dirty(int x1, int y1, int x2, int y2) {
     return dirty && x1 <= dx2 && x2 >= dx1 && y1 <= dy2 && y2 >= dy1;
+}
+
+/* CLUT cache (gpu.c clut_use): a load copies the palette row, as VRAM holds
+ * it after everything drawn so far, from the texture copy into the next row
+ * of pal_tex, on the graphics card (no readback). Primitives carry that row's
+ * index, so later writes to the CLUT row in VRAM do not change their colours
+ * until the next load, as on the console. Copies are queued in order with
+ * the draws; before a row is reused the batch that may still read it is
+ * drawn. */
+static void pal_snapshot(void) {
+    int x2 = pal_x + pal_n - 1;
+    if (overlaps_dirty(pal_x, pal_y, x2 > 1023 ? 1023 : x2, pal_y) || (x2 > 1023 && overlaps_dirty(0, pal_y, x2 - 1024, pal_y)))
+        sync_textures();
+    if (++pal_slot >= PAL_SLOTS) { pal_slot = 0; flush(); }
+    for (int i = 0; i < pal_n;) {   /* entries wrap at the right edge of VRAM */
+        int x = (pal_x + i) & 1023, w = pal_n - i < 1024 - x ? pal_n - i : 1024 - x;
+        D3D11_BOX b = { (UINT)(x * S), (UINT)(pal_y * S), 0, (UINT)((x + w) * S), (UINT)(pal_y * S + 1), 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)pal_tex, 0, (UINT)(i * S), (UINT)pal_slot, 0,
+                                                  (ID3D11Resource *)vram_tex, 0, &b);
+        i += w;
+    }
+    pal_stale = 0;
+}
+
+void hw_clut_load(int x, int y, int n) {
+    ENSURE_DEVICE();
+    if (!g_gpu_hw) return;
+    pal_x = x & 1023; pal_y = y & 511; pal_n = n;
+    pal_snapshot();
 }
 
 static int as_int(float f, int *out) {
@@ -870,11 +905,12 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p) {
     if (p->da_x1 > p->da_x2 || p->da_y1 > p->da_y2) return;
     if (p->textured) {
         int w = p->depth == 0 ? 64 : (p->depth == 1 ? 128 : 256);
-        int hz = overlaps_dirty(p->tpx, p->tpy, p->tpx + w - 1, p->tpy + 255);
-        if (!hz && p->depth < 2)
-            hz = overlaps_dirty(p->clutx, p->cluty, p->clutx + (p->depth ? 255 : 15), p->cluty);
-        if (hz) sync_textures();
+        if (overlaps_dirty(p->tpx, p->tpy, p->tpx + w - 1, p->tpy + 255)) sync_textures();
+        /* the palette copies were lost with the textures (new scale or device):
+         * take the cached CLUT again from current VRAM */
+        if (p->depth < 2 && pal_stale && pal_n) pal_snapshot();
     }
+    uint32_t slot = (uint32_t)pal_slot << 7;
     float mnx = v[0].x, mxx = v[0].x, mny = v[0].y, mxy = v[0].y;
     for (int i = 1; i < n; i++) {
         if (v[i].x < mnx) mnx = v[i].x;
@@ -909,8 +945,10 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p) {
         bat_blend = blend; bat_wx = wx; bat_x1 = p->da_x1; bat_y1 = p->da_y1; bat_x2 = p->da_x2; bat_y2 = p->da_y2; bat_valid = 1;
         for (int i = 0; i + 2 < n; i += 3) {
             tri_setup(&v[i], &verts[nverts]);
-            for (int k = 0; k < 3; k++, nverts++)
+            for (int k = 0; k < 3; k++, nverts++) {
                 verts[nverts].v.misc = (verts[nverts].v.misc & ~(3u << 6)) | ((uint32_t)pass << 6);
+                if (p->textured && p->depth < 2) verts[nverts].v.tex = (verts[nverts].v.tex & ~(0x7FFFu << 7)) | slot;
+            }
         }
     }
     mark_dirty(x1, y1, x2, y2);
@@ -1065,7 +1103,7 @@ void hw_readback(int x, int y, int w, int h) {
 }
 
 static void free_vram(void) {
-    REL(vram_srv); REL(vram_rtv); REL(vram_rt); REL(vram_tex); REL(tmp_srv); REL(vram_tmp);
+    REL(vram_srv); REL(vram_rtv); REL(vram_rt); REL(vram_tex); REL(tmp_srv); REL(vram_tmp); REL(pal_srv); REL(pal_tex);
     REL(out_srv); REL(out_rtv); REL(out_rt); REL(out_staging);
 }
 
@@ -1073,7 +1111,9 @@ static int alloc_vram(int s) {
     S = s;
     out_w = 1024 * s; out_h = 512 * s;
     DXGI_FORMAT f = fmt_vram;
-    return tex2d(1024 * s, 512 * s, f, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &vram_rt, &vram_rtv, NULL) &&
+    pal_slot = 0; pal_stale = 1;
+    return tex2d(256 * s, PAL_SLOTS, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &pal_tex, NULL, &pal_srv) &&
+           tex2d(1024 * s, 512 * s, f, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &vram_rt, &vram_rtv, NULL) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tex, NULL, &vram_srv) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tmp, NULL, &tmp_srv) &&
            tex2d(out_w, out_h, f, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &out_rt, &out_rtv, &out_srv) &&

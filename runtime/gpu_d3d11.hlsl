@@ -19,6 +19,7 @@ cbuffer G : register(b0) {
 Texture2D<float4> vram : register(t0);
 Texture2D<uint> upl : register(t1);
 Texture2D<float4> src : register(t2);
+Texture2D<float4> pal : register(t3);   /* CLUT cache copies, one per row (gpu_d3d11.c pal_snapshot) */
 SamplerState lin : register(s0);
 
 /* Primitives carry, besides the vertex values, the triangle's attribute
@@ -106,10 +107,10 @@ POut ps_prim(VOut i) {
     uint u = (((uint)uvi.x & ~(twmx * 8)) | ((twox & twmx) * 8)) & 255;
     uint v = (((uint)uvi.y & ~(twmy * 8)) | ((twoy & twmy) * 8)) & 255;
     uint tpx = (i.tex & 15) * 64, tpy = ((i.tex >> 4) & 1) * 256, depth = (i.tex >> 5) & 3;
-    uint clx = ((i.tex >> 7) & 63) * 16, cly = (i.tex >> 13) & 511;
+    uint slot = (i.tex >> 7) & 0x7FFF;               /* the cached palette */
     uint t;
-    if (depth == 0) { uint w = load16(int2(tpx + (u >> 2), tpy + v)); t = load16(int2(clx + ((w >> ((u & 3) * 4)) & 15), cly)); }
-    else if (depth == 1) { uint w = load16(int2(tpx + (u >> 1), tpy + v)); t = load16(int2(clx + ((w >> ((u & 1) * 8)) & 255), cly)); }
+    if (depth == 0) { uint w = load16(int2(tpx + (u >> 2), tpy + v)); t = word16(pal.Load(int3(((w >> ((u & 3) * 4)) & 15) * scale, slot, 0))); }
+    else if (depth == 1) { uint w = load16(int2(tpx + (u >> 1), tpy + v)); t = word16(pal.Load(int3(((w >> ((u & 1) * 8)) & 255) * scale, slot, 0))); }
     else {  /* 15-bit: the up-scaled texel keeps rendered textures sharp */
       uint2 sub = (frac16 * scale) >> 16;           /* sub-texel of the up-scaled texture */
       int2 h = int2((tpx + u) * scale + sub.x, (tpy + v) * scale + sub.y);

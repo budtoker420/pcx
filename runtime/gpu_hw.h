@@ -9,7 +9,8 @@ typedef struct HwVert {
     float x, y;          /* position, drawing offset applied */
     uint32_t color;      /* r | g << 8 | b << 16 (0..255 each) */
     float u, v;          /* texel coordinates within the texture page */
-    uint32_t tex;        /* tpx/64 (0-3) | tpy/256 (4) | depth (5-6) | clutx/16 (7-12) | cluty (13-21) */
+    uint32_t tex;        /* tpx/64 (0-3) | tpy/256 (4) | depth (5-6) | clutx/16 (7-12) | cluty (13-21);
+                            hw_tris replaces bits 7-21 with the cached palette's slot */
     uint32_t misc;       /* HWM_* flags | texture window twmx (8-12) twmy (13-17) twox (18-22) twoy (23-27) */
 } HwVert;
 
@@ -27,7 +28,7 @@ enum {
 typedef struct HwPrim {
     int da_x1, da_y1, da_x2, da_y2;  /* drawing area (inclusive) */
     int semi, smode, mask_check;
-    int textured, tpx, tpy, depth, clutx, cluty;  /* texture footprint (hazards) */
+    int textured, tpx, tpy, depth, clutx, cluty;  /* texture footprint (hazards); the palette is hw_clut_load's */
 } HwPrim;
 
 extern int g_gpu_hw;   /* 1 while the hardware renderer is active */
@@ -44,6 +45,9 @@ int  hw_start(int scale);                     /* uploads g_vram; 1 on success */
 void hw_set_scale(int scale);
 int  hw_scale(void);
 void hw_tris(const HwVert *v, int n, const HwPrim *p);   /* n = 3 * triangles */
+/* gpu.c's CLUT cache loads n (16 or 256) entries from (x, y): the following
+ * 4/8-bit primitives draw with a copy of them taken now, until the next load */
+void hw_clut_load(int x, int y, int n);
 void hw_fill(int x, int y, int w, int h, uint16_t col);
 /* VRAM copy and CPU upload honour GP0(E6h): mask_set forces bit 15 on the
  * written pixels, mask_check leaves pixels whose bit 15 is set */
