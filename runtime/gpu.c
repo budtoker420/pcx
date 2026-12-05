@@ -183,10 +183,15 @@ static int64_t edge(const Vtx *a, const Vtx *b, int x, int y) {
  * step up (+2048), so it rounds to the nearest instead of down at vertex 0.
  * This reproduces ps1-tests gpu/uv-interpolation exactly (a 2-texel quad
  * reaches texel 1 half way across; long gradients step at the console's
- * coarser positions). Coordinates are native pixels; at a higher internal
- * resolution a pixel's value is gc + floor((ga*dx + gb*dy) / scale) with
- * dx, dy in scaled pixels, so the first sub-pixel of each native pixel has
- * exactly the native value. The products wrap at 32 bits in both renderers. */
+ * coarser positions). Coordinates are native pixels; the products wrap at
+ * 32 bits in both renderers.
+ * At a higher internal resolution S the native value belongs to the middle
+ * of each S x S block: sub-pixels take the plane at their centres,
+ * gc + floor((ga*(2dx+1-S) + gb*(2dy+1-S)) / 2S) with dx, dy in scaled
+ * pixels from vertex 0, so a 1:1 texture keeps one texel per native pixel
+ * and its up-scaled detail in place. Only the top-left sub-pixel takes the
+ * exact native value, gc + floor((ga*dx + gb*dy) / S): VRAM read back from
+ * the scaled image then equals native drawing. See hires_at(). */
 void gpu_tri_planes(const int X[3], const int Y[3], const int A[3][5], int32_t ga[5], int32_t gb[5], int32_t gc[5]) {
     int64_t area = (int64_t)(X[1] - X[0]) * (Y[2] - Y[0]) - (int64_t)(X[2] - X[0]) * (Y[1] - Y[0]);
     int x10 = X[1] - X[0], y10 = Y[1] - Y[0], x20 = X[2] - X[0], y20 = Y[2] - Y[0];
@@ -198,6 +203,13 @@ void gpu_tri_planes(const int X[3], const int Y[3], const int A[3][5], int32_t g
         ga[k] = (int32_t)(((d1 * y20 - d2 * y10) * 4096) / area);   /* C division truncates toward zero */
         gb[k] = (int32_t)(((d2 * x10 - d1 * x20) * 4096) / area);
     }
+}
+
+static inline int32_t hires_at(int32_t base, int32_t gx, int32_t gy, int dx, int dy, int sh) {
+    if (!((dx | dy) & ((1 << sh) - 1)))   /* the native sample (and every pixel at 1x) */
+        return base + ((int32_t)((uint32_t)gx * (uint32_t)dx + (uint32_t)gy * (uint32_t)dy) >> sh);
+    uint32_t cx = (uint32_t)(2 * dx + 1 - (1 << sh)), cy = (uint32_t)(2 * dy + 1 - (1 << sh));
+    return base + ((int32_t)((uint32_t)gx * cx + (uint32_t)gy * cy) >> (sh + 1));
 }
 
 /* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
@@ -263,7 +275,7 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const DS *st, uin
         for (int x = x0; x <= x1; x++) {
             int32_t at[5];
             for (int k = 0; k < 5; k++)
-                at[k] = base[k] + ((int32_t)((uint32_t)gx[k] * (uint32_t)(x - v0.x) + (uint32_t)gy[k] * (uint32_t)(y - v0.y)) >> sh);
+                at[k] = hires_at(base[k], gx[k], gy[k], x - v0.x, y - v0.y, sh);
             int r = v0.r, g = v0.g, b = v0.b;
             if (pa->shaded) { r = at[0] >> 12; g = at[1] >> 12; b = at[2] >> 12; }
             uint16_t c;

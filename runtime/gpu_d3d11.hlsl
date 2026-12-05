@@ -25,9 +25,10 @@ SamplerState lin : register(s0);
    planes with 12 fractional bits (gpu.c gpu_tri_planes, shared with the
    software renderer): ga/gb = d/dx, d/dy of r, g, b, u per native pixel;
    gc = their values at the origin `org` (target pixels); gd = d/dx, d/dy and
-   origin value of v, and w = 1 when the planes are valid. A target pixel's
-   value is gc + floor((ga*dx + gb*dy) / scale), in integers that wrap at 32
-   bits as in gpu.c, so every GPU gives the same colour and texel; float
+   origin value of v, and w = 1 when the planes are valid. They are evaluated
+   as gpu.c hires_at() does (sub-pixel centres; the exact native value on
+   the top-left sub-pixel of each native pixel), in integers that wrap at 32
+   bits as in C, so every GPU gives the same colour and texel; float
    interpolation (the fallback) differs between vendors near texel edges. */
 struct VIn { float2 pos : POSITION; uint color : COLOR; float2 uv : TEXCOORD0; uint tex : TEX; uint misc : MISC;
              int2 org : ORG; int4 ga : GA; int4 gb : GB; int4 gc : GC; int4 gd : GD; };
@@ -61,10 +62,16 @@ uint load16(int2 p) { p = int2(p.x & 1023, p.y & 511); return word16(vram.Load(i
 
 static const int dith[16] = { -4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2 };
 
-/* floor(n / scale) per component, exact for any sign */
-int4 floordiv(int4 n) {
-  uint4 a = uint4(abs(n)), q = a / scale, r = a - q * scale;
+/* floor(n / k) per component, exact for any sign */
+int4 floordiv(int4 n, uint k) {
+  uint4 a = uint4(abs(n)), q = a / k, r = a - q * k;
   return n >= 0 ? int4(q) : -int4(q + (r != 0 ? 1 : 0));
+}
+/* a plane at target pixel offset d from its origin: see gpu.c hires_at() */
+int4 plane(int4 g0, int4 gx, int4 gy, int2 d, bool native) {
+  if (native) return g0 + floordiv(gx * d.x + gy * d.y, scale);
+  int2 c = 2 * d + 1 - (int)scale;
+  return g0 + floordiv(gx * c.x + gy * c.y, 2 * scale);
 }
 
 struct POut { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };
@@ -74,18 +81,19 @@ POut ps_prim(VOut i) {
   int2 np = int2(uint2(hp) / scale);
   bool fixedp = i.gd.w != 0;
   int2 d = hp - i.org;
-  int4 at = i.gc + floordiv(i.ga * d.x + i.gb * d.y);   /* r, g, b, u (20.12) */
-  int atv = i.gd.z + floordiv(i.gd.x * d.x + i.gd.y * d.y).x;   /* v */
+  bool nat = all((uint2(hp) % scale) == 0);          /* the native sample of its block */
+  int4 at = plane(i.gc, i.ga, i.gb, d, nat);          /* r, g, b, u (20.12) */
+  int atv = plane(i.gd.zzzz, i.gd.xxxx, i.gd.yyyy, d, nat).x;   /* v */
+  /* the up-scaled sub-texel always comes from the sub-pixel centre */
+  int2 atc = int2(plane(i.gc, i.ga, i.gb, d, false).w, plane(i.gd.zzzz, i.gd.xxxx, i.gd.yyyy, d, false).x);
   float3 col = fixedp ? float3(at.xyz >> 12) : floor(i.col + 0.001);
   bool textured = (misc & 1) != 0, raw = (misc & 2) != 0, dither = (misc & 4) != 0, semi = (misc & 16) != 0;
   uint pss = (misc >> 6) & 3, smode = (misc >> 29) & 3, mask = (misc >> 3) & 1;
   float3 c; bool ps = semi;
   if ((misc & 32) && (word16(vram.Load(int3(hp.x & (1024 * scale - 1), hp.y & (512 * scale - 1), 0))) & 0x8000)) discard;   /* mask check */
   if (textured) {
-    /* the GPU steps UVs in fixed point with a small rounding bias; without it,
-       exact texel boundaries can land a texel short (seams between tiles) */
     int2 uvi; uint2 frac16;
-    if (fixedp) { uvi = int2(at.w, atv) >> 12; frac16 = (uint2(at.w, atv) & 0xFFF) << 4; }
+    if (fixedp) { uvi = int2(at.w, atv) >> 12; frac16 = (uint2(atc) & 0xFFF) << 4; }
     else {
       float2 uvb = i.uv + 1.0 / 512;
       float2 fl = floor(uvb);
