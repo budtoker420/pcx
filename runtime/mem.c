@@ -8,6 +8,7 @@ int g_cache_isolated;
 static uint32_t memctrl[0x40 / 4];
 static uint32_t ram_size_reg = 0x00000B88;
 static uint32_t cache_ctrl;
+static uint16_t sio1_mode;   /* SIO1 is not connected; its mode register reads back */
 
 /* ------------------------------------------------------------------ DMA */
 static uint32_t dma_madr[7], dma_bcr[7], dma_chcr[7];
@@ -349,7 +350,10 @@ static uint32_t io_read_(uint32_t p, int size) {
         uint32_t sh = (p & 3) * 8;
         if (r < 0x40) return memctrl[r >> 2] >> sh;
         if (r >= 0x40 && r < 0x50) return sio_read(r, size);
-        if (r >= 0x50 && r < 0x60) return (r == 0x54) ? 0x5 : 0;
+        if (r >= 0x50 && r < 0x60) {
+            if ((r & ~1u) == 0x58) return sio1_mode >> ((r & 1) * 8);
+            return (r == 0x54) ? 0x5 : 0;
+        }
         if (r == 0x60) return ram_size_reg;
         if ((r & ~3u) == 0x70) {
             extern int g_frame_no;
@@ -374,6 +378,7 @@ static uint32_t io_read_(uint32_t p, int size) {
             if (size == 4) v |= (uint32_t)spu_read((r & ~1u) + 2) << 16;
             return v;
         }
+        if (r >= 0x1000) return 0xFFFFFFFFu;   /* expansion 2: nothing connected, the bus reads FFh */
         return 0;
     }
     if (p >= 0x1FC00000 && p < 0x1FC80000) return 0;       /* BIOS ROM not present */
@@ -387,15 +392,21 @@ void io_write(uint32_t p, uint32_t v, int size) {
         uint32_t r = p - 0x1F801000;
         if (r < 0x40) { memctrl[r >> 2] = v; return; }
         if (r >= 0x40 && r < 0x50) { sio_write(r, v, size); return; }
-        if (r >= 0x50 && r < 0x60) return;
+        if (r >= 0x50 && r < 0x60) {
+            if (r == 0x58) sio1_mode = (uint16_t)(v & 0xFF);   /* bits 0-7 hold the mode */
+            return;
+        }
         if (r == 0x60) { ram_size_reg = v; return; }
         if ((r & ~3u) == 0x70) { LOGN(4, "  I_STAT &= %03X", v & 0x7FF); g_istat &= v | ~0x7FFu; return; }
         if ((r & ~3u) == 0x74) { LOGN(2, "I_MASK = %03X", v & 0x7FF); g_imask = v & 0x7FF; irq_check_soon(); return; }
         if (r >= 0x80 && r < 0x100) {
-            if (size < 4) {
-                /* byte/halfword write: merge into the 32-bit register. For
-                 * DICR, the old flag bits (write 1 to acknowledge) must not
-                 * be written back. */
+            if (size < 4 && (r & 3)) {
+                /* An 8- or 16-bit store to the register's own address writes
+                 * the whole register: the CPU puts its full 32-bit register
+                 * on the bus (the value given here; today the CPU passes only
+                 * the low 8/16 bits). One to a higher byte is merged into the
+                 * register. For DICR, the old flag bits (write 1 to
+                 * acknowledge) must not be written back. */
                 uint32_t sh = (r & 3) * 8, m = (size == 1 ? 0xFFu : 0xFFFFu) << sh;
                 uint32_t cur = dma_read(r & ~3u);
                 if ((r & ~3u) == 0xF4) cur &= ~0xFF000000u;
@@ -406,7 +417,12 @@ void io_write(uint32_t p, uint32_t v, int size) {
             return;
         }
         if (r >= 0x100 && r < 0x130) { timers_write(r & ~3u, v); return; }
-        if (r >= 0x800 && r < 0x804) { cdrom_write(r & 3, (uint8_t)v); return; }
+        if (r >= 0x800 && r < 0x804) {
+            /* the CD-ROM controller has an 8-bit bus: a wider store becomes
+             * byte writes to the same port, low byte first */
+            for (int i = 0; i < size; i++) cdrom_write(r & 3, (uint8_t)(v >> (i * 8)));
+            return;
+        }
         if (r == 0x810) { gpu_gp0(v); return; }
         if (r == 0x814) { gpu_gp1(v); return; }
         if (r == 0x820 || r == 0x824) { mdec_write(r, v); return; }
