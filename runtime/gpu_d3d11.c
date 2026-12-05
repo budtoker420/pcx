@@ -900,15 +900,15 @@ void hw_fill(int x, int y, int w, int h, uint16_t col) {
  * pieces that lie inside VRAM (the PlayStation wraps coordinates). */
 #define FOR_WRAPPED_PIECES(x, y, w, h, rx, ry, pw, ph)     for (int py_ = (y); py_ < (y) + (h); py_ = (py_ | 511) + 1)         for (int ry = py_ & 511, ph = ((y) + (h) - py_) < 512 - ry ? ((y) + (h) - py_) : 512 - ry, px_ = (x); px_ < (x) + (w); px_ = (px_ | 1023) + 1)             for (int rx = px_ & 1023, pw = ((x) + (w) - px_) < 1024 - rx ? ((x) + (w) - px_) : 1024 - rx, once_ = 1; once_; once_ = 0)
 
-void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check) {
-    ENSURE_DEVICE();
-    if (!g_gpu_hw) return;
-    flush();
+static void copy_rect(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check) {
     if (mask_set || mask_check || sx + w > 1024 || dx + w > 1024 || sy + h > 512 || dy + h > 512) {
-        /* texel-exact shader copy from a snapshot of VRAM: honours the mask
-         * bits and wraps at the VRAM edges like the software renderer */
+        /* texel-exact shader copy from a snapshot of the source: honours the
+         * mask bits and wraps at the VRAM edges like the software renderer */
         if (mask_check) sync_textures();   /* the destination's mask bits */
-        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)vram_tmp, (ID3D11Resource *)vram_rt);
+        FOR_WRAPPED_PIECES(sx, sy, w, h, rx, ry, pw, ph) {
+            D3D11_BOX b = { (UINT)(rx * S), (UINT)(ry * S), 0, (UINT)((rx + pw) * S), (UINT)((ry + ph) * S), 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)vram_tmp, 0, b.left, b.top, 0, (ID3D11Resource *)vram_rt, 0, &b);
+        }
         bind_vram_target();
         ID3D11DeviceContext_OMSetBlendState(ctx, bs_none, NULL, 0xFFFFFFFF);
         set_cb(sx - dx, sy - dy, 0, 0, (mask_set ? 0x8000u : 0) | (mask_check ? 0x10000u : 0), 0, 0, 0, 1024.0f * S, 512.0f * S);
@@ -931,6 +931,22 @@ void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mas
     ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)vram_tmp, 0, b.left, b.top, 0, (ID3D11Resource *)vram_rt, 0, &b);
     ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)vram_rt, 0, dx * S, dy * S, 0, (ID3D11Resource *)vram_tmp, 0, &b);
     mark_dirty(dx, dy, dx + w - 1, dy + h - 1);
+}
+
+/* The PlayStation copies row by row (ps1-tests gpu/vram-to-vram-overlap):
+ * when the destination overlaps the source on other rows, later rows read
+ * what earlier rows wrote, as in gpu.c cmd_copy. Within a row the source is
+ * read before it is written. */
+void hw_copy(int sx, int sy, int dx, int dy, int w, int h, int mask_set, int mask_check) {
+    ENSURE_DEVICE();
+    if (!g_gpu_hw) return;
+    flush();
+    int ox = ((dx - sx) & 1023) < w || ((sx - dx) & 1023) < w;
+    int oy = ((dy - sy) & 511) < h || ((sy - dy) & 511) < h;
+    if (ox && oy && sy != dy)
+        for (int j = 0; j < h; j++) copy_rect(sx, (sy + j) & 511, dx, (dy + j) & 511, w, 1, mask_set, mask_check);
+    else
+        copy_rect(sx, sy, dx, dy, w, h, mask_set, mask_check);
 }
 
 void hw_upload(int x, int y, int w, int h, int mask_set, int mask_check) {
