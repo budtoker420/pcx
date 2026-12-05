@@ -13,9 +13,13 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt);
 static int exec_one_timed(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt);
 
 CPU g_cpu;
-uint32_t g_cpi = 384;   /* 1.5 cycles per instruction: the R3000A runs from its instruction cache at
-                            1 cycle each, plus load/store and cache-miss stalls. 2.0 starved
-                            CPU-heavy games (Silent Hill dropped from 25 to 12 fps). */
+uint32_t g_cpi = 256;   /* 1 cycle per instruction: the R3000A runs one instruction per cycle from
+                            its instruction cache, with no extra cycles for branches, jumps or the
+                            load delay slot (ps1-tests timers: a 4-instruction loop takes 4 cycles
+                            a pass on the console). Memory wait states and cache misses are added
+                            by memtime.c. It was 384 with a comment saying 1.5, but the interpreter
+                            charges one instruction at a time and (1 * 384) >> 8 is 1, so the
+                            interpreter has always charged 1 cycle; nothing runs translated code. */
 int g_log_level = 1;
 
 /* ---------------------------------------------------------------- logging */
@@ -196,6 +200,7 @@ void exception_irq(CPU *c) {
 void cop0_write(CPU *c, int reg, uint32_t v) {
     c->cop0[reg] = v;
     if (reg == 12) {
+        if (g_cache_isolated && !(v & 0x10000)) mt_icache_flush();   /* see memtime.c */
         g_cache_isolated = (v >> 16) & 1;
         irq_check_soon();
     }
@@ -326,7 +331,7 @@ static void ov_sync(void) {
 }
 
 /* Called on FlushCache: PS1 programs flush the I-cache after loading code. */
-void overlay_flush(void) { if (ov_union_len) g_ov_dirty = 1; }
+void overlay_flush(void) { mt_icache_flush(); if (ov_union_len) g_ov_dirty = 1; }
 
 /* A new executable was loaded over [addr, addr+len): functions compiled for
  * whatever was there before no longer apply; the interpreter runs the new code. */
@@ -707,11 +712,22 @@ static int fetch_error(CPU *c, uint32_t pc, uint32_t *tgt) {
     return raise_exc(c, pc, EXC_IBE, 0, 0, tgt);
 }
 
+/* [timing] cpu: a fetch from cached code; a line with all four words in
+ * the cache needs no call. Returns where the next check is due. */
+static FORCEINLINE uint32_t ic_fetch(CPU *c, uint32_t pc) {
+    uint32_t p = pc & 0x1FFFFFFF, line = (p >> 4) & 255;
+    if (g_ic_valid[line] == 15 && g_ic_tag[line] == (p >> 12)) return (pc | 15) + 1;
+    return mt_ifetch(c, pc);
+}
+
 /* Runs guest code from pc until a jump to `ret` with the stack at or above
  * where it was (the end of the function being run). */
 static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
     const uint32_t sp0 = c->r[29];
     int uncached = 0;   /* [timing] memory: code fetched past the instruction cache (KSEG1 or cache off) */
+    uint32_t ic_next = 1;   /* [timing] cpu: next fetch address to check in the instruction cache
+                               (1: none; straight-line code needs a check only where the
+                               cached run of words ends) */
     uint32_t p = pc & 0x1FFFFFFF;
     if (p < 0x200000 && !g_interp_seen[p >> 2]) {
         g_interp_seen[p >> 2] = 1;
@@ -721,15 +737,20 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
     g_entry_is_jump = 0;
     goto fetch_check;
     for (;;) {
-        if (c->cyc >= c->evt) { g_event_pc = pc; ld_flush(c); run_events(c); }
+        if (c->cyc >= c->evt) {
+            g_event_pc = pc; ld_flush(c); run_events(c);
+            if (ic_next != 1) ic_next = pc;   /* an interrupt handler may have run */
+        }
         g_interp_insns++;
         uint32_t tgt = 0, t2 = 0;
         if (uncached) mt_fetch(c, pc);
+        else if (pc == ic_next) ic_next = ic_fetch(c, pc);
         int k = step(c, pc, mem_r32(pc), &tgt);
         if (k == K_NONE) { pc += 4; continue; }
         if (k != K_EXC) {
             g_in_delay = 1;   /* delay slot */
             if (uncached) mt_fetch(c, pc + 4);
+            else if (pc + 4 == ic_next) ic_next = ic_fetch(c, pc + 4);
             if (step(c, pc + 4, mem_r32(pc + 4), &t2) == K_EXC) { k = K_EXC; tgt = t2; }
             g_in_delay = 0;
         }
@@ -779,5 +800,6 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         }
         /* likewise, straight-line code stays in one segment */
         uncached = g_timing_mem && (g_mt_uncached || (pc >> 29) == 5);
+        ic_next = g_timing_cpu && !g_mt_uncached && (pc >> 29) != 5 ? pc : 1;
     }
 }
