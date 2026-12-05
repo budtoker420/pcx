@@ -56,7 +56,7 @@ images are identical pixel for pixel.
 | cpu/cop | pass | COP1-3 and LWC/SWC with the SR.CUn bit clear raise coprocessor unusable (LWC0/SWC0 need CU0 even in kernel mode). The invalid COP0 command `43E00000` does nothing on the console (no exception), and PCX does the same. Reserved instructions raise RI. The test's hook at kernel address 300h is called with the TCB holding EPC and Cause. |
 | cpu/io-access-bitwidth | fail | 51 of 64 lines match (was 40). Fixed: expansion 2 reads FFh, 16/32-bit CD-ROM stores become byte writes to the same port, the MDEC status after reset, SIO1 mode read-back. An 8/16-bit store to an I/O register now passes the CPU's whole register (`cpu.c`, `recomp.h`), so the DMA registers get the full value. JOY_MODE keeps only bits 0-5 and 8 (`sio.c`). Still wrong: no BIOS ROM to read (HLE BIOS), no open-bus upper halves (I_MASK, timers, SIO_CTRL) or expansion 3 pattern, GPUSTAT idle value (`gpu.c`). 32-bit stores to JOY_CTRL, SIO_CTRL and SPUCNT crash the console; PCX does not. |
 | dma/chain-looping | fail | 7 of 10 lines match (was 6). The empty, terminated list completes with its IRQ, and the looping lists stay busy, as on the console. The work loop (lw, nop, addu, addiu, sw, bne, nop on one volatile RAM word) took 11 cycles a pass in PCX and 16 on the console. The load reads the word the store before it left in the write queue, so it waits for the queue to empty (psx-spx) and then 3 cycles more (fitted; `memtime.c`): 16 cycles a pass. The first measurement also runs three cache lines for the first time; with the instruction cache (`[timing] cpu`) it prints 16040 ticks, as the console. The later ones print 16008 (console 16032-16040): on the console, code run between the measurements evicts some of those lines, while PCX's HLE BIOS runs no code. With a looping GPU list the loop takes 25512 ticks (console 25632-25640). |
-| dma/chopping | fail | Default: the sync-mode-1 lines take about 2080 cycles for every block size, and the program then waits for ever on the first sync-mode-0 transfer, which it starts without the trigger bit (1 of 132 lines). With `[timing] dma = 1` the program runs to the end (2 of 132 lines): a GPU transfer in sync mode 0 starts on the GPU's DMA request, and all 130 times are within about 2% of the console's (block size 1: 22673 cycles, console 22819; no chopping: 2201, console 2196; 1-word DMA and 4-cycle CPU windows: 22667, console 22834). Exact cycle counts rarely match. `mem.c:dma_timed_finish`. |
+| dma/chopping | fail | Default: the sync-mode-1 lines take about 2080 cycles for every block size, and the program then waits for ever on the first sync-mode-0 transfer, which it starts without the trigger bit (1 of 132 lines). With `[timing] dma = 1` the program runs to the end (2 of 132 lines): a GPU transfer in sync mode 0 starts on the GPU's DMA request, and all 130 times are within about 2% of the console's (block size 1: 22673 cycles, console 22819; no chopping: 2201, console 2196; 1-word DMA and 4-cycle CPU windows: 22667, console 22834). Exact cycle counts rarely match. Since the transfers move block by block and burst by burst (see "DMA transfers over time" below) the times are on average within about 2% of the console's (at most 11%, for 2-word bursts with 1-cycle CPU windows: 9367, console 10520), with 4 of 132 lines matching as before. `mem.c:dg_step`. |
 | dma/dpcr | pass | A start with the channel's DPCR enable off now waits (fixed in `mem.c:dma_start`). |
 | dma/otc-test | fail | 13 of 15 checks pass by default (the reference log is from an older build without two of them). Fixed: OTC needs the trigger bit and the DPCR enable. By default CHCR shows the busy bits right after the start, because completion is scheduled 16 + 1 cycle per word later (completing at once with a CPU stall for OTC alone shifted Tekken 2's and Breath of Fire IV's audio by 1-3 samples). With `[timing] dma = 1` the CPU waits for the transfer, as on the console, and all 15 checks pass. |
 | gpu/animated-triangle | can't run | No reference. It runs and draws. |
@@ -337,3 +337,69 @@ screen and Silent Hill's intro movie are at other moments of their
 animations in some shots. Tekken 3's character select still draws the empty
 player 2 silhouette with a rounded head. Fast-forward speed did not change
 measurably (the runs varied by about 10% on a busy machine).
+
+## DMA transfers over time (`[timing] dma`)
+
+With `[timing] dma = 1` (the default) sync-mode-1 blocks, linked-list nodes
+and chopped sync-mode-0 bursts now move one at a time over emulated time
+(`mem.c:dg_pump`), as psx-spx "DMA Channels" describes: the CPU is stopped
+for each unit's bus time and runs in between, MADR and BCR follow the
+transfer, MDEC output blocks wait for the decode speed, and DPCR priorities
+pick between channels due at the same time. Runs of empty list nodes (up to
+32) are walked in one event. Before, the data moved at once and only the
+completion and the CPU stall were spread out.
+
+A first version also held each GPU list node back until the GPU's FIFO had
+taken the one before, so a list lasted as long as its drawing. It was
+reverted: in Tekken 3's fights the fighters were drawn in floating pieces.
+A trace showed the list's data never changed while it was sent and no other
+GPU write came in between; the cause is that PCX draws each command into
+VRAM the moment it arrives. Tekken 3 draws its fights into the displayed
+buffer (GP1(05h) start 0 every frame) with one list of about 1200 nodes
+started a quarter of the way into the frame, and the drawing-time model
+puts its end about 80000 cycles after the next vertical blank. With the
+list paced by the model about 250 nodes were still unsent at the blank:
+the front-most ordering-table entries, the fighters' limbs, which were
+drawn after the picture was taken and covered by the next frame's
+background. Walking the list at once (as before), or node by node at the
+DMA's own pace, gives whole fighters; holding nodes for the GPU, with or
+without the CPU stalls and MADR updates, did not. GPU nodes and blocks now
+move at the DMA's own pace, and the channel still completes when the FIFO
+takes the last word.
+
+The whole suite was run before the change and after it, with the setting on
+and off (cdrom tests reading the Crash Bandicoot disc):
+
+| Run | Result lines that differ from before |
+|---|---|
+| Off (`PSX_TIMING_DMA=0`) | none; every console output and VRAM image is byte-identical |
+| On | none. Only times change: dma/chopping prints other cycle counts (still 4 of 132 lines; on average 2.4% from the console's, at most 11%, as before), timers moves some frame-delay samples (still 32 of 110 lines) |
+
+dma/dpcr first went from 14 to 12 of 14 lines when a transfer paused while
+its DPCR enable bit was cleared: the test restores the bit (its waiting
+transfer starts) and clears it again for the next case right after a
+printf, which the HLE BIOS does in almost no time, so the transfer was
+still running. The enable bit now only gates the start. mdec/4bit and
+mdec/8bit first went from 1 and 2 to 50 differing pixels when MDEC output
+moved only in whole blocks: the test asks for 32-word blocks with 8 words
+decoded. Less than a block now moves as it is, as before.
+
+The seven test games ran 1800 frames (`--fast --shot 300`). With the
+setting off, every screenshot, VRAM image and log is byte-identical to the
+build before (apart from the wall-clock status lines). With it on: no
+crash, hang or new log message apart from the DMA model's own line, and
+every screenshot is the same as before. Some VRAM images differ by one or
+two 24-pixel columns of an FMV frame being decoded at the moment of the
+capture (Breath of Fire IV, Frogger, Tekken 2, Tekken 3).
+
+Gameplay, compared with the build before: Tekken 3 fights
+(`--frames 3001 --shot 100 --scale 4`, start presses to frame 1100, then
+cross at the character select; four variants of the presses gave four
+matchups) show whole fighters in every shot from frame 2200 on; the
+reverted version tore them in the same runs. A Tekken 2 fight gives the
+same screenshots as before. Crash Bandicoot reaches the first level and
+runs right as before (a start press lands on another frame, so the pause
+screen shows at other moments). Silent Hill's walk through the foggy town
+from the first cutscene looks the same, a few frames ahead in places.
+Fast-forward speed is the same within the runs' spread (Tekken 3's fight
+about 1% slower, Crash Bandicoot the same, on a busy machine).
