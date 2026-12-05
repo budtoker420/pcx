@@ -19,7 +19,8 @@
  * memory is always walked with its RowPitch. Shaders: gpu_d3d11.hlsl.
  *
  * Debug switches: PSX_D3D_DEBUG=1 (debug layer; always on in `build.bat
- * debug` builds), PSX_FORCE_DEVICE_LOST=frame (simulate a device loss),
+ * debug` builds), PSX_FORCE_DEVICE_LOST=frame (simulate a device loss;
+ * frame,nodevice: and a failed recreation, so the software renderer takes over),
  * PSX_D3D_FALLBACKS=1 (use every fallback path: second-choice formats,
  * draw-based fills, run-time shader compilation).
  */
@@ -110,7 +111,7 @@ typedef struct CB {
 #define REL(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 
 /* ------------------------------------------------------- device loss */
-static int lost, lost_simulated, lost_frame, recovering;
+static int lost, lost_simulated, lost_frame, recovering, force_nodevice;
 static HRESULT lost_hr;
 static const char *lost_where;
 
@@ -296,15 +297,19 @@ void d3d_set_adapter(const char *s) {
 static ID3D11InfoQueue *infoq;
 
 static void drain_info_queue(void) {
+    static int logged;   /* a message repeated every frame would fill the log */
     if (!infoq) return;
     UINT64 n = ID3D11InfoQueue_GetNumStoredMessages(infoq);
-    for (UINT64 i = 0; i < n; i++) {
+    for (UINT64 i = 0; i < n && logged < 500; i++) {
         SIZE_T len = 0;
         if (FAILED(ID3D11InfoQueue_GetMessage(infoq, i, NULL, &len)) || !len) continue;
         D3D11_MESSAGE *m = malloc(len);
         if (!m) break;
-        if (SUCCEEDED(ID3D11InfoQueue_GetMessage(infoq, i, m, &len)) && m->Severity <= D3D11_MESSAGE_SEVERITY_WARNING)
-            log_msg("d3d11 debug: %.*s", (int)m->DescriptionByteLength, m->pDescription);
+        if (SUCCEEDED(ID3D11InfoQueue_GetMessage(infoq, i, m, &len)) && m->Severity <= D3D11_MESSAGE_SEVERITY_WARNING) {
+            logged++;
+            log_msg("d3d11 debug: %.*s%s", (int)m->DescriptionByteLength, m->pDescription,
+                    logged == 500 ? " (later debug layer messages are not logged)" : "");
+        }
         free(m);
     }
     ID3D11InfoQueue_ClearStoredMessages(infoq);
@@ -393,7 +398,7 @@ static int ci_contains(const char *hay, const char *needle) {
 }
 
 static D3D_FEATURE_LEVEL got_fl;
-static int debug_on;
+static int debug_on, on_warp, force_warp;
 
 static HRESULT create_with(IDXGIAdapter *a, D3D_DRIVER_TYPE type, UINT flags) {
     static const D3D_FEATURE_LEVEL fl[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -416,9 +421,12 @@ static HRESULT create_on(IDXGIAdapter *a, D3D_DRIVER_TYPE type) {
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     debug_on = 0;
     if (want_debug()) {
+        static int told;
         HRESULT hr = create_with(a, type, flags | D3D11_CREATE_DEVICE_DEBUG);
         if (SUCCEEDED(hr)) { debug_on = 1; return hr; }
-        log_msg("d3d11: debug layer unavailable (hr %08lX; install the Windows 'Graphics Tools' feature)", (unsigned long)hr);
+        if (!told++)   /* DXGI_ERROR_SDK_COMPONENT_MISSING: the layers are not installed */
+            log_msg("d3d11: debug layer unavailable (hr %08lX; it comes with the Windows 'Graphics Tools' optional feature), "
+                    "continuing without it", (unsigned long)hr);
     }
     return create_with(a, type, flags);
 }
@@ -428,7 +436,7 @@ static HRESULT create_on(IDXGIAdapter *a, D3D_DRIVER_TYPE type) {
 static int create_device(void) {
     IDXGIFactory1 *f = NULL;
     Adapter list[MAX_ADAPTERS];
-    int n = 0, order[MAX_ADAPTERS], no = 0, warp_only = !_stricmp(cfg_adapter, "warp");
+    int n = 0, order[MAX_ADAPTERS], no = 0, warp_only = force_warp || !_stricmp(cfg_adapter, "warp");
     if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f))) n = enum_adapters(f, list);
     REL(f);
     if (!warp_only) {
@@ -445,6 +453,7 @@ static int create_device(void) {
         if (!no) for (int i = 0; i < n; i++) order[no++] = i;   /* only the Basic Render Driver exists */
     }
     HRESULT hr = E_FAIL;
+    on_warp = 0;
     for (int k = 0; k < no && FAILED(hr); k++) {
         hr = create_on((IDXGIAdapter *)list[order[k]].a, D3D_DRIVER_TYPE_UNKNOWN);
         if (FAILED(hr)) log_msg("d3d11: %s: no Direct3D 11 device (hr %08lX)", list[order[k]].name, (unsigned long)hr);
@@ -452,6 +461,7 @@ static int create_device(void) {
     if (FAILED(hr)) {
         if (!warp_only) log_msg("d3d11: no hardware device, trying WARP (software rasteriser)");
         hr = create_on(NULL, D3D_DRIVER_TYPE_WARP);
+        on_warp = SUCCEEDED(hr);
         if (FAILED(hr)) log_msg("d3d11: WARP device failed (hr %08lX)", (unsigned long)hr);
     }
     for (int i = 0; i < n; i++) REL(list[i].a);
@@ -606,8 +616,19 @@ int d3d_init(void *hwnd) {
     drain_info_queue();
     return 1;
 fail:
-    log_msg("d3d11: Direct3D 11 unavailable, using GDI output");
     drain_info_queue();
+    if (dev && !on_warp) {
+        /* the graphics card made a device but could not complete the set-up
+         * (swap chain, formats, shaders): WARP is next in line, not GDI */
+        int ok;
+        log_msg("d3d11: set-up failed on this adapter, trying WARP (software rasteriser)");
+        d3d_shutdown();
+        force_warp = 1;
+        ok = d3d_init(hwnd);
+        force_warp = 0;
+        return ok;
+    }
+    log_msg("d3d11: Direct3D 11 unavailable, using GDI output");
     d3d_shutdown();
     return 0;
 }
@@ -684,9 +705,14 @@ static void blit(ID3D11ShaderResourceView *srv, int vw, int vh, int tw, int th, 
         full_pass(ps_blit);
         unbind_srvs();
     }
-    {   /* PSX_FORCE_DEVICE_LOST=frame: act as if Present lost the device */
+    {   /* PSX_FORCE_DEVICE_LOST=frame[,nodevice]: act as if Present lost the
+         * device (",nodevice": and as if no new device could be made) */
         static int force_at = -1;
-        if (force_at < 0) { const char *e = getenv("PSX_FORCE_DEVICE_LOST"); force_at = e ? atoi(e) : 0; }
+        if (force_at < 0) {
+            const char *e = getenv("PSX_FORCE_DEVICE_LOST");
+            force_at = e ? atoi(e) : 0;
+            force_nodevice = e && strstr(e, ",nodevice") != NULL;
+        }
         if (force_at > 0 && g_frame_no == force_at) {
             force_at = 0;
             lost = 1; lost_hr = DXGI_ERROR_DEVICE_REMOVED; lost_where = "Present"; lost_simulated = 1; lost_frame = g_frame_no;
@@ -1099,13 +1125,15 @@ void hw_present(int x, int y, int w, int h, int depth24, int enabled, double asp
 void hw_capture(uint32_t *out, int *w, int *h) {
     /* screenshots come with a VRAM image written from g_vram: bring it up
      * to date with GPU VRAM first (unless a CPU upload is filling it) */
-    if (!gpu_upload_active()) hw_readback(0, 0, 1024, 512);
-    *w = last_w; *h = last_h;
-    if (!last_w || !out_staging) return;
+    static int cap_w, cap_h;   /* size of the picture in `out` from the last capture */
+    if (!lost && !gpu_upload_active()) hw_readback(0, 0, 1024, 512);
+    if (lost) { *w = cap_w; *h = cap_h; return; }   /* device recreated at the next draw: keep that picture */
+    *w = cap_w = last_w; *h = cap_h = last_h;
+    if (!last_w || !out_staging) { *w = *h = cap_w = cap_h = 0; return; }
     ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)out_staging, (ID3D11Resource *)out_rt);
     D3D11_MAPPED_SUBRESOURCE m;
     HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)out_staging, 0, D3D11_MAP_READ, 0, &m);
-    if (FAILED(hr)) { check_hr(hr, "Map (capture)"); return; }
+    if (FAILED(hr)) { check_hr(hr, "Map (capture)"); *w = *h = cap_w = cap_h = 0; return; }
     int bgra = fmt_vram == DXGI_FORMAT_B8G8R8A8_UNORM, ri = bgra ? 2 : 0, bi = bgra ? 0 : 2;
     for (int j = 0; j < last_h; j++) {
         const uint8_t *row = (const uint8_t *)m.pData + (size_t)j * m.RowPitch;
@@ -1123,16 +1151,17 @@ static void recover(void) {
     HRESULT why = lost_simulated ? DXGI_ERROR_DEVICE_REMOVED : (dev ? ID3D11Device_GetDeviceRemovedReason(dev) : E_FAIL);
     log_msg("d3d11: device lost at frame %d (%s returned %08lX, removed reason %08lX%s), recreating it", lost_frame,
             lost_where ? lost_where : "?", (unsigned long)lost_hr, (unsigned long)why, lost_simulated ? ", simulated by PSX_FORCE_DEVICE_LOST" : "");
-    int was_hw = g_gpu_hw, s = S;
+    int was_hw = g_gpu_hw, s = S, nodev = lost_simulated && force_nodevice;
     lost = 0; lost_simulated = 0; recovering = 1;
     nverts = 0; vb_pos = 0; bat_valid = 0; dirty = 0; last_w = last_h = 0;
     d3d_shutdown();
-    if (d3d_init(win)) {
+    if (nodev) log_msg("d3d11: no new device (simulated by PSX_FORCE_DEVICE_LOST=...,nodevice)");
+    if (!nodev && d3d_init(win)) {
         if (!was_hw || hw_start(s)) { recovering = 0; log_msg("d3d11: recovered from the device loss"); return; }
         log_msg("d3d11: hardware renderer could not restart, continuing with the software renderer");
     } else {
         log_msg("d3d11: no device after the loss, continuing with %s GDI output", was_hw ? "the software renderer and" : "");
     }
     recovering = 0;
-    if (was_hw) gpu_set_scale(1);   /* g_gpu_hw is 0 now: software rendering from g_vram */
+    if (was_hw) gpu_set_scale(s);   /* g_gpu_hw is 0 now: software rendering from g_vram (up to 4x) */
 }

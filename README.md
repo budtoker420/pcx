@@ -160,7 +160,8 @@ Games run without one. Profiles are not kept in git: write your own in
   `build\pcx.map`.
 - Direct3D switches: `PSX_D3D_DEBUG=1` (debug layer in any build),
   `PSX_FORCE_DEVICE_LOST=frame` (pretend the device was lost at that frame,
-  to test recovery), `PSX_D3D_FALLBACKS=1` (use the fallback formats, fills
+  to test recovery; `frame,nodevice` also pretends no new device can be
+  made, to test the fall-back to the software renderer), `PSX_D3D_FALLBACKS=1` (use the fallback formats, fills
   and run-time shader compilation, to test them on a GPU that does not need
   them).
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
