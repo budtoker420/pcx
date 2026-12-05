@@ -162,16 +162,16 @@ static void load_settings(void) {
     {   /* [timing] dma: DMA transfer time and CPU stalls (mem.c); PSX_TIMING_DMA overrides */
         extern int g_timing_dma;
         const char *e = getenv("PSX_TIMING_DMA");
-        g_timing_dma = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "dma", 0, host_ini_path()) != 0;
+        g_timing_dma = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "dma", 1, host_ini_path()) != 0;
     }
     {   /* GPU drawing-time model: [timing] gpu = 1, or PSX_TIMING_GPU=1 (gpu.c) */
         extern int g_timing_gpu;
         const char *e = getenv("PSX_TIMING_GPU");
-        g_timing_gpu = GetPrivateProfileIntA("timing", "gpu", 0, host_ini_path()) != 0;
+        g_timing_gpu = GetPrivateProfileIntA("timing", "gpu", 1, host_ini_path()) != 0;
         if (e && *e) g_timing_gpu = atoi(e) != 0;
     }
     /* memory wait states (memtime.c): [timing] memory = 1, PSX_TIMING_MEMORY=1 or --timing-memory */
-    g_timing_mem = GetPrivateProfileIntA("timing", "memory", 0, host_ini_path()) != 0;
+    g_timing_mem = GetPrivateProfileIntA("timing", "memory", 1, host_ini_path()) != 0;
     { const char *e = getenv("PSX_TIMING_MEMORY"); if (e && *e) g_timing_mem = *e == '1'; }
 }
 

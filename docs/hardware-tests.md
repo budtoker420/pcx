@@ -94,7 +94,7 @@ unchanged, but more lines match: timers 36 -> 37 of 110, cdrom/getloc 6 -> 14 of
 After the seek timing work (`cdrom.c`), cdrom/getloc matches 27 of 44 lines; the
 pass/fail counts are unchanged.
 
-DMA timing (`mem.c`, `pcx.ini [timing] dma`, off by default). The whole
+DMA timing (`mem.c`, `pcx.ini [timing] dma`, on by default since v0.4.1). The whole
 suite was run before the change, with the setting off and with it on
 (`PSX_TIMING_DMA=1`):
 
@@ -108,10 +108,11 @@ With the setting off, every console output and VRAM image is byte for byte
 the same as before. With it on, dma/chopping runs to the end, dma/otc-test
 and spu/memory-transfer pass every check, and dma/chain-looping,
 gpu/bandwidth and timers print other times (timers: one sample in some
-rows moves by 1-5 cycles; same line count). The pass/fail table above is
-for the default setting.
+rows moves by 1-5 cycles; same line count). The pass/fail table above was
+measured with all timing settings off; since v0.4.1 they are on by default
+(see "All three timing settings together").
 
-GPU timing model (`[timing] gpu = 1`, off by default; `gpu.c:tm_account`).
+GPU timing model (`[timing] gpu`, on by default since v0.4.1; `gpu.c:tm_account`).
 The suite was run with the setting off and on (`PSX_TIMING_GPU=1`), with the
 software renderer, and the GPU tests also with the hardware renderer.
 
@@ -181,7 +182,8 @@ come from the old renderer with that read-back added.
 
 `[timing] memory = 1` in `pcx.ini` (or `--timing-memory`, or
 `PSX_TIMING_MEMORY=1`) makes loads wait for the memory they read and sends
-stores through the 4-entry write queue (`memtime.c`). It is off by default.
+stores through the 4-entry write queue (`memtime.c`). It is on by default
+since v0.4.1.
 The access times come from psx-spx (memory control registers
 1F801000h-1F801020h, cache control FFFE0130h) and from the console results of
 cpu/access-time above; with it on, the HLE BIOS sets the boot values of those
@@ -220,11 +222,11 @@ v0.3.0 build, with the cdrom tests reading the Crash Bandicoot disc:
 
 | Settings | Suite result lines that differ from v0.3.0 |
 |---|---|
-| All off (the default) | none; all 140 game screenshots and VRAM images are byte-identical too |
+| All off | none; all 140 game screenshots and VRAM images are byte-identical too |
 | `gpu` only | none (only times inside gpu/bandwidth, dma/chopping and cpu/io-access-bitwidth output change) |
 | `dma` only | dma/chopping 1 -> 2 of 132 lines; dma/otc-test 15 of 15 checks; spu/memory-transfer 9 of 9 checks |
 | `memory` only | timers 37 -> 32 of 110 lines; timer-dump 60 -> 57 of 283 |
-| All three | dma/chopping 1 -> 4 of 132 lines, plus the `dma` and `memory` changes above |
+| All three (the default since v0.4.1) | dma/chopping 1 -> 4 of 132 lines, plus the `dma` and `memory` changes above |
 
 All seven games ran 3000 frames with each setting alone and with all three
 on: no crash, hang or error in the logs, and the pictures looked normal.

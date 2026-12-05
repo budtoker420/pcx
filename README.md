@@ -113,14 +113,15 @@ Slot 2 holds a second card, `saves\<serial>\memcard2.mcd`, written only
 when a game saves to it; `[memcard] slot2 = 0` in `pcx.ini` leaves slot 2
 empty.
 
-Section `[timing]` turns on console timing models that are still being
-tested. They are off by default:
+Section `[timing]` holds the console timing models. All three are on by
+default; set one to `0` to turn it off (for comparing, or if a game runs
+better without it):
 
 | Setting | Values |
 |---|---|
-| `gpu` | `0` (the default) or `1`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `--timing-gpu` on the command line or `PSX_TIMING_GPU=1` in the environment also turn it on. |
-| `dma` | `0` (the default) or `1`: DMA transfers take the time they take on the console (per channel and block, with chopping), and the CPU waits while a transfer has the bus. `--timing-dma` or `PSX_TIMING_DMA=1` turns it on for one run. See [docs/hardware-coverage.md](docs/hardware-coverage.md), section 7. |
-| `memory` | `0` (the default): every load and store costs one CPU cycle. `1`: loads wait for the memory they read (RAM 5 cycles, I/O ports 3, BIOS ROM, expansion, CD-ROM and SPU from the memory control registers the program set, up to 56 cycles), stores go through the 4-entry write queue, and code run uncached pays for each fetch. `--timing-memory` or `PSX_TIMING_MEMORY=1` turns it on for one run. |
+| `gpu` | `1` (the default) or `0`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `PSX_TIMING_GPU=0` or `1` in the environment overrides the setting for one run. |
+| `dma` | `1` (the default) or `0`: DMA transfers take the time they take on the console (per channel and block, with chopping), and the CPU waits while a transfer has the bus. `PSX_TIMING_DMA=0` or `1` overrides it for one run. See [docs/hardware-coverage.md](docs/hardware-coverage.md), section 7. |
+| `memory` | `1` (the default): loads wait for the memory they read (RAM 5 cycles, I/O ports 3, BIOS ROM, expansion, CD-ROM and SPU from the memory control registers the program set, up to 56 cycles), stores go through the 4-entry write queue, and code run uncached pays for each fetch. `0`: every load and store costs one CPU cycle. `PSX_TIMING_MEMORY=0` or `1` overrides it for one run. |
 
 ## Profiles (optional)
 
