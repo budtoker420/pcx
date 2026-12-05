@@ -197,8 +197,35 @@ gpu/clut-cache: 768 -> 0 pixels differ in both renderers. No other test
 changed (whole suite, both renderers, before and after). Seven games (30
 seconds each, both renderers for three of them, 2x software for two) gave
 screenshots and VRAM images identical to the build before, at the same
-speed. The 2 KB texel cache is not modelled: see gap 16 in
-`hardware-coverage.md`.
+speed. The 2 KB texel cache is described in the next section.
+
+## Texel cache
+
+The 2 KB texel cache follows no$psx's "GPU Texture Caching" (the
+problemkaputt.de edition of psx-spx; see `SOURCES.md`): 256 lines of four
+VRAM halfwords at fixed addresses, emptied by GP0(01h), the VRAM copy
+commands and texture page base or 4-bit mode changes, but not by fills or
+drawing, so a primitive can read texels that VRAM no longer holds. Both
+renderers model it (`gpu.c`, "texel cache"; the hardware renderer copies
+old lines on the graphics card, without readbacks). What the document leaves
+open is listed as assumed in the texel cache row of `hardware-coverage.md`.
+
+No ps1-tests program checks it. Only gpu/bandwidth draws over texels the
+cache still holds, and nothing reads them afterwards, so no primitive in the
+suite reads an old texel; every test gives the same result as before, in
+both renderers. A scratch test program
+(not in this repository) that loads lines, fills or draws over them and
+reads them again, with conflicting lines, a mirrored read across an
+eviction, a primitive drawing over its own texture, 8-bit lines read as
+15-bit, and each emptying command, gave identical VRAM images in the software
+renderer at 1x and 4x and the hardware renderer at 1x and 4x, showing the old
+texels where the rules say.
+
+None of the seven games tested ever draws over texels read since the cache
+was emptied (counted over their first 30 seconds and in Tekken 3, Crash
+Bandicoot and Silent Hill gameplay), so their screenshots and VRAM images
+are identical to the build before (both renderers, 1x and 4x, 2x software for
+Silent Hill), and the cost is a few comparisons per primitive.
 
 ## Memory timing (`[timing] memory`)
 

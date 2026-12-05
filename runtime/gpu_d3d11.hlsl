@@ -20,6 +20,8 @@ Texture2D<float4> vram : register(t0);
 Texture2D<uint> upl : register(t1);
 Texture2D<float4> src : register(t2);
 Texture2D<float4> pal : register(t3);   /* CLUT cache copies, one per row (gpu_d3d11.c pal_snapshot) */
+Texture2D<float4> tcs : register(t4);   /* texel cache old copies (gpu_d3d11.c hw_tc_save) */
+StructuredBuffer<uint2> tct : register(t5);   /* per cache line: tag of the old copy, raster position it ends at */
 SamplerState lin : register(s0);
 
 /* Primitives carry, besides the vertex values, the triangle's attribute
@@ -116,13 +118,30 @@ POut ps_prim(VOut i) {
     uint v = (((uint)uvi.y & ~(twmy * 8)) | ((twoy & twmy) * 8)) & 255;
     uint tpx = (i.tex & 15) * 64, tpy = ((i.tex >> 4) & 1) * 256, depth = (i.tex >> 5) & 3;
     uint slot = (i.tex >> 7) & 0x7FFF;               /* the cached palette */
+    /* the VRAM word holding the texel; with a texel cache table (gpu.c
+       tex_word) it may come from the cache's old copy of its line */
+    int2 a = int2((tpx + (depth == 0 ? u >> 2 : depth == 1 ? u >> 1 : u)) & 1023, (tpy + v) & 511);
+    bool old = false; int2 cp = int2(0, 0);
+    if (misc & (1u << 28)) {
+      bool four = depth == 0;
+      uint l = four ? (((uint)a.x >> 2) & 3) | (((uint)a.y & 63) << 2) : (((uint)a.x >> 2) & 7) | (((uint)a.y & 31) << 3);
+      uint2 e = tct[l];
+      old = e.x == (((uint)a.y << 10) | ((uint)a.x & ~3u)) && ((((uint)np.y) << 10) | (uint)np.x) < e.y;
+      cp = int2(a.x & (four ? 15 : 31), a.y & (four ? 63 : 31));
+    }
     uint t;
-    if (depth == 0) { uint w = load16(int2(tpx + (u >> 2), tpy + v)); t = word16(pal.Load(int3(((w >> ((u & 3) * 4)) & 15) * scale, slot, 0))); }
-    else if (depth == 1) { uint w = load16(int2(tpx + (u >> 1), tpy + v)); t = word16(pal.Load(int3(((w >> ((u & 1) * 8)) & 255) * scale, slot, 0))); }
+    if (depth < 2) {
+      uint w = old ? word16(tcs.Load(int3(cp * (int)scale, 0))) : load16(a);
+      uint idx = depth == 0 ? (w >> ((u & 3) * 4)) & 15 : (w >> ((u & 1) * 8)) & 255;
+      t = word16(pal.Load(int3(idx * scale, slot, 0)));
+    }
     else {  /* 15-bit: the up-scaled texel keeps rendered textures sharp */
       uint2 sub = (frac16 * scale) >> 16;           /* sub-texel of the up-scaled texture */
-      int2 h = int2((tpx + u) * scale + sub.x, (tpy + v) * scale + sub.y);
-      t = word16(vram.Load(int3(h.x & (1024 * scale - 1), h.y & (512 * scale - 1), 0)));
+      if (old) t = word16(tcs.Load(int3(cp * (int)scale + int2(sub), 0)));
+      else {
+        int2 h = int2(a.x * scale + sub.x, a.y * scale + sub.y);
+        t = word16(vram.Load(int3(h.x & (1024 * scale - 1), h.y & (512 * scale - 1), 0)));
+      }
     }
     if (t == 0) discard;
     ps = semi && (t & 0x8000) != 0;

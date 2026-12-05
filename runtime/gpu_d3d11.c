@@ -84,6 +84,12 @@ static ID3D11Texture2D *vram_rt, *vram_tex, *vram_tmp;
 static ID3D11Texture2D *pal_tex;
 static ID3D11ShaderResourceView *pal_srv;
 static int pal_slot, pal_x, pal_y, pal_n, pal_stale;
+/* texel cache old copies (see hw_tc_save): 32 x 64 native words, x scale */
+static ID3D11Texture2D *tc_tex;
+static ID3D11ShaderResourceView *tc_srv;
+static ID3D11Buffer *tct_buf;                       /* the TcTab of HWM_TCACHE primitives */
+static ID3D11ShaderResourceView *tct_srv;
+static unsigned tc_gen;
 static ID3D11ShaderResourceView *tmp_srv;          /* vram_tmp: source of masked/wrapping copies */
 static ID3D11RenderTargetView *vram_rtv;
 static ID3D11ShaderResourceView *vram_srv;
@@ -814,6 +820,10 @@ static void flush(void) {
     ID3D11DeviceContext_PSSetShader(ctx, ps_prim, NULL, 0);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &vram_srv);
     ID3D11DeviceContext_PSSetShaderResources(ctx, 3, 1, &pal_srv);
+    {
+        ID3D11ShaderResourceView *tc[2] = { tc_srv, tct_srv };
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 4, 2, tc);
+    }
     ID3D11DeviceContext_RSSetState(ctx, rs_scissor);
     scissor(bat_x1 * S, bat_y1 * S, (bat_x2 + 1) * S, (bat_y2 + 1) * S);
     ID3D11DeviceContext_OMSetBlendState(ctx, bat_blend ? bs_sub : bs_dual, NULL, 0xFFFFFFFF);
@@ -864,6 +874,32 @@ void hw_clut_load(int x, int y, int n) {
     pal_x = x & 1023; pal_y = y & 511; pal_n = n;
     pal_snapshot();
 }
+
+/* Texel cache (gpu.c "texel cache"): before a write, the cache lines it
+ * would make old are copied from VRAM as drawn so far into tc_tex, on the
+ * graphics card (no readback), queued in order with the draws after the
+ * batch drawn so far. gpu.c only calls this when a write lands on texels
+ * read since the cache was emptied, which the games tested never do. */
+void hw_tc_save(const int *xs, const int *ys, int n, int four) {
+    ENSURE_DEVICE();
+    if (!g_gpu_hw) return;
+    flush();
+    for (int i = 0; i < n; i++) {
+        int x = xs[i] & 1020, y = ys[i] & 511;
+        D3D11_BOX b = { (UINT)(x * S), (UINT)(y * S), 0, (UINT)((x + 4) * S), (UINT)((y + 1) * S), 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)tc_tex, 0, (UINT)((x & (four ? 15 : 31)) * S),
+                                                  (UINT)((y & (four ? 63 : 31)) * S), 0, (ID3D11Resource *)vram_rt, 0, &b);
+    }
+}
+
+void hw_tc_table(const TcTab *t) {
+    ENSURE_DEVICE();
+    if (!g_gpu_hw) return;
+    flush();   /* the batch drawn so far keeps its table */
+    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)tct_buf, 0, NULL, t, 0, 0);
+}
+
+unsigned hw_tc_gen(void) { return tc_gen; }
 
 static int as_int(float f, int *out) {
     if (!(f >= -65536.0f && f <= 65536.0f) || (float)(int)f != f) return 0;
@@ -1116,6 +1152,7 @@ void hw_readback(int x, int y, int w, int h) {
 
 static void free_vram(void) {
     REL(vram_srv); REL(vram_rtv); REL(vram_rt); REL(vram_tex); REL(tmp_srv); REL(vram_tmp); REL(pal_srv); REL(pal_tex);
+    REL(tc_srv); REL(tc_tex); REL(tct_srv); REL(tct_buf);
     REL(out_srv); REL(out_rtv); REL(out_rt); REL(out_staging);
 }
 
@@ -1124,7 +1161,20 @@ static int alloc_vram(int s) {
     out_w = 1024 * s; out_h = 512 * s;
     DXGI_FORMAT f = fmt_vram;
     pal_slot = 0; pal_stale = 1;
-    return tex2d(256 * s, PAL_SLOTS, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &pal_tex, NULL, &pal_srv) &&
+    tc_gen++;
+    {
+        D3D11_BUFFER_DESC bd;
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = sizeof(TcTab); bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = sizeof(TcEnt);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+        memset(&sd, 0, sizeof sd);
+        sd.Format = DXGI_FORMAT_UNKNOWN; sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER; sd.Buffer.NumElements = 256;
+        if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &tct_buf)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tct_buf, &sd, &tct_srv))) return 0;
+    }
+    return tex2d(32 * s, 64 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &tc_tex, NULL, &tc_srv) &&
+           tex2d(256 * s, PAL_SLOTS, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &pal_tex, NULL, &pal_srv) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, &vram_rt, &vram_rtv, NULL) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tex, NULL, &vram_srv) &&
            tex2d(1024 * s, 512 * s, f, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, &vram_tmp, NULL, &tmp_srv) &&

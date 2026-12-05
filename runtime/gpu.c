@@ -293,8 +293,7 @@ static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smod
  * invalidation, so they do not reach the cache either. Entries wrap at the right edge of VRAM. Both renderers take their palette
  * from here: the software renderer reads cc_pal, the hardware renderer keeps
  * a copy on the graphics card made by hw_clut_load() at the same moment.
- * The 2 KB texel cache is not modelled (texels come from current VRAM; see
- * docs/hardware-coverage.md). */
+ * The 2 KB texel cache is modelled separately (see "texel cache" below). */
 static uint16_t cc_pal[256];
 static int cc_n, cc_x, cc_y, cc_hw;   /* entries held (0 = empty), position, loaded by the hw renderer */
 static int cc_ref = -1;               /* cc_pal's index in pal_pool (hires replay), -1 if not there */
@@ -310,16 +309,34 @@ static const uint16_t *clut_use(int depth, int clut_x, int clut_y) {
 
 static void clut_invalidate(void) { cc_n = 0; }
 
+/* The texel cache's old copies (see "texel cache"): 4-bit lines at
+ * (X & 15, Y & 63), 8/15-bit lines at (X & 31, Y & 31). */
+static uint16_t tc_store[64 * 32];
+
+/* the VRAM word at (x, y) as a primitive with texel cache table tt reads it
+ * at raster position pos (tt NULL: from VRAM) */
+static inline uint16_t tex_word(int x, int y, int depth, const TcTab *tt, uint32_t pos) {
+    x &= 1023; y &= 511;
+    if (tt) {
+        int four = depth == 0;
+        int l = four ? (((x >> 2) & 3) | ((y & 63) << 2)) : (((x >> 2) & 7) | ((y & 31) << 3));
+        if (tt->e[l].tag == (((uint32_t)y << 10) | (uint32_t)(x & ~3)) && pos < tt->e[l].until)
+            return tc_store[(y & (four ? 63 : 31)) * 32 + (x & (four ? 15 : 31))];
+    }
+    return g_vram[(y << 10) | x];
+}
+
 /* fetch texel from native VRAM (palette from clut_use); 0 is transparent */
-static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, const uint16_t *pal) {
+static inline uint16_t texel(const DS *st, int u, int v, int tpx, int tpy, int depth, const uint16_t *pal,
+                             const TcTab *tt, uint32_t pos) {
     u = (u & ~(st->twmx * 8)) | ((st->twox & st->twmx) * 8);
     v = (v & ~(st->twmy * 8)) | ((st->twoy & st->twmy) * 8);
     u &= 255; v &= 255;
     int y = tpy + v;
     switch (depth) {
-    case 0: return pal[(VRAM(tpx + (u >> 2), y) >> ((u & 3) * 4)) & 15];
-    case 1: return pal[(VRAM(tpx + (u >> 1), y) >> ((u & 1) * 8)) & 255];
-    default: return VRAM(tpx + u, y);
+    case 0: return pal[(tex_word(tpx + (u >> 2), y, 0, tt, pos) >> ((u & 3) * 4)) & 15];
+    case 1: return pal[(tex_word(tpx + (u >> 1), y, 1, tt, pos) >> ((u & 1) * 8)) & 255];
+    default: return tex_word(tpx + u, y, 2, tt, pos);
     }
 }
 
@@ -387,9 +404,47 @@ static inline int32_t hires_at(int32_t base, int32_t gx, int32_t gy, int dx, int
     return base + ((int32_t)((uint32_t)gx * cx + (uint32_t)gy * cy) >> (sh + 1));
 }
 
+/* The covered span x0..x1 of row y of a triangle (v1, v2 already ordered as
+ * in raster()): w_i(x) = w_i(minx) + dd_i * (x - minx) must be >= -bias_i
+ * for the three edge functions. 0 if the row is empty. */
+static inline int tri_span(const Vtx *v0, const Vtx *v1, const Vtx *v2, const int bias[3], const int64_t dd[3],
+                           int minx, int maxx, int y, int *x0, int *x1) {
+    int64_t w[3] = { edge(v1, v2, minx, y), edge(v2, v0, minx, y), edge(v0, v1, minx, y) };
+    int64_t lo = minx, hi = maxx;
+    for (int i = 0; i < 3 && lo <= hi; i++) {
+        int64_t need = -bias[i] - w[i];          /* dd*(x-minx) >= need */
+        if (dd[i] > 0) {
+            int64_t k = need <= 0 ? -((-need) / dd[i]) : (need + dd[i] - 1) / dd[i];
+            if (minx + k > lo) lo = minx + k;
+        } else if (dd[i] < 0) {
+            int64_t m = -dd[i];                  /* m*(x-minx) <= -need */
+            int64_t lim = -need;
+            int64_t k = lim >= 0 ? lim / m : -((-lim + m - 1) / m);
+            if (minx + k < hi) hi = minx + k;
+        } else if (need > 0) {
+            hi = lo - 1;
+        }
+    }
+    *x0 = (int)lo; *x1 = (int)hi;
+    return lo <= hi;
+}
+
+/* top-left fill rule: bias edges that are not top or left */
+static void tri_bias(const Vtx *v0, const Vtx *v1, const Vtx *v2, int bias[3], int64_t dd[3]) {
+    const Vtx *E[3][2] = { { v1, v2 }, { v2, v0 }, { v0, v1 } };
+    for (int i = 0; i < 3; i++) {
+        const Vtx *a = E[i][0], *b = E[i][1];
+        int dy = b->y - a->y, dx = b->x - a->x;
+        bias[i] = ((dy < 0) || (dy == 0 && dx > 0)) ? 0 : -1;
+    }
+    dd[0] = -(int64_t)(v2->y - v1->y); dd[1] = -(int64_t)(v0->y - v2->y); dd[2] = -(int64_t)(v1->y - v0->y);
+}
+
 /* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
- * Vertex coordinates are already in that buffer's pixel space. */
-static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *pal, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth) {
+ * Vertex coordinates are already in that buffer's pixel space. tt: texel
+ * cache table (NULL: texels from VRAM). */
+static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *pal, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth,
+                   const TcTab *tt) {
     int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
     if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
     if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
@@ -405,14 +460,9 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
     if (maxy > cy2) maxy = cy2;
     if (minx > maxx || miny > maxy) return;
 
-    /* top-left fill rule: bias edges that are not top or left */
-    const Vtx *E[3][2] = { { &v1, &v2 }, { &v2, &v0 }, { &v0, &v1 } };
     int bias[3];
-    for (int i = 0; i < 3; i++) {
-        const Vtx *a = E[i][0], *b = E[i][1];
-        int dy = b->y - a->y, dx = b->x - a->x;
-        bias[i] = ((dy < 0) || (dy == 0 && dx > 0)) ? 0 : -1;
-    }
+    int64_t dd[3];
+    tri_bias(&v0, &v1, &v2, bias, dd);
 
     int X[3] = { v0.x >> sh, v1.x >> sh, v2.x >> sh }, Y[3] = { v0.y >> sh, v1.y >> sh, v2.y >> sh };
     int A[3][5] = { { v0.r, v0.g, v0.b, v0.u, v0.v }, { v1.r, v1.g, v1.b, v1.u, v1.v }, { v2.r, v2.g, v2.b, v2.u, v2.v } };
@@ -434,29 +484,10 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
         if (A[i][4] > vhi) vhi = A[i][4];
     }
     ulo <<= 12; vlo <<= 12; uhi = (uhi << 12) | 0xFFF; vhi = (vhi << 12) | 0xFFF;
-    int64_t dd[3] = { -(int64_t)(v2.y - v1.y), -(int64_t)(v0.y - v2.y), -(int64_t)(v1.y - v0.y) };
     for (int y = miny; y <= maxy; y++) {
         if (nth > 1 && ((y >> 3) % nth) != tid) continue;
-        /* exact covered span of this row from the three edge functions:
-         * w_i(x) = w_i(minx) + dd_i * (x - minx) must be >= -bias_i */
-        int64_t w[3] = { edge(&v1, &v2, minx, y), edge(&v2, &v0, minx, y), edge(&v0, &v1, minx, y) };
-        int64_t lo = minx, hi = maxx;
-        for (int i = 0; i < 3 && lo <= hi; i++) {
-            int64_t need = -bias[i] - w[i];          /* dd*(x-minx) >= need */
-            if (dd[i] > 0) {
-                int64_t k = need <= 0 ? -((-need) / dd[i]) : (need + dd[i] - 1) / dd[i];
-                if (minx + k > lo) lo = minx + k;
-            } else if (dd[i] < 0) {
-                int64_t m = -dd[i];                  /* m*(x-minx) <= -need */
-                int64_t lim = -need;
-                int64_t k = lim >= 0 ? lim / m : -((-lim + m - 1) / m);
-                if (minx + k < hi) hi = minx + k;
-            } else if (need > 0) {
-                hi = lo - 1;
-            }
-        }
-        if (lo > hi) continue;
-        int x0 = (int)lo, x1 = (int)hi;
+        int x0, x1;
+        if (!tri_span(&v0, &v1, &v2, bias, dd, minx, maxx, y, &x0, &x1)) continue;
         uint16_t *row = buf + (size_t)y * stride;
         int ny = y >> sh;
         for (int x = x0; x <= x1; x++) {
@@ -473,7 +504,8 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
                     if (at[3] < ulo) at[3] = ulo; else if (at[3] > uhi) at[3] = uhi;
                     if (at[4] < vlo) at[4] = vlo; else if (at[4] > vhi) at[4] = vhi;
                 }
-                uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pal);
+                uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pal,
+                                   tt, ((uint32_t)ny << 10) | (uint32_t)nx);
                 if (sh == 0) gpu_clk_pending += 1;
                 if (!t) continue;
                 semi = semi && (t & 0x8000);
@@ -496,7 +528,7 @@ typedef struct HOp {
     uint8_t type;
     DS st;
     union {
-        struct { Vtx v[3]; PolyAttr pa; int pal; } tri;   /* pal: index in pal_pool */
+        struct { Vtx v[3]; PolyAttr pa; int pal, tct; } tri;   /* pal: index in pal_pool; tct: in tct_pool, -1 none */
         struct { int16_t x, y; uint16_t c; uint8_t semi, smode; } blk;
         struct { int16_t x, y, w, h; uint16_t c; } fill;
     } u;
@@ -509,6 +541,10 @@ static int nops;
 #define MAX_PALS 4096
 static uint16_t *pal_pool;
 static int npals;
+/* the texel cache tables they drew with (rare: only while old copies exist) */
+#define MAX_TCTS 64
+static TcTab *tct_pool;
+static int ntcts;
 
 /* worker pool */
 #define MAX_WORKERS 16
@@ -535,7 +571,8 @@ static void run_ops(int tid, int nth) {
             v0.x <<= hs_shift; v0.y <<= hs_shift;
             v1.x <<= hs_shift; v1.y <<= hs_shift;
             v2.x <<= hs_shift; v2.y <<= hs_shift;
-            raster(v0, v1, v2, &o->u.tri.pa, pal_pool + (size_t)o->u.tri.pal * 256, &o->st, hv, hv_stride, hs_shift, tid, nth);
+            raster(v0, v1, v2, &o->u.tri.pa, pal_pool + (size_t)o->u.tri.pal * 256, &o->st, hv, hv_stride, hs_shift, tid, nth,
+                   o->u.tri.tct >= 0 ? &tct_pool[o->u.tri.tct] : NULL);
             break;
         }
         case OP_BLOCK: block_rows(o, tid, nth); break;
@@ -580,7 +617,7 @@ static void workers_start(void) {
 
 /* Render all recorded ops into the hires buffer. */
 static void hv_flush(void) {
-    npals = 0; cc_ref = -1;
+    npals = 0; cc_ref = -1; ntcts = 0;
     if (!nops || hs == 1) { nops = 0; return; }
     for (int i = 0; i < nworkers; i++) SetEvent(wk_go[i]);
     run_ops(nworkers, nworkers + 1);
@@ -595,11 +632,234 @@ static int pal_ref(void) {
 }
 
 static HOp *new_op(int type) {
-    if (nops >= MAX_OPS || npals >= MAX_PALS) hv_flush();
+    if (nops >= MAX_OPS || npals >= MAX_PALS || ntcts >= MAX_TCTS) hv_flush();
     HOp *o = &ops[nops++];
     o->type = (uint8_t)type;
     o->st = cur_ds();
     return o;
+}
+
+/* ------------------------------------------------------- texel cache
+ * The GPU's 2 KB texture cache (no$psx documentation, psx-spx "GPU Texture
+ * Caching", problemkaputt.de version): 256 cache lines of 4 VRAM halfwords
+ * (one horizontal run of 16 4-bit, 8 8-bit or 4 15-bit texels), each line
+ * mapped to fixed VRAM addresses:
+ *    8/15-bit: line = X AND 1Ch, Y AND 1Fh   (64x32 8-bit or 32x32 15-bit texels)
+ *    4-bit:    line = X AND 0Ch, Y AND 3Fh   (64x64 texels)
+ * so words 20h halfwords apart (8/15-bit) cannot be cached at once. It is
+ * emptied by GP0(01h), by the VRAM copy commands GP0(80h), (A0h) and (C0h)
+ * (not by the fill GP0(02h)), by a change of the texture page base X, Y and
+ * by a change between 4-bit and other texture modes, from GP0(E1h) or a
+ * textured polygon's texpage, even with nothing drawn. Lines load only when
+ * pixels are drawn (also pixels a set mask bit protects). Writes to VRAM do
+ * not update it, so a primitive can read texels that VRAM no longer has.
+ *
+ * Model. Not documented, assumed: GP1(00h) empties it too (the document
+ * guesses so); pixels are drawn row by row, left to right, as the software
+ * renderer draws them (a quad as its two triangles), and each drawn pixel
+ * reads its texel's line (loading it on a miss) before the next. Lines held
+ * before a primitive keep their old words even where that primitive draws
+ * over them; a line loaded while it draws reads VRAM as each renderer has it
+ * then (as before: the software renderer sees the primitive's own earlier
+ * pixels, the hardware renderer's texture copy does not) and counts as
+ * current afterwards. The new 208-pin GPU's write buffer, which can delay
+ * VRAM writes past cache loads, is not modelled. Cache contents are tracked
+ * here, for both renderers, as tags only (which VRAM words each line holds); the data
+ * matter only when VRAM changed after a line was loaded. Such a write saves
+ * the affected lines' old words (tc_store; on the graphics card a copy made
+ * there, no readback), and primitives drawn while such old copies exist get
+ * a table (TcTab) that says, per line, whose old copy they read and up to
+ * which pixel. Until then nothing is copied: textured primitives are only
+ * recorded, and their pixels walked to find the tags when a write lands on
+ * texels read since the cache was emptied. None of the games tested does
+ * that, so for them this costs a few comparisons per primitive and changes
+ * nothing on screen. */
+#define TC_NONE 0xFFFFFFFFu
+#define TC_RECS 2048
+typedef struct TcRec {                /* a textured primitive whose lines are not walked yet */
+    uint8_t rect, depth, flipx, flipy;
+    int16_t tpx, tpy;
+    DS st;
+    Vtx v[3];                         /* rect: v[0] x, y, u, v; v[1].x, .y = width, height */
+} TcRec;
+static TcRec tc_rec[TC_RECS];
+static int tc_nrec;
+static int tc_px = -1, tc_py, tc_4;   /* texture page and 4-bit mode since the cache was emptied */
+static uint32_t tc_tag[256];          /* VRAM word held by each line: (Y << 10) | X, TC_NONE: empty */
+static uint8_t tc_old[256];           /* the line's words are an old copy (tc_store) */
+static int tc_nold;                   /* lines with old copies */
+static uint16_t tc_rd[16];            /* 16x16-word cells of the page read since emptied (bit = column) */
+static int tc_rdany, tc_hw;
+static unsigned tc_gen;
+static TcTab tc_tab;                  /* table of the primitive being drawn */
+static int tc_used;
+static uint32_t tc_hwflag;            /* HWM_TCACHE while drawing with tc_tab */
+
+static void tc_flush(void) {
+    tc_nrec = 0; tc_rdany = 0; tc_nold = 0;
+    memset(tc_rd, 0, sizeof tc_rd);
+    memset(tc_tag, 0xFF, sizeof tc_tag);
+    memset(tc_old, 0, sizeof tc_old);
+}
+
+/* texture page in use: a new base or a change to or from 4-bit empties it */
+static void tc_page(int tpx, int tpy, int depth) {
+    int four = depth == 0;
+    if (tpx != tc_px || tpy != tc_py || four != tc_4) { tc_flush(); tc_px = tpx; tc_py = tpy; tc_4 = four; }
+}
+
+/* old copies are lost when the renderer changes (scale, device, fallback) */
+static void tc_check(void) {
+    if (tc_nold && (tc_hw != g_gpu_hw || (g_gpu_hw && hw_tc_gen() != tc_gen))) {
+        int px = tc_px, py = tc_py, f = tc_4;
+        tc_flush(); tc_px = px; tc_py = py; tc_4 = f;
+    }
+}
+
+/* a drawn pixel at raster position pos reads VRAM word (x, y) */
+static inline void tc_access(int x, int y, uint32_t pos, int build) {
+    x &= 1023; y &= 511;
+    int l = tc_4 ? (((x >> 2) & 3) | ((y & 63) << 2)) : (((x >> 2) & 7) | ((y & 31) << 3));
+    uint32_t tag = ((uint32_t)y << 10) | (uint32_t)(x & ~3);
+    if (tc_tag[l] == tag) { if (tc_old[l]) tc_used = 1; return; }
+    if (tc_old[l]) { tc_old[l] = 0; tc_nold--; if (build) tc_tab.e[l].until = pos; }
+    tc_tag[l] = tag;
+}
+
+static inline void tc_texaddr(const DS *st, int u, int v, int tpx, int tpy, int depth, int *x, int *y) {
+    u = ((u & ~(st->twmx * 8)) | ((st->twox & st->twmx) * 8)) & 255;
+    v = ((v & ~(st->twmy * 8)) | ((st->twoy & st->twmy) * 8)) & 255;
+    *x = tpx + (depth == 0 ? u >> 2 : depth == 1 ? u >> 1 : u);
+    *y = tpy + v;
+}
+
+/* the pixels raster() draws at 1x, in its order, and their texels */
+static void tc_walk(const TcRec *r, int build) {
+    const DS *st = &r->st;
+    int x, y;
+    if (r->rect) {
+        int x0 = r->v[0].x, y0 = r->v[0].y, w = r->v[1].x, h = r->v[1].y, u0 = r->v[0].u, v0 = r->v[0].v;
+        for (int j = 0; j < h; j++) {
+            int py = y0 + j;
+            if (py < st->da_y1 || py > st->da_y2) continue;
+            for (int i = 0; i < w; i++) {
+                int px = x0 + i;
+                if (px < st->da_x1 || px > st->da_x2) continue;
+                tc_texaddr(st, r->flipx ? u0 + 1 - i : u0 + i, r->flipy ? v0 - j : v0 + j, r->tpx, r->tpy, r->depth, &x, &y);
+                tc_access(x, y, ((uint32_t)py << 10) | (uint32_t)px, build);
+            }
+        }
+        return;
+    }
+    Vtx v0 = r->v[0], v1 = r->v[1], v2 = r->v[2];
+    int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
+    if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
+    if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
+    if (v1.y < miny) miny = v1.y; if (v1.y > maxy) maxy = v1.y;
+    if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
+    int64_t area = edge(&v0, &v1, v2.x, v2.y);
+    if (area == 0) return;
+    if (area < 0) { Vtx t = v1; v1 = v2; v2 = t; }
+    if (minx < st->da_x1) minx = st->da_x1;
+    if (miny < st->da_y1) miny = st->da_y1;
+    if (maxx > st->da_x2) maxx = st->da_x2;
+    if (maxy > st->da_y2) maxy = st->da_y2;
+    if (minx > maxx || miny > maxy) return;
+    int bias[3];
+    int64_t dd[3];
+    tri_bias(&v0, &v1, &v2, bias, dd);
+    int X[3] = { v0.x, v1.x, v2.x }, Y[3] = { v0.y, v1.y, v2.y };
+    int A[3][5] = { { 0, 0, 0, v0.u, v0.v }, { 0, 0, 0, v1.u, v1.v }, { 0, 0, 0, v2.u, v2.v } };
+    int32_t gx[5], gy[5], base[5];
+    gpu_tri_planes(X, Y, A, gx, gy, base);
+    for (int py = miny; py <= maxy; py++) {
+        int x0, x1;
+        if (!tri_span(&v0, &v1, &v2, bias, dd, minx, maxx, py, &x0, &x1)) continue;
+        for (int px = x0; px <= x1; px++) {
+            int32_t u = hires_at(base[3], gx[3], gy[3], px - v0.x, py - v0.y, 0);
+            int32_t v = hires_at(base[4], gx[4], gy[4], px - v0.x, py - v0.y, 0);
+            tc_texaddr(st, u >> 12, v >> 12, r->tpx, r->tpy, r->depth, &x, &y);
+            tc_access(x, y, ((uint32_t)py << 10) | (uint32_t)px, build);
+        }
+    }
+}
+
+/* walk the recorded primitives: the tags are then current */
+static void tc_resolve(void) {
+    for (int i = 0; i < tc_nrec; i++) tc_walk(&tc_rec[i], 0);
+    tc_nrec = 0;
+}
+
+/* A textured primitive is about to be drawn (r: its pixels, umin..vmax: its
+ * texel range). Returns the table to draw with, or NULL if every texel it
+ * reads is VRAM's current one. */
+static const TcTab *tc_draw(const TcRec *r, int umin, int umax, int vmin, int vmax) {
+    tc_check();
+    tc_page(r->tpx, r->tpy, r->depth);
+    /* texel cells this primitive can read (the window or a wrap: all) */
+    if (r->st.twmx || umin < 0 || umax > 255) { umin = 0; umax = 255; }
+    if (r->st.twmy || vmin < 0 || vmax > 255) { vmin = 0; vmax = 255; }
+    int sh = r->depth == 0 ? 2 : r->depth == 1 ? 1 : 0;
+    int c1 = (umin >> sh) >> 4, c2 = (umax >> sh) >> 4;
+    uint16_t m = (uint16_t)(((2u << c2) - 1) & ~((1u << c1) - 1));
+    for (int cy = vmin >> 4; cy <= vmax >> 4; cy++) tc_rd[cy] |= m;
+    tc_rdany = 1;
+    if (!tc_nold) {   /* the cache holds what VRAM holds: only record */
+        if (tc_nrec == TC_RECS) tc_resolve();
+        tc_rec[tc_nrec++] = *r;
+        return NULL;
+    }
+    tc_resolve();
+    for (int l = 0; l < 256; l++) { tc_tab.e[l].tag = tc_old[l] ? tc_tag[l] : TC_NONE; tc_tab.e[l].until = TC_NONE; }
+    tc_used = 0;
+    tc_walk(r, 1);
+    return tc_used ? &tc_tab : NULL;
+}
+
+/* VRAM rect x1..x2, y1..y2 (inclusive, inside VRAM) is about to be written:
+ * lines loaded from it keep their words as an old copy. Triangles pass their
+ * bounding box: lines it covers that the triangle leaves alone keep words
+ * equal to VRAM's, which is harmless. A textured primitive announces its
+ * write before its reads, so texels the cache held before it are read as
+ * they were even where it draws over them. */
+static void tc_write(int x1, int y1, int x2, int y2) {
+    if (tc_px < 0 || !tc_rdany || x1 > x2 || y1 > y2) return;
+    int ys = y1 > tc_py ? y1 : tc_py, ye = y2 < tc_py + 255 ? y2 : tc_py + 255;
+    if (ys > ye) return;
+    uint16_t m = 0;
+    for (int c = 0; c < 16; c++) {
+        int s = (tc_px + c * 16) & 1023;
+        if (s <= x2 && s + 15 >= x1) m |= (uint16_t)(1u << c);
+    }
+    int any = 0;
+    for (int cy = (ys - tc_py) >> 4; cy <= (ye - tc_py) >> 4 && !any; cy++) any = (tc_rd[cy] & m) != 0;
+    if (!any) return;
+    tc_check();
+    tc_resolve();
+    int xs[256], yv[256], n = 0;
+    for (int l = 0; l < 256; l++) {
+        if (tc_tag[l] == TC_NONE || tc_old[l]) continue;
+        int x = (int)(tc_tag[l] & 1023), y = (int)(tc_tag[l] >> 10);
+        if (y < y1 || y > y2 || x > x2 || x + 3 < x1) continue;
+        xs[n] = x; yv[n] = y; n++;
+        tc_old[l] = 1; tc_nold++;
+    }
+    if (!n) return;
+    if (g_gpu_hw) hw_tc_save(xs, yv, n, tc_4);
+    else {
+        if (hs > 1 && nops) hv_flush();   /* recorded hires primitives may read these slots */
+        for (int i = 0; i < n; i++)
+            memcpy(&tc_store[(yv[i] & (tc_4 ? 63 : 31)) * 32 + (xs[i] & (tc_4 ? 15 : 31))], &VRAM(xs[i], yv[i]), 4 * sizeof(uint16_t));
+    }
+    tc_hw = g_gpu_hw;
+    if (g_gpu_hw) tc_gen = hw_tc_gen();
+}
+
+/* the texel cache table in tct_pool (after new_op, which keeps room) */
+static int tct_ref(const TcTab *t) {
+    if (!t) return -1;
+    tct_pool[ntcts] = *t;
+    return ntcts++;
 }
 
 /* ------------------------------------------------ hardware renderer glue */
@@ -626,7 +886,8 @@ static uint32_t hw_tex(int tpx, int tpy, int depth, int clx, int cly) {
 static uint32_t hw_misc(int textured, int raw, int dith, int semi, int smode) {
     return (textured ? HWM_TEXTURED : 0) | (raw ? HWM_RAW : 0) | (dith ? HWM_DITHER : 0) |
            (mask_set ? HWM_MASKSET : 0) | (mask_check ? HWM_MASKCHK : 0) | (semi ? HWM_SEMI : 0) | ((uint32_t)smode << HWM_SMODE_SH) |
-           ((uint32_t)tw_mask_x << 8) | ((uint32_t)tw_mask_y << 13) | ((uint32_t)tw_off_x << 18) | ((uint32_t)tw_off_y << 23);
+           ((uint32_t)tw_mask_x << 8) | ((uint32_t)tw_mask_y << 13) | ((uint32_t)tw_off_x << 18) | ((uint32_t)tw_off_y << 23) |
+           (textured ? tc_hwflag : 0);
 }
 
 /* GPU drawing time for the timing model: the software rasterizer counts
@@ -684,14 +945,32 @@ static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
     if (maxx - minx >= 1024 || maxy - miny >= 512) return;
     if (g_timing_gpu) tm_triangle(&v0, &v1, &v2, pa);
     const uint16_t *pal = pa->textured ? clut_use(pa->depth, pa->clut_x, pa->clut_y) : cc_pal;
-    if (g_gpu_hw) { hw_triangle(v0, v1, v2, pa); return; }
     DS st = cur_ds();
-    raster(v0, v1, v2, pa, pal, &st, g_vram, 1024, 0, 0, 1);
+    const TcTab *tt = NULL;
+    tc_write(minx > da_x1 ? minx : da_x1, miny > da_y1 ? miny : da_y1, maxx < da_x2 ? maxx : da_x2, maxy < da_y2 ? maxy : da_y2);
+    if (pa->textured) {   /* texel cache: the pixels it writes (above), then the texels it reads */
+        TcRec r;
+        memset(&r, 0, sizeof r);
+        r.depth = (uint8_t)pa->depth; r.tpx = (int16_t)pa->tpx; r.tpy = (int16_t)pa->tpy; r.st = st;
+        r.v[0] = v0; r.v[1] = v1; r.v[2] = v2;
+        int umin = v0.u, umax = v0.u, vmin = v0.v, vmax = v0.v;
+        if (v1.u < umin) umin = v1.u; if (v1.u > umax) umax = v1.u; if (v2.u < umin) umin = v2.u; if (v2.u > umax) umax = v2.u;
+        if (v1.v < vmin) vmin = v1.v; if (v1.v > vmax) vmax = v1.v; if (v2.v < vmin) vmin = v2.v; if (v2.v > vmax) vmax = v2.v;
+        tt = tc_draw(&r, umin - 1, umax + 1, vmin - 1, vmax + 1);   /* a texel beyond the vertices' at most */
+    }
+    if (g_gpu_hw) {
+        if (tt) { hw_tc_table(tt); tc_hwflag = HWM_TCACHE; }
+        hw_triangle(v0, v1, v2, pa);
+        tc_hwflag = 0;
+        return;
+    }
+    raster(v0, v1, v2, pa, pal, &st, g_vram, 1024, 0, 0, 1, tt);
     if (hs > 1) {
         HOp *o = new_op(OP_TRI);
         o->u.tri.v[0] = v0; o->u.tri.v[1] = v1; o->u.tri.v[2] = v2;
         o->u.tri.pa = *pa;
         o->u.tri.pal = pa->textured && pa->depth < 2 ? pal_ref() : 0;
+        o->u.tri.tct = tct_ref(tt);
     }
 }
 
@@ -729,6 +1008,7 @@ void gpu_set_scale(int s) {
     if (s > 1) {
         if (!ops) ops = malloc(sizeof(HOp) * MAX_OPS);
         if (!pal_pool) pal_pool = malloc(sizeof(uint16_t) * 256 * MAX_PALS);
+        if (!tct_pool) tct_pool = malloc(sizeof(TcTab) * MAX_TCTS);
         workers_start();
         hv = malloc((size_t)hv_stride * (512 << sh) * 2);
         for (int y = 0; y < 512; y++)
@@ -823,6 +1103,7 @@ static void cmd_polygon(void) {
                 /* polygon tpage also updates the global draw mode */
                 tp_x = pa.tpx; tp_y = pa.tpy; semi_mode = pa.smode; tex_depth = pa.depth;
                 tex_y2 = vram2mb ? (tp >> 11) & 1 : 0;
+                tc_page(tp_x, tp_y, tex_depth);
             }
         } else {
             v[k].u = v[k].v = 0;
@@ -935,6 +1216,10 @@ static void draw_line(Vtx a, Vtx b, int shaded, int semi) {
         tm_cost += T_LINE;
         tm_pixels(px, 0, semi, 0);
     }
+    {
+        int x1 = a.x < b.x ? a.x : b.x, x2 = a.x < b.x ? b.x : a.x, y1 = a.y < b.y ? a.y : b.y, y2 = a.y < b.y ? b.y : a.y;
+        tc_write(x1 > da_x1 ? x1 : da_x1, y1 > da_y1 ? y1 : da_y1, x2 < da_x2 ? x2 : da_x2, y2 < da_y2 ? y2 : da_y2);
+    }
     if (g_gpu_hw) { hw_line(a, b, shaded, semi, steps); return; }
     for (int i = 0; i <= steps; i++) {
         int x, y, r, g, bl;
@@ -985,6 +1270,17 @@ static void cmd_rect(void) {
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
     const uint16_t *pal = textured ? clut_use(depth, clx, cly) : cc_pal;
+    const TcTab *tt = NULL;
+    tc_write(x0 > da_x1 ? x0 : da_x1, y0 > da_y1 ? y0 : da_y1, x0 + w - 1 < da_x2 ? x0 + w - 1 : da_x2, y0 + h - 1 < da_y2 ? y0 + h - 1 : da_y2);
+    if (textured) {   /* texel cache: the pixels it writes (above), then the texels it reads */
+        TcRec rc;
+        memset(&rc, 0, sizeof rc);
+        rc.rect = 1; rc.depth = (uint8_t)depth; rc.flipx = (uint8_t)rect_flip_x; rc.flipy = (uint8_t)rect_flip_y;
+        rc.tpx = (int16_t)tp_x; rc.tpy = (int16_t)tp_y; rc.st = cur_ds();
+        rc.v[0].x = x0; rc.v[0].y = y0; rc.v[0].u = u0; rc.v[0].v = v0; rc.v[1].x = w; rc.v[1].y = h;
+        int ua = rect_flip_x ? u0 + 2 - w : u0, va = rect_flip_y ? v0 + 1 - h : v0;
+        tt = tc_draw(&rc, ua, ua + w - 1, va, va + h - 1);
+    }
     if (g_timing_gpu) {   /* timing model: one texel per pixel, so w x h texels */
         int rows;
         int64_t px = tm_clip_rect(x0, y0, w, h, &rows);
@@ -999,6 +1295,7 @@ static void cmd_rect(void) {
         uint32_t misc = hw_misc(textured, raw, 0, semi, semi_mode);
         HwPrim p = hw_prim(textured, semi, semi_mode, tp_x, tp_y, depth, clx, cly);
         if (raw && textured) r = g = b = 128;
+        if (tt) { hw_tc_table(tt); misc |= HWM_TCACHE; }
         hw_quad((float)x0, (float)y0, (float)(x0 + w), (float)(y0 + h), r, g, b, u0f, v0f, u1f, v1f, tex, misc, &p);
         { int cx1 = x0 > da_x1 ? x0 : da_x1, cx2 = x0 + w - 1 < da_x2 ? x0 + w - 1 : da_x2;
           int cy1 = y0 > da_y1 ? y0 : da_y1, cy2 = y0 + h - 1 < da_y2 ? y0 + h - 1 : da_y2;
@@ -1016,7 +1313,7 @@ static void cmd_rect(void) {
                 int u = rect_flip_x ? (u0 + 1 - x) : (u0 + x);
                 int v = rect_flip_y ? (v0 - y) : (v0 + y);
                 DS st = cur_ds();
-                uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, pal);
+                uint16_t t = texel(&st, u, v, tp_x, tp_y, depth, pal, tt, ((uint32_t)py << 10) | (uint32_t)px);
                 gpu_clk_pending += 1;
                 if (!t) continue;
                 uint16_t c = raw ? t : modulate(t, r, g, b, px, py, 0);
@@ -1034,6 +1331,14 @@ static void cmd_fill(void) {
     uint16_t col = (uint16_t)(((c >> 3) & 31) | (((c >> 11) & 31) << 5) | (((c >> 19) & 31) << 10));
     int x = cmd[1] & 0x3F0, y = (cmd[1] >> 16) & 0x1FF;
     int w = ((cmd[2] & 0x3FF) + 15) & ~15, h = (cmd[2] >> 16) & 0x1FF;
+    /* texel cache: the fill does not empty it (psx-spx); the parts of the
+     * rect inside VRAM, which it wraps */
+    for (int py = y; py < y + h; py = (py | 511) + 1)
+        for (int px = x; px < x + w; px = (px | 1023) + 1) {
+            int rx = px & 1023, ry = py & 511;
+            int ex = (x + w - 1) - (px - rx), ey = (y + h - 1) - (py - ry);
+            tc_write(rx, ry, ex < 1023 ? ex : 1023, ey < 511 ? ey : 511);
+        }
     for (int j = 0; j < h; j++)
         for (int i = 0; i < w; i++) VRAM(x + i, y + j) = col;
     if (g_gpu_hw) hw_fill(x, y, w, h, col);
@@ -1131,6 +1436,7 @@ static void exec_cmd(void) {
         return;
     }
     if (op >= 0x60 && op < 0x80) { cmd_rect(); return; }
+    if (op >= 0x80 && op < 0xE0) tc_flush();   /* the VRAM copy commands empty the texel cache */
     if (op >= 0x80 && op < 0xA0) { cmd_copy(); return; }
     if (op >= 0xA0 && op < 0xC0) {
         xfer_x = cmd[1] & 0x3FF; xfer_y = (cmd[1] >> 16) & 0x1FF;
@@ -1154,7 +1460,7 @@ static void exec_cmd(void) {
         return;
     }
     switch (op) {
-    case 0x01: clut_invalidate(); break;   /* clear cache */
+    case 0x01: clut_invalidate(); tc_flush(); break;   /* clear cache */
     case 0x02: cmd_fill(); break;
     case 0x1F: if (!g_timing_gpu) { irq_flag = 1; irq_raise(IRQ_GPU); } break;   /* timing model: when it runs */
     case 0xE1: {
@@ -1164,6 +1470,7 @@ static void exec_cmd(void) {
         semi_mode = (v >> 5) & 3; tex_depth = (v >> 7) & 3;
         dither = (v >> 9) & 1; draw_to_disp = (v >> 10) & 1; tex_y2 = vram2mb ? (v >> 11) & 1 : 0;
         rect_flip_x = (v >> 12) & 1; rect_flip_y = (v >> 13) & 1;
+        tc_page(tp_x, tp_y, tex_depth);
         break;
     }
     case 0xE2: {
@@ -1257,6 +1564,7 @@ void gpu_gp1(uint32_t v) {
     case 0x00:
         cmd_len = 0; xfer_active = 0; rd_active = 0; poly_line_mode = 0;
         clut_invalidate();   /* includes GP1(01h) (psx-spx) */
+        tc_flush(); tc_px = -1;
         disp_disabled = 1; dma_dir = 0; irq_flag = 0;
         if (g_timing_gpu) { tm_reset(); sched_cancel(EV_GPU); }
         disp_x = disp_y = 0; disp_mode = 0;

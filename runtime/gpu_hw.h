@@ -21,8 +21,16 @@ enum {
     HWM_MASKSET  = 1 << 3,   /* force the mask bit on written pixels */
     HWM_SEMI     = 1 << 4,   /* semi-transparent (textured: only texels with bit 15) */
     HWM_MASKCHK  = 1 << 5,   /* leave pixels whose mask bit (bit 15) is set */
+    HWM_TCACHE   = 1 << 28,  /* some texels come from the texel cache (hw_tc_table) */
     HWM_SMODE_SH = 29        /* bits 29-30: semi-transparency mode 0..3 */
 };
+
+/* Texel cache (gpu.c, "texel cache"): for each of the 256 cache lines, the
+ * tag ((Y << 10) | X of the line's first VRAM word) of an old copy the
+ * primitive reads instead of VRAM, and the raster position ((y << 10) | x of
+ * the native pixel) from which it no longer does. tag 0xFFFFFFFF: none. */
+typedef struct TcEnt { uint32_t tag, until; } TcEnt;
+typedef struct TcTab { TcEnt e[256]; } TcTab;
 
 /* Per-primitive state the back end needs besides the vertices. */
 typedef struct HwPrim {
@@ -48,6 +56,13 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p);   /* n = 3 * triangles */
 /* gpu.c's CLUT cache loads n (16 or 256) entries from (x, y): the following
  * 4/8-bit primitives draw with a copy of them taken now, until the next load */
 void hw_clut_load(int x, int y, int n);
+/* gpu.c's texel cache keeps old copies of n lines (first words xs[i], ys[i];
+ * four: 4-bit line layout): hw_tc_save copies them from VRAM as drawn so far;
+ * hw_tc_table gives the next primitives drawn with HWM_TCACHE their table.
+ * hw_tc_gen changes when the copies are lost (new scale or device). */
+void hw_tc_save(const int *xs, const int *ys, int n, int four);
+void hw_tc_table(const TcTab *t);
+unsigned hw_tc_gen(void);
 void hw_fill(int x, int y, int w, int h, uint16_t col);
 /* VRAM copy and CPU upload honour GP0(E6h): mask_set forces bit 15 on the
  * written pixels, mask_check leaves pixels whose bit 15 is set */
