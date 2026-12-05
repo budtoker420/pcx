@@ -28,6 +28,7 @@ static const uint32_t exc_vector[4] = {
     0x00000000u,
 };
 #define KRAM_EXC_COPY 0x00000E80u /* the same opcodes, where C(06h) points */
+#define KTABLE_BLANK  0x00000E00u /* where the A/B/C function table entries point */
 
 /* ------------------------------------------------------------- events */
 typedef struct Event { uint32_t cls, spec, mode, func, status; } Event;
@@ -1132,9 +1133,9 @@ void bios_init(void) {
     hook_addr = 0;
     /* Function tables in kernel RAM: games only peek at them (e.g. the Psy-Q
      * exception-handler patch), so point every entry at a blank area. */
-    for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, 0x00000E00);
-    for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, 0x00000E00);
-    for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, 0x00000E00);
+    for (int i = 0; i < 0xC0; i++) mem_w32(0x00000200 + i * 4, KTABLE_BLANK);
+    for (int i = 0; i < 0x80; i++) mem_w32(0x00000874 + i * 4, KTABLE_BLANK);
+    for (int i = 0; i < 0x20; i++) mem_w32(0x00000674 + i * 4, KTABLE_BLANK);
     /* exception vector, and C(06h) pointing at a copy of it, so a game's own
      * handler can pass interrupts on to the BIOS */
     for (int i = 0; i < 4; i++) { mem_w32(0x80 + i * 4, exc_vector[i]); mem_w32(KRAM_EXC_COPY + i * 4, exc_vector[i]); }
@@ -1147,6 +1148,15 @@ void bios_init(void) {
     th[0].used = 1;
     for (int i = 0; i < NTHREADS; i++) tcb_store(i);
     pcb_store();
+}
+
+/* The game's replacement for A(40h) SystemErrorUnresolvedException: the
+ * entry at 300h in the A-function table, which the kernel calls for an
+ * exception nobody handles. 0 while the entry still points at the blank
+ * area (the BIOS's own function, which hangs). */
+uint32_t bios_unresolved_hook(void) {
+    uint32_t a = mem_r32(0x00000200 + 0x40 * 4);
+    return a == KTABLE_BLANK ? 0 : a;
 }
 
 /* 1 if the game replaced the exception vector at 80000080h */

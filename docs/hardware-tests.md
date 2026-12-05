@@ -24,7 +24,7 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 `library.c`) and `--tty` (`bios.c`), updated after the GTE and CPU
 exception fixes (`gte.c`, `cpu.c`), the DMA, I/O bus and MDEC fixes
 (`mem.c`, `mdec.c`) and the GPU fixes listed at the end. 48 test programs:
-**16 pass, 22 fail, 10 cannot run headless.**
+**17 pass, 21 fail, 10 cannot run headless.**
 
 The GPU tests were also run with `--renderer hardware` (Direct3D 11, 4x
 internal resolution; the VRAM image is read back from the graphics card).
@@ -85,7 +85,7 @@ images are identical pixel for pixel.
 | mdec/step-by-step-log | fail | 198 of 1639 lines match (was 104). Fixed: status bits 23-26 now come from the command word at once. Left: the console decodes while the data arrives (32-word input FIFO, output after each macroblock). PCX decodes a command when its last word arrives. `mdec.c`. |
 | spu/memory-transfer | fail | 7 checks pass, 2 fail (was 5 and 20). Fixed: a sync-mode-0 SPU transfer without the trigger bit starts on the SPU's DMA request and completes. Left: DMA to and from SPU RAM is too fast (16 + 1 cycle per word; the documented 4 cycles per word and CPU stalls are not applied, see hardware-coverage section 7). |
 | spu/ram-sandbox, spu/stereo, spu/toolbox | can't run | Interactive, or sound only. No reference. |
-| spu/test | fail | Stops with "illegal instruction FC000000". The program reaches data. The cause is not found yet (32-bit SPU register access, `spu.c`/`mem.c`?). |
+| spu/test | pass | No reference log. The test writes each bit to 1F801D80h with 16-bit and then 32-bit accesses and prints a line for every value that does not read back. PCX prints none. The 32-bit accesses reach D80h and D82h as two halfwords. The program then runs the invalid opcode FC000000 on purpose ("Done, crashing now..."). That is the end of the test, not a bug in the SPU code. On the console nothing handles the exception and the BIOS hangs in A(40h) SystemErrorUnresolvedException. PCX did not stop there: it took the A(40h) entry of the function table at 300h for a game's handler, called it, ran blank kernel RAM as code and repeated the exception forever. Fixed in `cpu.c:raise_exc` and `bios.c`: only an entry the game has replaced counts as a handler, so PCX now stops with "unresolved CPU exception ... reserved instruction" at the end of the test. |
 | timer-dump | can't run | Needs a console modified to clock Timer 0 by hand. |
 | timers | fail | 37 of 110 lines match (was 36). Fixed-cycle delays match exactly. Timer 1's HBlank count per frame now matches (263). Sync mode 2 now counts only during the blank and reads 0 outside it, as on the console. The reference console counts about 571,280 cycles per NTSC frame and 198-199 dot clocks per 1000 cycles. Those figures are NTSC mode on a PAL video clock (59.28 Hz). PCX gives a region-less test EXE an NTSC console (566,200 cycles, 59.83 Hz, 200-201). With a PAL clock forced, PCX matches within 0.02%. Still different: the first sample after a mode change (the console's slower BIOS printing shifts the phase), where in the line or frame the sync-mode samples fall, and the target-reset tick count. The counter now holds 0 for two ticks, but PCX's even-cycle poll loop sees only even values. |
 

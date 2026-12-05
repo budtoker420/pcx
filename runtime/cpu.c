@@ -482,12 +482,14 @@ enum { K_NONE, K_JR, K_JUMP, K_CALL, K_EXC };
  *  - a game's own handler at 80000080h runs in the interpreter and returns
  *    with its own "jr k0; rfe";
  *  - otherwise the kernel saves registers, EPC and Cause in the current
- *    thread's TCB, calls the hook function whose address is in the kernel
- *    word at 300h (if any) and resumes at the TCB's EPC, which the hook may
- *    have changed. With no hook the console stays in the kernel's
- *    unresolved-exception loop: PCX delivers event F0000010h/1000h and stops
- *    with an error. A coprocessor-unusable exception with nothing to handle
- *    it is logged and the instruction runs, as before. */
+ *    thread's TCB, calls the game's replacement for A(40h)
+ *    SystemErrorUnresolvedException (its A-function table entry at 300h), if
+ *    any, and resumes at the TCB's EPC, which the hook may have changed.
+ *    Without one the console hangs in the BIOS's own A(40h): PCX delivers
+ *    event F0000010h/1000h and stops with an error. An entry still pointing
+ *    at the HLE BIOS's blank area is not a hook. A coprocessor-unusable
+ *    exception with nothing to handle it is logged and the instruction runs,
+ *    as before. */
 enum { EXC_IBE = 6, EXC_RI = 10, EXC_CPU = 11 };
 static int g_in_delay;   /* the interpreter is running a branch delay slot */
 
@@ -497,7 +499,7 @@ static int raise_exc(CPU *c, uint32_t cur, int code, int cop, uint32_t w, uint32
     uint32_t cause = (c->cop0[13] & 0x0000FF00u) | ((uint32_t)code << 2) | ((uint32_t)cop << 28) |
                      (g_in_delay ? 0x80000000u : 0);
     int patched = bios_vector_patched();
-    uint32_t hook = patched ? 0 : mem_r32(0x300);
+    uint32_t hook = patched ? 0 : bios_unresolved_hook();
     if (!patched && !hook && code == EXC_CPU) {
         if (n++ < 20) LOG("coprocessor %d unusable at %08X (insn %08X): no handler, running it", cop, epc, w);
         return K_NONE;

@@ -47,6 +47,7 @@ int bios_call(CPU *c, uint32_t vec);      /* vec = 0xA0/0xB0/0xC0 */
 void bios_irq(CPU *c);                    /* runs chain + hooks; may longjmp */
 void bios_vblank_pads(void);
 int bios_vector_patched(void);            /* game installed its own 80000080h handler */
+uint32_t bios_unresolved_hook(void);      /* game's A(40h) table entry at 300h, else 0 */
 void bios_change_thread_tcb(CPU *c, uint32_t tcb);
 void bios_deliver_event(uint32_t cls, uint32_t spec);
 int cpu_in_custom_exception(void);
