@@ -271,7 +271,7 @@ bit is reported in GPUSTAT bit 10.
 | 04h | DMA direction | implemented | gpu.c:gpu_gp1 |
 | 05h | display area start | implemented | gpu.c:gpu_gp1 |
 | 06h/07h | horizontal / vertical display range | implemented (vertical range sets the height) | gpu.c:gpu_gp1, gpu_get_display |
-| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | implemented (bit 3 switches the video timing between PAL and NTSC) | gpu.c:gpu_gp1, timers.c:video_set_mode |
+| 08h | display mode (res, PAL/NTSC, 24-bit, interlace, 368 px) | implemented (bit 3 PAL/NTSC lines, bit 5 interlace; the video clock stays the console's own) | gpu.c:gpu_gp1, timers.c:video_set_mode |
 | 09h | allow texture page Y base 2 / 2 MB VRAM (v2 GPU) | implemented (bit 0 stored; see E1h) | gpu.c:gpu_gp1 |
 | 0Ah-0Fh, 20h | unused / VRAM size (v1 arcade GPU) | implemented (ignored, as on a retail v2 GPU) | - |
 | 11h-1Fh | mirrors of 10h | implemented | gpu.c:gpu_gp1 |
@@ -383,21 +383,21 @@ bit is reported in GPUSTAT bit 10.
 | 02h Setloc mm,ss,ff | INT3; INT5 10h on bad BCD | implemented (packed BCD, ss < 60h, ff < 75h checked) | cdrom.c:exec_command |
 | 03h Play [track] | INT3, then INT1 reports / INT4 at end | implemented | cdrom.c:start_play, play_event |
 | 04h/05h Forward / Backward | INT3 | implemented | cdrom.c:exec_command |
-| 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector) | cdrom.c:read_event |
+| 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector; stat 42h during the seek, then 22h) | cdrom.c:read_event |
 | 07h MotorOn | INT3, INT2 | implemented | cdrom.c:exec_command |
-| 08h Stop | INT3, INT2 | implemented | cdrom.c:exec_command |
-| 09h Pause | INT3, INT2 | implemented | cdrom.c:exec_command |
-| 0Ah Init | INT3, INT2; mode = 0 | implemented | cdrom.c:exec_command |
+| 08h Stop | INT3, INT2 | implemented (INT2 after the documented D38ACAh / 18A6076h cycles at single / double speed, 1D7Bh when already stopped) | cdrom.c:exec_command |
+| 09h Pause | INT3, INT2 | implemented (INT2 after the documented 21181Ch / 10BD93h cycles at single / double speed, 1DF2h when already paused) | cdrom.c:exec_command |
+| 0Ah Init | INT3, INT2; mode = 20h | partial (INT3 after the documented 13CCEh cycles, INT2 about 400000 later; mode is set to 0, not the documented 20h; a repeated Init is not dropped) | cdrom.c:exec_command |
 | 0Bh Mute / 0Ch Demute | INT3 | implemented | cdrom.c:exec_command |
 | 0Dh Setfilter file,chan | INT3 | implemented | cdrom.c:exec_command |
 | 0Eh Setmode | INT3 | implemented (see mode bits) | cdrom.c:exec_command |
 | 0Fh Getparam | stat,mode,0,file,chan | implemented | cdrom.c:exec_command |
-| 10h GetlocL | 8-byte header + subheader | implemented | cdrom.c:exec_command |
-| 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi) | cdrom.c:q_for_lba |
+| 10h GetlocL | 8-byte header + subheader; INT5 80h during seeks, CD-DA play, spun down | implemented (also 80h until a header has been read since power-on or a disc change; SeekL reads the target's header) | cdrom.c:exec_command, seekl_header |
+| 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi; lead-out track AAh; INT5 80h when spun down) | cdrom.c:q_for_lba |
 | 12h SetSession | INT3, INT2 | partial (single session only) | cdrom.c:exec_command |
 | 13h GetTN | first, last track | implemented | cdrom.c:exec_command |
 | 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track) | cdrom.c:exec_command |
-| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (seek error past the end of the image; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
+| 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (seek error past the end of the image, which stops the motor: stat 04h as on the console; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
 | 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
@@ -410,12 +410,12 @@ bit is reported in GPUSTAT bit 10.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| stat bits 7/6/5 play/seek/read, 1 motor | | implemented | cdrom.c (stat) |
-| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4, bit 2 in the seek-error INT5) | cdrom.c:resp_err, cdrom_open_shell |
+| stat bits 7/6/5 play/seek/read, 1 motor | only one of bits 5-7 at a time | implemented (Read and Play show only the seek bit until the seek is over) | cdrom.c (stat) |
+| stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4, bit 2 from a failed seek until the next Getstat, seek, read or play) | cdrom.c:resp_err, resp_seek_err, cdrom_open_shell |
 | Error 10h invalid parameter | | partial (GetTD, Setloc) | cdrom.c:exec_command |
 | Error 20h wrong parameter count | | implemented (MotorOn "already on" case not modelled) | cdrom.c:param_count |
 | Error 40h invalid command | | implemented | cdrom.c:exec_command |
-| Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; not during seeks) | cdrom.c:needs_disc |
+| Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; GetlocL as above) | cdrom.c:needs_disc |
 | Error 04h seek failed, 08h door opened | | implemented (04h when SeekL/SeekP/ReadN/ReadS target the lead-out or beyond; the drive keeps its old position; 08h on shell open) | cdrom.c:resp_seek_err, cdrom_open_shell |
 | HSTS (1F801800h) bits 0-1,3-7 | | implemented | cdrom.c:cdrom_read |
 | HSTS bit 2 ADPBUSY | | missing | - |
@@ -431,7 +431,7 @@ bit is reported in GPUSTAT bit 10.
 | Mode bit 4 ignore bit | | partial (keeps the previous sector size, INT1 stat bit 3; the random 0-3 sector offset is not modelled) | cdrom.c:exec_command |
 | Mode bit 2 report, bit 1 auto-pause | | implemented | cdrom.c:play_event |
 | Mode bit 0 CD-DA read (audio sectors via ReadN) | | partial (audio sectors need it, else error 40h; data is the raw sector, 800h/924h bytes) | cdrom.c:read_event |
-| Seek / read timing | | partial (distance-based estimate) | cdrom.c |
+| Response / seek / read timing | | partial (first response after the documented 0C4E1h cycles, 05CF4h with the motor stopped, 13CCEh for Init and ReadTOC; documented GetID, Pause and Stop second responses; sector rate CPU clock * 930h / 4 / 44100; seeks a distance-based estimate, as seek times are not documented) | cdrom.c:first_response_delay, sector_period |
 
 ### 5.3 XA, CD-DA, subchannel
 
@@ -442,7 +442,7 @@ bit is reported in GPUSTAT bit 10.
 | XA submode handling (EOR/EOF, real-time) | | partial (audio+real-time and filter delivery rules; EOF ignored) | cdrom.c:read_event |
 | CD-DA playback, track end, fast forward/rewind | | implemented | cdrom.c:play_event |
 | CD-DA position reports (INT1, peak level) | | implemented | cdrom.c:play_event |
-| Subchannel Q (GetlocP) incl. pregap countdown | | implemented | cdrom.c:q_for_lba |
+| Subchannel Q (GetlocP) incl. pregap countdown | | implemented (the countdown reaches 00:00:00 on the last pregap sector; positions before 00:02:00 are track 1's pregap) | cdrom.c:q_for_lba |
 | LibCrypt Q from .sbi (keeps last valid Q) | | implemented | cdrom.c:load_sbi, q_for_lba |
 | Raw subchannel P-W, GetQ | | missing | - |
 | Cue sheets: multi-file, INDEX 01; PREGAP keyword | | partial (PREGAP not supported) | cdrom.c:cdrom_open |
@@ -492,7 +492,7 @@ bit is reported in GPUSTAT bit 10.
 
 | Bit | Source | Status | Where |
 |---|---|---|---|
-| 0 | VBlank | implemented (PAL 50 Hz / NTSC 59.8 Hz) | timers.c:vblank_event |
+| 0 | VBlank | implemented (PAL console 49.75 Hz, NTSC console 59.83 Hz; interlaced 49.99 / 59.94 Hz) | timers.c:vblank_event |
 | 1 | GPU (GP0 1Fh) | implemented | gpu.c:exec_cmd |
 | 2 | CD-ROM | implemented | cdrom.c:deliver |
 | 3 | DMA | implemented | mem.c:dicr_update_master |
@@ -511,18 +511,18 @@ bit is reported in GPUSTAT bit 10.
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
 | Counter value, target, wrap at FFFFh | | implemented | timers.c:timer_value |
-| Mode bit 3 reset at target | | implemented | timers.c:wrap_point |
+| Mode bit 3 reset at target | counts to the target included, then 0 for two ticks | implemented | timers.c:timer_raw |
 | Mode bits 4/5 IRQ at target / FFFFh | | implemented | timers.c:timer_schedule |
 | Mode bit 6 repeat vs one-shot | | implemented | timers.c:timer_event |
 | Mode bit 7 pulse/toggle, bit 10 IRQ line | | partial (bit 10 stays 1) | timers.c |
 | Mode bits 11/12 reached flags (clear on read) | | implemented | timers.c:timers_read |
-| Timer 0 source: system clock / dot clock | | implemented (divider from the GP1(08h) resolution: 10/8/7/5/4 video clocks; PAL or NTSC video clock) | timers.c:tick_div, video_set_mode |
-| Timer 1 source: system clock / HBlank | | implemented (PAL or NTSC line length) | timers.c:tick_div |
+| Timer 0 source: system clock / dot clock | | implemented (divider from the GP1(08h) resolution: 10/8/7/5/4 video clocks of the console's video clock, 53.203425 MHz PAL / 53.693175 MHz NTSC) | timers.c:tick_div, video_set_mode |
+| Timer 1 source: system clock / HBlank | | implemented (counts line starts: 3406 / 3413 video clocks per line in PAL / NTSC mode) | timers.c:ticks_since |
 | Timer 2 source: system clock / clock/8 | | implemented | timers.c:tick_div |
-| Timer 0 sync modes 0-3 (HBlank pause/reset) | | implemented (HBlank modelled as the first 853/3413 of each line) | timers.c:sync_cycles |
+| Timer 0 sync modes 0-3 (HBlank pause/reset) | | implemented (HBlank = the part of each line outside the default 2560-clock display range, at the start of the line; mode 2 reads 0 outside the blank, as measured by ps1-tests) | timers.c:sync_cycles |
 | Timer 1 sync modes 0-3 (VBlank pause/reset) | | implemented (VBlank = the lines outside 240 NTSC / 288 PAL visible ones, from the VBlank IRQ) | timers.c:sync_cycles |
 | Timer 2 sync modes (0/3 stop, 1/2 free run) | | implemented | timers.c:timers_write |
-| Video timing: NTSC 60 Hz / 263 lines | | implemented (region from the serial prefix at boot, then GP1(08h) bit 3; NTSC 263 lines of 2153 cycles, PAL unchanged at 314 x 2157) | timers.c:timers_init, video_set_mode |
+| Video timing: PAL / NTSC, interlace | video clock per console region; 3406 / 3413 clocks per line; 314 / 263 lines (312.5 / 262.5 interlaced) | implemented (console region from the serial prefix at boot; lines and interlace from GP1(08h) bits 3 and 5; the video clock stays the console's) | timers.c:timers_init, video_set_mode |
 
 ---
 

@@ -41,9 +41,9 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 | Test | Result | Cause (where known) |
 |---|---|---|
 | cdrom/disc-swap | can't run | Waits for the lid to be opened and closed by hand. Up to that point it matches. |
-| cdrom/getloc | fail | GetlocL succeeds right after reset (the console answers with error IRQ 5) and reports mode 0 and [00:00:00]. GetlocP reports index 01 in the pregap. GetStat does not show the reading bit (0x42) during ReadN. `cdrom.c` command handling. |
+| cdrom/getloc | fail | 14 of 44 lines match (was 6). Fixed in `cdrom.c`: GetlocL fails with error 80h until a header has been read, SeekL updates GetlocL, failed seeks report stat 04h and make GetlocL/GetlocP fail, pregap Q positions and the lead-out track (AAh). Still different: the test's driver reads only 7 response bytes, so the GetlocP absolute frame it prints is leftover buffer data, not drive output. The console lands a few sectors from the seek target and reads near 00:01:70 after a reset, where PCX lands exactly. The test seeks 40 minutes and sends Pause 1.5M cycles later. The console is still seeking then and shows 0x42; PCX's seek estimate is shorter (seek times are not documented). The reference disc accepts a seek to 74:00, past its 70:25 lead-out. None of the discs tried here reaches 74:00, and PCX rejects seeks past the lead-out. |
 | cdrom/terminal | can't run | Interactive UART terminal. |
-| cdrom/timing | fail | Every command is acknowledged after a fixed 25040 cycles (console: 24k-180k, varying), init completes about 6x too early, and Pause completes at once (console: about 1 M cycles). Sector timing is close (451k vs 446k single speed). `cdrom.c` response scheduling. |
+| cdrom/timing | fail | `cdrom.c` now uses the documented average response times: about 50440 cycles for a command (console: 24k-180k, average 46k-58k), 81136 for Init, and Init completes at about 400k (console average 476k). Pause completes after the documented 2.17M (single speed) / 1.10M (double) cycles. The test prints less, because it drops some 65536-cycle timer wraps during long waits. Lines still differ because the console varies from run to run and PCX does not. The first sector comes earlier than on the console (seek times are not documented). |
 | cpu/access-time | fail | Every load costs one cycle. Real RAM, BIOS, expansion and I/O wait states (5-56 cycles) are not modelled. `cpu.c` / `mem.c` timing. |
 | cpu/code-in-io | fail | Running code from the scratchpad and the MDEC ports should raise a bus error (instruction fetch). PCX runs the code instead and then stops with "illegal instruction" in the DMA registers. `cpu.c` instruction fetch. |
 | cpu/cop | fail | The run stops at the 3rd check: an invalid COP0 opcode (`43E00000`) should raise a reserved-instruction exception, but PCX treats it as fatal. `cpu.c` decoder. |
@@ -80,7 +80,10 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 | spu/ram-sandbox, spu/stereo, spu/toolbox | can't run | Interactive, or sound only. No reference. |
 | spu/test | fail | Stops with "illegal instruction FC000000". The program reaches data. The cause is not found yet (32-bit SPU register access, `spu.c`/`mem.c`?). |
 | timer-dump | can't run | Needs a console modified to clock Timer 0 by hand. |
-| timers | fail | Fixed-cycle delays match exactly. Frame-length counts are 1-5% lower than on the console, and the first sample after a mode change does not show the console's partial frame. Hblank sync modes 0-3 give different counts. `timers.c` video timing and sync modes. |
+| timers | fail | 37 of 110 lines match (was 36). Fixed-cycle delays match exactly. Timer 1's HBlank count per frame now matches (263). Sync mode 2 now counts only during the blank and reads 0 outside it, as on the console. The reference console counts about 571,280 cycles per NTSC frame and 198-199 dot clocks per 1000 cycles. Those figures are NTSC mode on a PAL video clock (59.28 Hz). PCX gives a region-less test EXE an NTSC console (566,200 cycles, 59.83 Hz, 200-201). With a PAL clock forced, PCX matches within 0.02%. Still different: the first sample after a mode change (the console's slower BIOS printing shifts the phase), where in the line or frame the sync-mode samples fall, and the target-reset tick count. The counter now holds 0 for two ticks, but PCX's even-cycle poll loop sees only even values. |
+
+After the timer and CD-ROM work (`timers.c`, `cdrom.c`), the pass/fail counts above are
+unchanged, but more lines match: timers 36 -> 37 of 110, cdrom/getloc 6 -> 14 of 44.
 
 Fixed while running the suite (files owned by this work):
 
