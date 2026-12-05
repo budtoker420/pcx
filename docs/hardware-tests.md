@@ -234,3 +234,43 @@ Turning settings on moves each game's timing, so most screenshots land on
 other frames; Tekken 3's are unchanged with `gpu` alone. With all three on
 the interpreter runs about half as many instructions per frame as with all
 off (fewer cycles are free for the CPU), and fast-forward is faster.
+
+## Coprocessor and multiply/divide timing (`[timing] cop`)
+
+`[timing] cop = 1` (the default; `PSX_TIMING_COP=0` turns it off for one
+run) gives GTE commands, MULT/MULTU and DIV/DIVU their documented times, and
+the CPU waits when it reads a result before it is ready (`coptime.c`). The
+times come from psx-spx and the IDT R30xx manual; ps1-tests has no console
+results for them, so a small test program run in PCX checked the waits
+(Timer 2 cycles around each sequence, minus the empty sequence): MULTU with
+a small rs then MFLO 8 (the same as 8 one-cycle instructions, as psx-spx
+says), with a medium rs 11, a large rs 15, DIV then MFHI 38, RTPS then MFC2
+17, RTPS then RTPS 17, RTPT then MFC2 25, NCDT then MFC2 46, AVSZ3 with 5
+instructions before MFC2 7 (no wait), RTPS then MTC2 2 (no wait). With the
+setting off every sequence takes one cycle per instruction.
+
+The whole suite was run before the change, and after it with the setting on
+and off (cdrom tests reading the Crash Bandicoot disc):
+
+| Run | Result lines that differ from before |
+|---|---|
+| Before | - |
+| Off | none; every console output, VRAM image and log is byte-identical (status lines with the host's speed left out) |
+| On | none. Only times change: gpu/bandwidth's measurements move by up to 27 scanlines (fill 1288, before 1261, console 1216; still 2 of 16 lines), and timers moves some samples by 1-2 ticks (still 32 of 110 lines) |
+
+gte-fuzz (149475 of 149475 lines) and gte/test-all (1150 of 1150 tests)
+pass in all three runs: only the timing of the GTE changed.
+
+The seven test games were run for 3000 frames (`--fast --shot 300`). With
+the setting off, the screenshots, VRAM images and logs are byte-identical to
+the build before. With it on: no crash, hang, broken picture or new log
+message, and no XA sectors skipped. The game frame rates the logs print
+every 250 frames are the same as before, except Silent Hill's intro (within
+0.2 fps): Breath of Fire IV, Resident Evil 2, Silent Hill and
+Tekken 2 at 15, Crash Bandicoot at 25, Tekken 3 at 20, Frogger's language
+screen at 12.5. Breath of Fire IV, Frogger, Resident Evil 2, Tekken 2 and
+Tekken 3 give the same screenshots as before. Crash Bandicoot's title
+screen and Silent Hill's intro movie are at other moments of their
+animations in some shots. Tekken 3's character select still draws the empty
+player 2 silhouette with a rounded head. Fast-forward speed did not change
+measurably (the runs varied by about 10% on a busy machine).

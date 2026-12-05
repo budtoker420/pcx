@@ -1,10 +1,9 @@
 /* Geometry Transformation Engine (cop2), bit-accurate implementation.
  *
- * No command timing: the GTE takes 5 (SQR, AVSZ3, GPF, GPL) to 44 (NCDT)
- * cycles, and the CPU waits only when it reads a GTE register or starts a
- * new command before that. The CPU model (cpu.c) charges a flat average
- * cost per instruction (g_cpi) and counts no per-instruction cycles, so a
- * stall here would have nothing to be measured against. */
+ * Every command finishes here at once. Its time (5 cycles for SQR, AVSZ3,
+ * GPF and GPL up to 44 for NCDT) and the CPU's wait when it reads a GTE
+ * register or starts a new command before then are in coptime.h, with
+ * [timing] cop. */
 #include "psx.h"
 
 static uint32_t D[32];   /* data registers  */

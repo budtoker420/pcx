@@ -173,6 +173,11 @@ static void load_settings(void) {
     /* memory wait states (memtime.c): [timing] memory = 1, PSX_TIMING_MEMORY=1 or --timing-memory */
     g_timing_mem = GetPrivateProfileIntA("timing", "memory", 1, host_ini_path()) != 0;
     { const char *e = getenv("PSX_TIMING_MEMORY"); if (e && *e) g_timing_mem = *e == '1'; }
+    {   /* GTE and multiply/divide timing (coptime.c): [timing] cop, PSX_TIMING_COP overrides */
+        extern int g_timing_cop;
+        const char *e = getenv("PSX_TIMING_COP");
+        g_timing_cop = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "cop", 1, host_ini_path()) != 0;
+    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {

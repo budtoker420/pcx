@@ -2,6 +2,7 @@
  * BIOS HLE, the event scheduler and interrupt delivery. */
 #include "psx.h"
 #include "version.h"
+#include "coptime.h"
 #include <stdarg.h>
 #include <setjmp.h>
 
@@ -593,14 +594,14 @@ static FORCEINLINE int exec_body(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt
         case 0x09: *tgt = c->r[RS]; SET(RD, cur + 8); return K_CALL;
         case 0x0C: do_syscall(c, cur); break;
         case 0x0D: do_break(c, cur); break;
-        case 0x10: SET(RD, c->hi); break;
+        case 0x10: if (g_timing_cop) ct_md_read(c); SET(RD, c->hi); break;
         case 0x11: c->hi = c->r[RS]; break;
-        case 0x12: SET(RD, c->lo); break;
+        case 0x12: if (g_timing_cop) ct_md_read(c); SET(RD, c->lo); break;
         case 0x13: c->lo = c->r[RS]; break;
-        case 0x18: { int64_t m = (int64_t)(int32_t)c->r[RS] * (int32_t)c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
-        case 0x19: { uint64_t m = (uint64_t)c->r[RS] * c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
-        case 0x1A: op_div(c, c->r[RS], c->r[RT]); break;
-        case 0x1B: op_divu(c, c->r[RS], c->r[RT]); break;
+        case 0x18: if (g_timing_cop) ct_mult(c, c->r[RS], 1); { int64_t m = (int64_t)(int32_t)c->r[RS] * (int32_t)c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
+        case 0x19: if (g_timing_cop) ct_mult(c, c->r[RS], 0); { uint64_t m = (uint64_t)c->r[RS] * c->r[RT]; c->lo = (uint32_t)m; c->hi = (uint32_t)(m >> 32); } break;
+        case 0x1A: if (g_timing_cop) ct_div(c); op_div(c, c->r[RS], c->r[RT]); break;
+        case 0x1B: if (g_timing_cop) ct_div(c); op_divu(c, c->r[RS], c->r[RT]); break;
         case 0x20: case 0x21: SET(RD, c->r[RS] + c->r[RT]); break;
         case 0x22: case 0x23: SET(RD, c->r[RS] - c->r[RT]); break;
         case 0x24: SET(RD, c->r[RS] & c->r[RT]); break;
@@ -649,6 +650,9 @@ static FORCEINLINE int exec_body(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt
         return K_NONE;
     case 0x12:
         COP_CHECK(2);
+        if (g_timing_cop) {   /* MFC2, CFC2 and commands wait for the GTE (coptime.h) */
+            if (RS & 0x10) ct_gte_cmd(c, w); else if (RS == 0 || RS == 2) ct_gte_read(c);
+        }
         if (RS == 0) LDSET(RT, gte_read_data(RD));
         else if (RS == 2) LDSET(RT, gte_read_ctrl(RD));
         else if (RS == 4) gte_write_data(RD, c->r[RT]);
@@ -674,7 +678,7 @@ static FORCEINLINE int exec_body(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt
             return K_EXC;
         return K_NONE;
     case 0x32: COP_CHECK(2); gte_write_data(RT, mem_r32(c->r[RS] + SIMM)); MT_LD(4); return K_NONE;
-    case 0x3A: COP_CHECK(2); WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); MT_ST(4); return K_NONE;
+    case 0x3A: COP_CHECK(2); if (g_timing_cop) ct_gte_read(c); WSTORE(c->r[RS] + SIMM, gte_read_data(RT)); mem_w32(c->r[RS] + SIMM, gte_read_data(RT)); MT_ST(4); return K_NONE;
     default: EXC(EXC_RI, 0);
     }
     return K_NONE;

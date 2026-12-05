@@ -113,7 +113,7 @@ Slot 2 holds a second card, `saves\<serial>\memcard2.mcd`, written only
 when a game saves to it; `[memcard] slot2 = 0` in `pcx.ini` leaves slot 2
 empty.
 
-Section `[timing]` holds the console timing models. All three are on by
+Section `[timing]` holds the console timing models. All four are on by
 default; set one to `0` to turn it off (for comparing, or if a game runs
 better without it):
 
@@ -122,6 +122,7 @@ better without it):
 | `gpu` | `1` (the default) or `0`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `PSX_TIMING_GPU=0` or `1` in the environment overrides the setting for one run. |
 | `dma` | `1` (the default) or `0`: DMA transfers take the time they take on the console (per channel and block, with chopping), and the CPU waits while a transfer has the bus. `PSX_TIMING_DMA=0` or `1` overrides it for one run. See [docs/hardware-coverage.md](docs/hardware-coverage.md), section 7. |
 | `memory` | `1` (the default): loads wait for the memory they read (RAM 5 cycles, I/O ports 3, BIOS ROM, expansion, CD-ROM and SPU from the memory control registers the program set, up to 56 cycles), stores go through the 4-entry write queue, and code run uncached pays for each fetch. `0`: every load and store costs one CPU cycle. `PSX_TIMING_MEMORY=0` or `1` overrides it for one run. |
+| `cop` | `1` (the default): GTE commands take their documented time (5-44 cycles), multiplies 6-13 cycles and divides 36, and the CPU waits when it reads a result (MFC2, CFC2, SWC2, MFHI, MFLO) or starts a GTE command before then. Results are the same either way. `0`: every operation finishes at once. `PSX_TIMING_COP=0` or `1` overrides it for one run. |
 
 ## Profiles (optional)
 

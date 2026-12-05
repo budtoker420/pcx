@@ -340,7 +340,7 @@ same code paths but were not run.
 | GPF 3Dh / GPL 3Eh | general purpose interpolation | implemented | gte.c:gte_command |
 | Unknown opcodes | | partial (logged, no effect) | gte.c:gte_command |
 | Register quirks: SXYP push, IRGB/ORGB, LZCS/LZCR, sign extension of 16-bit regs, FLAG write mask | | implemented | gte.c:gte_read/write_* |
-| Command timing / stalls | 5-44 cycles per command; the CPU waits on a GTE access during a command | missing (by design: cpu.c charges a flat average cost per instruction and counts no per-instruction cycles; see gte.c) | - |
+| Command timing / stalls | 5-44 cycles per command (psx-spx command list); a register read (MFC2, CFC2, SWC2) or a new command waits for the command in progress | implemented in the interpreter, on by default (`[timing] cop`, `PSX_TIMING_COP=0` turns it off). RTPS 15, RTPT 23, NCLIP 8, OP 6, DPCS 8, INTPL 8, MVMVA 8, NCDS 19, CDP 13, NCDT 44, NCCS 17, CC 11, NCS 14, NCT 30, SQR 5, DCPL 8, DPCT 17, AVSZ3 5, AVSZ4 6, GPF 5, GPL 5, NCCT 39 cycles, counted from the end of the command instruction (assumed, as psx-spx describes for MULT/DIV). The command still computes at once, so results do not change. Writes (MTC2, CTC2, LWC2) do not wait. N/A command numbers take no time (not documented). No console results to check against | coptime.h, coptime.c, cpu.c:exec_body |
 | Widescreen hack | not hardware | extra | gte.c:rtp |
 
 ### FLAG (cop2r63) bits
@@ -597,6 +597,7 @@ same code paths but were not run.
 | 16/32-bit access to the CD-ROM ports | byte accesses to the same port, low byte first | implemented | mem.c:io_read_, io_write |
 | Open bus (upper halves of 16-bit registers read as 32 bits, BIOS ROM, expansion 3) | | missing (read 0) | mem.c:io_read_ |
 | Unaligned access / bus error exceptions | | partial (bus error on instruction fetch from the scratchpad and I/O ports, see 1; no address-error or data bus-error exceptions) | cpu.c:interp_run |
+| Multiply/divide time (HI/LO interlock) | MULT/MULTU 6, 9 or 13 cycles by the size of rs, DIV/DIVU 36 (psx-spx); MFHI/MFLO before the result wait for it; MTHI/MTLO are not interlocked (IDT R30xx manual) | implemented in the interpreter, on by default (`[timing] cop`, `PSX_TIMING_COP=0` turns it off). The result is computed at once; MFHI/MFLO wait until 6/9/13 or 36 cycles after the MULT/DIV. MTHI/MTLO do not wait and write their register; a new MULT/DIV replaces the one in progress and its own time starts. HI/LO values are the same as without the setting (the R30xx manual leaves the companion register undefined after an early MTHI/MTLO). No console results to check against | coptime.h, cpu.c:exec_body |
 | Load delay slot | | implemented (interpreter) | cpu.c:step |
 | Memory access time (wait states) | RAM 5 cycles, scratchpad 1, I/O ports 3, expansion devices by their delay/size registers (ps1-tests cpu/access-time: 5-56); stores through a 4-entry write queue | partial (on by default since v0.4.1; `[timing] memory`, `--timing-memory` or `PSX_TIMING_MEMORY=1`. Loads stall by the region's time: RAM 5, I/O 3, cache control 1, scratchpad 1; BIOS ROM, expansion 1-3, SPU and CD-ROM from the psx-spx formula over the delay/size registers and COM_DELAY, with the recovery period between accesses and the 8/16-bit bus split into bus cycles; LWL/LWR/SWL/SWR count only the bytes they move. Stores cost one cycle unless the 4-entry write queue is full. Estimated, not documented: a queued store keeps the bus as long as a load would stall; loads do not wait for queued stores except on the expansion bus. Not modelled: RAM_SIZE bit 7, I-cache misses, DMA bus use. With it off every load and store costs one cycle, as before) | memtime.c, cpu.c:exec_one |
 
@@ -657,9 +658,8 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     `[timing] dma = 1` (on by default since v0.4.1; see 7). Open: DPCR priorities and
     data that moves over time rather than at once. Timing-sensitive games
     may race.
-24. **(C) GTE command timing.** Without GTE stalls the CPU runs slightly fast
-    in geometry-heavy code. This rarely breaks games. It needs a CPU model
-    that counts cycles per instruction first.
+24. ~~**(C) GTE command timing.**~~ Done, with multiply/divide time
+    (`[timing] cop`, see 3 and 12). Translated code has no such waits.
 25. ~~**(E) MDEC integer colour conversion and status bits 16-18/30.**~~ Done.
 
 Lower priority: SIO1 link cable; mouse, GunCon and multitap; the BIOS CD
