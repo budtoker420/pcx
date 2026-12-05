@@ -21,7 +21,7 @@ void fatal(const char *fmt, ...);
 #define LOGN(n, ...) do { if (g_log_level >= (n)) log_msg(__VA_ARGS__); } while (0)
 
 /* scheduler */
-enum { EV_VBLANK, EV_TIMER0, EV_TIMER1, EV_TIMER2, EV_CDROM, EV_CDREAD, EV_DMA, EV_SPU, EV_SIO, EV_CARD, EV_COUNT };
+enum { EV_VBLANK, EV_TIMER0, EV_TIMER1, EV_TIMER2, EV_CDROM, EV_CDREAD, EV_DMA, EV_SPU, EV_SIO, EV_CARD, EV_GPU, EV_COUNT };
 typedef void (*EventFn)(uint64_t when);
 void sched_init(void);
 void sched_set(int id, uint64_t when, EventFn fn);

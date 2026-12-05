@@ -68,6 +68,159 @@ static void gpu_account(void) {
     g_gpu_busy_until = base + cpu;
 }
 
+/* GPU timing model, [timing] gpu = 1 in pcx.ini (--timing-gpu,
+ * PSX_TIMING_GPU=1). Off by default: then the estimate above is used and
+ * nothing below runs.
+ *
+ * Every GP0 command is costed from its parameters alone, in the command
+ * path that both renderers share, so the software and the Direct3D 11
+ * renderer give the same timing. Costs are in GPU clocks (CPU clock * 11/7,
+ * psx-spx "GPU Timings") times 256. The figures are fitted to ps1-tests
+ * gpu/bandwidth, recorded on a console: 400 operations on a 320x240 area,
+ * timed in scanlines of about 3413 GPU clocks. Per pixel that is (GPU clocks):
+ *   fill GP0(02h) 0.135          VRAM-to-VRAM copy 2.13
+ *   CPU-to-VRAM 1.35             VRAM-to-CPU 1.75
+ *   flat rectangle 0.845, semi-transparent 1.27
+ *   flat quad 0.86, semi-transparent 1.29; a quad 1/4 or 1/2 outside the
+ *     drawing area costs only its visible pixels (0.87 / 0.88 per pixel)
+ *   textured rectangle, 4-bit, 1.68 (semi-transparent: the same)
+ *   textured quad, 15-bit, 255x255 texels over 320x240 pixels, 4.44
+ * Texture cache (psx-spx "GPU Texture Caching"): 2 KB, 256 entries of 8
+ * bytes, a block of 64x64 texels at 4 bits, 32x64 at 8 bits, 32x32 at 15
+ * bits. Counting the cache lines each pixel row loads (21 per row for the
+ * rectangle, 65 for the quad) and solving the two textured results gives
+ * about 20 clocks per line loaded and 0.36 per pixel. Every texel in those
+ * two tests was transparent (the test's texture area is black), so a
+ * textured pixel is charged at least what an untextured one costs.
+ * Shading and dithering add nothing: no measurement shows a cost.
+ * Setup and per-row costs are small and only roughly known: they make up
+ * the remainder of each measurement.
+ *
+ * FIFO and GPUSTAT (psx-spx "GPU I/O Ports", "GPUSTAT"): the GP0 FIFO holds
+ * 16 words. A command that arrives while the GPU is busy waits in it and
+ * starts when the one before is done; GP0(00h) and (E3h)-(E5h) take no
+ * space and no time. While a command runs, bit 26 (ready for a command)
+ * and bit 28 (ready for a DMA block, the DMA2 request in mode 2) are 0;
+ * bit 25 in mode 1 is 0 while the FIFO is full. Bit 27 (VRAM-to-CPU data
+ * ready) comes on when GP0(C0h) starts. GP0(1Fh) raises its IRQ when it
+ * runs. A linked-list DMA (mem.c) ends when its last word fits in the
+ * FIFO, not when the drawing is done. The data words of GP0(A0h) and
+ * GP0(C0h) still move at once; the transfer's time, counted from the
+ * command's start, keeps the GPU busy after them. */
+int g_timing_gpu;
+#define TQ 256                        /* cost unit: 1/256 GPU clock */
+#define T_CMD (16 * TQ)               /* every command that goes through the FIFO */
+#define T_PX_FLAT 214                 /* 0.835: untextured, opaque */
+#define T_PX_SEMI 324                 /* 1.265: untextured, semi-transparent */
+#define T_PX_TEX 92                   /* 0.36: textured, plus cache lines */
+#define T_TEX_LINE (20 * TQ)          /* a texture cache line loaded */
+#define T_TRI (64 * TQ)               /* triangle setup */
+#define T_TRI_ROW (3 * TQ)
+#define T_RECT_ROW (2 * TQ)
+#define T_LINE (16 * TQ)              /* line setup */
+#define T_FILL_ROW (3 * TQ)           /* fill: 8 pixels per clock plus this per row */
+#define T_COPY_PX (2 * TQ)
+#define T_COPY_ROW (38 * TQ)
+#define T_UPLOAD_PX 347               /* 1.355 */
+#define T_DOWNLOAD_PX 449             /* 1.752 */
+#define T_FIFO_WORDS 16
+#define TM_QN 1024
+static uint64_t tm_end;               /* the GPU is busy until this cycle */
+static uint64_t tm_cost;              /* the current command's cost, in TQ */
+static uint64_t tm_rem;               /* fraction left over from the conversion to CPU cycles */
+static uint64_t tm_rd_ready;          /* GP0(C0h): data readable from this cycle */
+static uint64_t tm_rd_cost;           /* GP0(C0h): time to read the area, in CPU cycles */
+static struct { uint64_t start; int words; } tm_q[TM_QN];   /* commands waiting in the FIFO */
+static int tm_qh, tm_qn, tm_qwords;
+static uint64_t tm_overflows;
+
+static void tm_pop(void) { tm_qwords -= tm_q[tm_qh].words; tm_qh = (tm_qh + 1) % TM_QN; tm_qn--; }
+static void tm_prune(void) { while (tm_qn && tm_q[tm_qh].start <= g_cpu.cyc) tm_pop(); }
+
+static void tm_irq_event(uint64_t when) { (void)when; irq_flag = 1; irq_raise(IRQ_GPU); }
+
+/* Queue the command just received (words: its size in the FIFO, 0 for one
+ * that takes no space) and charge tm_cost to it. Returns its start cycle. */
+static uint64_t tm_account(int words) {
+    uint64_t now = g_cpu.cyc;
+    uint64_t start = tm_end > now ? tm_end : now;
+    if (words) {
+        tm_prune();
+        /* The last word is taken into the FIFO once there is room for the
+         * whole command: when enough of the commands waiting before it have
+         * started. DMA (mem.c) completes a linked list at that time, which
+         * it reads from g_gpu_busy_until. */
+        uint64_t accept = now;
+        for (int j = tm_qn - 1, sum = 0; j >= 0; j--) {
+            int k = (tm_qh + j) % TM_QN;
+            sum += tm_q[k].words;
+            if (sum + words > T_FIFO_WORDS) { accept = tm_q[k].start; break; }
+        }
+        if (accept > g_gpu_busy_until) g_gpu_busy_until = accept;
+        if (start > now) {
+            /* DMA is paced by the FIFO; a CPU write to a full FIFO is not
+             * expected from a working program (it is not documented) */
+            if (tm_qwords >= T_FIFO_WORDS && !dma_busy(2) && !tm_overflows++)
+                LOGN(1, "GPU timing: a CPU write found the GP0 FIFO full (command %08X)", cmd[0]);
+            if (tm_qn == TM_QN) tm_pop();
+            int t = (tm_qh + tm_qn) % TM_QN;
+            tm_q[t].start = start; tm_q[t].words = words;
+            tm_qn++; tm_qwords += words;
+        }
+        tm_cost += T_CMD;
+    }
+    uint64_t q = tm_cost * 7 + tm_rem;          /* GPU clocks -> CPU cycles: * 7/11 */
+    uint64_t cyc = q / (11 * TQ);
+    tm_rem = q % (11 * TQ);
+    tm_cost = 0;
+    op_clk[cmd[0] >> 24] += cyc; op_cnt[cmd[0] >> 24]++;
+    if (words) tm_end = start + cyc;
+    return start;
+}
+
+static void tm_reset(void) {
+    tm_qh = tm_qn = tm_qwords = 0;
+    tm_cost = 0;
+    if (tm_end > g_cpu.cyc) tm_end = g_cpu.cyc;
+    if (g_gpu_busy_until > g_cpu.cyc) g_gpu_busy_until = g_cpu.cyc;
+}
+
+/* pixels of a w x h block at (x, y) inside the drawing area; rows in *rows */
+static int64_t tm_clip_rect(int x, int y, int w, int h, int *rows) {
+    int x1 = x > da_x1 ? x : da_x1, x2 = x + w - 1 < da_x2 ? x + w - 1 : da_x2;
+    int y1 = y > da_y1 ? y : da_y1, y2 = y + h - 1 < da_y2 ? y + h - 1 : da_y2;
+    if (x2 < x1 || y2 < y1) { *rows = 0; return 0; }
+    *rows = y2 - y1 + 1;
+    return (int64_t)(x2 - x1 + 1) * (y2 - y1 + 1);
+}
+
+/* Cache lines loaded to texture px pixels in rows pixel rows, from a
+ * footprint of tw x th texels drawn over sw screen pixels per row. Each row
+ * loads the lines it crosses; a footprint that fits in one cache block is
+ * loaded only once. */
+static uint64_t tm_tex_lines(int depth, int64_t px, int rows, int tw, int th, int sw) {
+    static const int per_line[3] = { 16, 8, 4 }, cw[3] = { 64, 32, 32 }, ch[3] = { 64, 64, 32 };
+    if (px <= 0) return 0;
+    if (tw < 1) tw = 1;
+    if (sw < 1) sw = 1;
+    uint64_t n = (uint64_t)px * (uint64_t)tw / ((uint64_t)sw * per_line[depth]) + (uint64_t)rows;
+    if (tw <= cw[depth] && th <= ch[depth]) {
+        uint64_t once = (uint64_t)((tw + per_line[depth] - 1) / per_line[depth] + 1) * (uint64_t)th;
+        if (once < n) n = once;
+    }
+    return n;
+}
+
+static void tm_pixels(int64_t px, int textured, int semi, uint64_t lines) {
+    uint64_t flat = (uint64_t)px * (semi ? T_PX_SEMI : T_PX_FLAT);
+    if (textured) {
+        uint64_t tex = (uint64_t)px * T_PX_TEX + lines * T_TEX_LINE;
+        tm_cost += tex > flat ? tex : flat;
+    } else {
+        tm_cost += flat;
+    }
+}
+
 static const int dither_tab[4][4] = {
     { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4, 0 }, { 3, -1, 2, -2 } };
 
@@ -472,6 +625,7 @@ static void hw_quad(float x0, float y0, float x1, float y1, int r, int g, int b,
     hw_tris(q, 6, p);
 }
 
+static void tm_triangle(const Vtx *v0, const Vtx *v1, const Vtx *v2, const PolyAttr *pa);
 static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
     int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
     if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
@@ -479,6 +633,7 @@ static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
     if (v1.y < miny) miny = v1.y; if (v1.y > maxy) maxy = v1.y;
     if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
     if (maxx - minx >= 1024 || maxy - miny >= 512) return;
+    if (g_timing_gpu) tm_triangle(&v0, &v1, &v2, pa);
     if (g_gpu_hw) { hw_triangle(v0, v1, v2, pa); return; }
     DS st = cur_ds();
     raster(v0, v1, v2, pa, &st, g_vram, 1024, 0, 0, 1);
@@ -533,6 +688,61 @@ void gpu_set_scale(int s) {
 const uint16_t *gpu_display_buffer(int *scale, int *stride) {
     if (hs > 1) { hv_flush(); *scale = hs; *stride = hv_stride; return hv; }
     *scale = 1; *stride = 1024; return g_vram;
+}
+
+/* Timing model: a triangle's cost from the part of it inside the drawing
+ * area (the triangle clipped to that rectangle; area and rows). */
+static int tm_clip_edge(const double *in, int n, double *out, int axis, double lim, int keep_below) {
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        const double *a = in + i * 2, *b = in + ((i + 1) % n) * 2;
+        int ain = keep_below ? a[axis] <= lim : a[axis] >= lim;
+        int bin = keep_below ? b[axis] <= lim : b[axis] >= lim;
+        if (ain) { out[m * 2] = a[0]; out[m * 2 + 1] = a[1]; m++; }
+        if (ain != bin) {
+            double t = (lim - a[axis]) / (b[axis] - a[axis]);
+            out[m * 2] = a[0] + (b[0] - a[0]) * t; out[m * 2 + 1] = a[1] + (b[1] - a[1]) * t; m++;
+        }
+    }
+    return m;
+}
+
+static void tm_triangle(const Vtx *v0, const Vtx *v1, const Vtx *v2, const PolyAttr *pa) {
+    double p[2][2 * 8];
+    int n = 3;
+    p[0][0] = v0->x; p[0][1] = v0->y; p[0][2] = v1->x; p[0][3] = v1->y; p[0][4] = v2->x; p[0][5] = v2->y;
+    n = tm_clip_edge(p[0], n, p[1], 0, da_x1, 0);
+    n = tm_clip_edge(p[1], n, p[0], 0, da_x2 + 1.0, 1);
+    n = tm_clip_edge(p[0], n, p[1], 1, da_y1, 0);
+    n = tm_clip_edge(p[1], n, p[0], 1, da_y2 + 1.0, 1);
+    tm_cost += T_TRI;
+    if (n < 3) return;
+    double area = 0, ylo = p[0][1], yhi = p[0][1];
+    for (int i = 0; i < n; i++) {
+        const double *a = p[0] + i * 2, *b = p[0] + ((i + 1) % n) * 2;
+        area += a[0] * b[1] - b[0] * a[1];
+        if (a[1] < ylo) ylo = a[1];
+        if (a[1] > yhi) yhi = a[1];
+    }
+    int64_t px = (int64_t)((area < 0 ? -area : area) / 2);
+    int rows = (int)(yhi - ylo);
+    if (px <= 0) return;
+    tm_cost += (uint64_t)rows * T_TRI_ROW;
+    uint64_t lines = 0;
+    if (pa->textured) {
+        int umin = v0->u, umax = v0->u, vmin = v0->v, vmax = v0->v, xmin = v0->x, xmax = v0->x;
+        const Vtx *o[2] = { v1, v2 };
+        for (int k = 0; k < 2; k++) {
+            if (o[k]->u < umin) umin = o[k]->u;
+            if (o[k]->u > umax) umax = o[k]->u;
+            if (o[k]->v < vmin) vmin = o[k]->v;
+            if (o[k]->v > vmax) vmax = o[k]->v;
+            if (o[k]->x < xmin) xmin = o[k]->x;
+            if (o[k]->x > xmax) xmax = o[k]->x;
+        }
+        lines = tm_tex_lines(pa->depth, px, rows, umax - umin + 1, vmax - vmin + 1, xmax - xmin + 1);
+    }
+    tm_pixels(px, pa->textured, pa->semi, lines);
 }
 
 static void cmd_polygon(void) {
@@ -663,6 +873,16 @@ static void draw_line(Vtx a, Vtx b, int shaded, int semi) {
     int dx = b.x - a.x, dy = b.y - a.y;
     if (abs(dx) >= 1024 || abs(dy) >= 512) return;
     int steps = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    if (g_timing_gpu) {   /* timing model: setup plus the pixels inside the drawing area */
+        int64_t px = 0;
+        for (int i = 0; i <= steps; i++) {
+            int x, y, r, g, bl;
+            line_pixel(&a, &b, 0, steps, i, &x, &y, &r, &g, &bl);
+            px += x >= da_x1 && x <= da_x2 && y >= da_y1 && y <= da_y2;
+        }
+        tm_cost += T_LINE;
+        tm_pixels(px, 0, semi, 0);
+    }
     if (g_gpu_hw) { hw_line(a, b, shaded, semi, steps); return; }
     for (int i = 0; i <= steps; i++) {
         int x, y, r, g, bl;
@@ -712,6 +932,12 @@ static void cmd_rect(void) {
     if (textured && tex_absent(tex_y2)) return;
     int r = cmd[0] & 0xFF, g = (cmd[0] >> 8) & 0xFF, b = (cmd[0] >> 16) & 0xFF;
     int depth = tex_depth == 3 ? 2 : tex_depth;
+    if (g_timing_gpu) {   /* timing model: one texel per pixel, so w x h texels */
+        int rows;
+        int64_t px = tm_clip_rect(x0, y0, w, h, &rows);
+        tm_cost += (uint64_t)rows * T_RECT_ROW;
+        tm_pixels(px, textured, semi, textured ? tm_tex_lines(depth, px, rows, w, rows, w) : 0);
+    }
     if (g_gpu_hw) {
         /* texel of pixel (x, y), as the software path below (integer planes) */
         float u0f = rect_flip_x ? (float)(u0 + 1) : (float)u0, u1f = rect_flip_x ? (float)(u0 + 1 - w) : (float)(u0 + w);
@@ -764,6 +990,7 @@ static void cmd_fill(void) {
         o->u.fill.x = (int16_t)x; o->u.fill.y = (int16_t)y; o->u.fill.w = (int16_t)w; o->u.fill.h = (int16_t)h; o->u.fill.c = col;
     }
     gpu_clk_pending += (uint64_t)w * h / 2;
+    if (g_timing_gpu) tm_cost += (uint64_t)h * ((uint64_t)w / 8 * TQ + T_FILL_ROW);   /* 8 pixels per clock */
 }
 
 static void cmd_copy(void) {
@@ -772,6 +999,7 @@ static void cmd_copy(void) {
     int w = cmd[3] & 0x3FF, h = (cmd[3] >> 16) & 0x1FF;
     if (!w) w = 0x400;
     if (!h) h = 0x200;
+    if (g_timing_gpu) tm_cost += (uint64_t)h * ((uint64_t)w * T_COPY_PX + T_COPY_ROW);   /* read and write each pixel */
     if (g_gpu_hw) { hw_copy(sx, sy, dx, dy, w, h, mask_set, mask_check); gpu_clk_pending += (uint64_t)w * h * 2; return; }
     static uint16_t line[1024];
     for (int j = 0; j < h; j++) {
@@ -813,6 +1041,8 @@ static void xfer_pixel(uint16_t px) {
         xfer_cx = 0;
         if (++xfer_cy >= xfer_h) {
             xfer_active = 0;
+            /* timing model: written no sooner than the last word arrived */
+            if (g_timing_gpu && tm_end < g_cpu.cyc) tm_end = g_cpu.cyc;
             if (g_gpu_hw) hw_upload(xfer_x, xfer_y, xfer_w, xfer_h, mask_set, mask_check);
         }
     }
@@ -856,6 +1086,7 @@ static void exec_cmd(void) {
         xfer_h = (((cmd[2] >> 16) & 0xFFFF) - 1) & 0x1FF; xfer_h++;
         xfer_cx = xfer_cy = 0;
         xfer_active = 1;
+        if (g_timing_gpu) tm_cost += (uint64_t)xfer_w * xfer_h * T_UPLOAD_PX;
         LOGN(3, "GPU upload %d,%d %dx%d", xfer_x, xfer_y, xfer_w, xfer_h);
         hv_flush();
         return;
@@ -866,12 +1097,13 @@ static void exec_cmd(void) {
         rd_h = (((cmd[2] >> 16) & 0xFFFF) - 1) & 0x1FF; rd_h++;
         rd_cx = rd_cy = 0;
         rd_active = 1;
+        if (g_timing_gpu) tm_rd_cost = (uint64_t)rd_w * rd_h * T_DOWNLOAD_PX * 7 / (11 * TQ);
         if (g_gpu_hw) hw_readback(rd_x, rd_y, rd_w, rd_h);
         return;
     }
     switch (op) {
     case 0x02: cmd_fill(); break;
-    case 0x1F: irq_flag = 1; irq_raise(IRQ_GPU); break;
+    case 0x1F: if (!g_timing_gpu) { irq_flag = 1; irq_raise(IRQ_GPU); } break;   /* timing model: when it runs */
     case 0xE1: {
         uint32_t v = cmd[0];
         e1_raw = v;
@@ -915,6 +1147,7 @@ void gpu_gp0(uint32_t v) {
         } else {
             line_vertex(line_color, v, 0);
         }
+        if (g_timing_gpu) tm_account(line_shaded ? 2 : 1);
         cmd_len++;
         return;
     }
@@ -939,6 +1172,7 @@ void gpu_gp0(uint32_t v) {
             line_vertex(cmd[0], cmd[1], 1);
             poly_line_mode = 1;
             line_have_color = 0;
+            if (g_timing_gpu) tm_account(2);
             cmd_len = 0;
             return;
         }
@@ -947,7 +1181,19 @@ void gpu_gp0(uint32_t v) {
         if (gpu_clk_pending > 400000)   /* > ~7 ms of drawing in one command */
             LOGN(2, "GPU long command %08X %08X %08X %08X: %llu GPU clocks", cmd[0], cmd[1], cmd[2], cmd[3],
                  (unsigned long long)gpu_clk_pending);
-        gpu_account();
+        if (g_timing_gpu) {
+            /* GP0(00h) and (E3h)-(E5h) take no FIFO space and no time */
+            int nospace = op == 0x00 || (op >= 0xE3 && op <= 0xE5);
+            gpu_clk_pending = 0;
+            uint64_t start = tm_account(nospace ? 0 : cmd_need);
+            if (op >= 0xC0 && op < 0xE0) tm_rd_ready = start;
+            if (op == 0x1F) {
+                if (start > g_cpu.cyc) sched_set(EV_GPU, start, tm_irq_event);
+                else tm_irq_event(start);
+            }
+        } else {
+            gpu_account();
+        }
     }
 }
 
@@ -958,6 +1204,7 @@ void gpu_gp1(uint32_t v) {
     case 0x00:
         cmd_len = 0; xfer_active = 0; rd_active = 0; poly_line_mode = 0;
         disp_disabled = 1; dma_dir = 0; irq_flag = 0;
+        if (g_timing_gpu) { tm_reset(); sched_cancel(EV_GPU); }
         disp_x = disp_y = 0; disp_mode = 0;
         h_range1 = 0x200; h_range2 = 0xC00; v_range1 = 0x10; v_range2 = 0x100;
         /* GP0(E1h)-(E6h) = 0 */
@@ -966,7 +1213,10 @@ void gpu_gp1(uint32_t v) {
         tw_mask_x = tw_mask_y = tw_off_x = tw_off_y = 0;
         da_x1 = da_y1 = da_x2 = da_y2 = 0; off_x = off_y = 0; mask_set = mask_check = 0;
         break;
-    case 0x01: cmd_len = 0; xfer_active = 0; poly_line_mode = 0; break;
+    case 0x01:
+        cmd_len = 0; xfer_active = 0; poly_line_mode = 0;
+        if (g_timing_gpu) tm_reset();   /* the FIFO is emptied and drawing stops */
+        break;
     case 0x02: irq_flag = 0; break;
     case 0x03: disp_disabled = v & 1; break;
     case 0x04: dma_dir = v & 3; break;
@@ -997,7 +1247,20 @@ uint32_t gpu_read(void) {
         uint32_t v = 0;
         for (int k = 0; k < 2; k++) {
             v |= (uint32_t)VRAM(rd_x + rd_cx, rd_y + rd_cy) << (16 * k);
-            if (++rd_cx >= rd_w) { rd_cx = 0; if (++rd_cy >= rd_h) { rd_active = 0; break; } }
+            if (++rd_cx >= rd_w) {
+                rd_cx = 0;
+                if (++rd_cy >= rd_h) {
+                    rd_active = 0;
+                    /* timing model: the GPU reads VRAM while the data is taken
+                     * (the time overlaps the DMA), from when GP0(C0h) started */
+                    if (g_timing_gpu) {
+                        uint64_t e = tm_rd_ready + tm_rd_cost;
+                        if (e < g_cpu.cyc) e = g_cpu.cyc;
+                        if (e > tm_end) tm_end = e;
+                    }
+                    break;
+                }
+            }
         }
         gpuread_latch = v;
     }
@@ -1019,14 +1282,30 @@ uint32_t gpu_stat(void) {
     s |= (uint32_t)interlace << 22;
     s |= (uint32_t)disp_disabled << 23;
     s |= (uint32_t)irq_flag << 24;
-    { extern int g_gpu_dma_looping;   /* an endless DMA list keeps the GPU busy */
-      if (g_cpu.cyc >= g_gpu_busy_until && !g_gpu_dma_looping) s |= 1u << 26; }
-    s |= (uint32_t)(rd_active ? 1 : 0) << 27;
-    s |= 1u << 28;
-    s |= (uint32_t)dma_dir << 29;
-    switch (dma_dir) {
-    case 1: case 2: s |= 1u << 25; break;
-    case 3: if (rd_active) s |= 1u << 25; break;
+    extern int g_gpu_dma_looping;   /* an endless DMA list keeps the GPU busy */
+    if (g_timing_gpu) {   /* see the timing model at the top */
+        int idle = g_cpu.cyc >= tm_end && !g_gpu_dma_looping;
+        int rd = rd_active && g_cpu.cyc >= tm_rd_ready;
+        int ready = idle || xfer_active;   /* bit 28: also while A0h waits for data */
+        tm_prune();
+        s |= (uint32_t)(idle && !xfer_active) << 26;
+        s |= (uint32_t)rd << 27;
+        s |= (uint32_t)ready << 28;
+        s |= (uint32_t)dma_dir << 29;
+        switch (dma_dir) {
+        case 1: if (tm_qwords < T_FIFO_WORDS) s |= 1u << 25; break;
+        case 2: s |= (uint32_t)ready << 25; break;
+        case 3: s |= (uint32_t)rd << 25; break;
+        }
+    } else {
+        if (g_cpu.cyc >= g_gpu_busy_until && !g_gpu_dma_looping) s |= 1u << 26;
+        s |= (uint32_t)(rd_active ? 1 : 0) << 27;
+        s |= 1u << 28;
+        s |= (uint32_t)dma_dir << 29;
+        switch (dma_dir) {
+        case 1: case 2: s |= 1u << 25; break;
+        case 3: if (rd_active) s |= 1u << 25; break;
+        }
     }
     int line = video_line();
     if (interlace) s |= (uint32_t)field << 31;
@@ -1052,6 +1331,7 @@ void gpu_get_display(GpuDisplay *d) {
 }
 
 void gpu_init(void) {
+    if (g_timing_gpu) LOG("GPU timing model on ([timing] gpu = 1)");
     memset(g_vram, 0, sizeof g_vram);
     gpu_set_scale(g_gpu_scale);
     gpu_gp1(0);

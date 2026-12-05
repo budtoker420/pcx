@@ -164,6 +164,12 @@ static void load_settings(void) {
         const char *e = getenv("PSX_TIMING_DMA");
         g_timing_dma = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "dma", 0, host_ini_path()) != 0;
     }
+    {   /* GPU drawing-time model: [timing] gpu = 1, or PSX_TIMING_GPU=1 (gpu.c) */
+        extern int g_timing_gpu;
+        const char *e = getenv("PSX_TIMING_GPU");
+        g_timing_gpu = GetPrivateProfileIntA("timing", "gpu", 0, host_ini_path()) != 0;
+        if (e && *e) g_timing_gpu = atoi(e) != 0;
+    }
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -686,6 +692,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--tty") && i + 1 < argc) tty_arg = argv[++i];
         else if (!strcmp(argv[i], "--cd") && i + 1 < argc) cd_arg = argv[++i];
         else if (!strcmp(argv[i], "--timing-dma")) { extern int g_timing_dma; g_timing_dma = 1; }
+        else if (!strcmp(argv[i], "--timing-gpu")) { extern int g_timing_gpu; g_timing_gpu = 1; }
         else disc_arg = argv[i];
     }
     extern int g_gpu_scale;

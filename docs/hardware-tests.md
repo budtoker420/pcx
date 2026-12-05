@@ -60,7 +60,7 @@ images are identical pixel for pixel.
 | dma/dpcr | pass | A start with the channel's DPCR enable off now waits (fixed in `mem.c:dma_start`). |
 | dma/otc-test | fail | 13 of 15 checks pass by default (the reference log is from an older build without two of them). Fixed: OTC needs the trigger bit and the DPCR enable. By default CHCR shows the busy bits right after the start, because completion is scheduled 16 + 1 cycle per word later (completing at once with a CPU stall for OTC alone shifted Tekken 2's and Breath of Fire IV's audio by 1-3 samples). With `[timing] dma = 1` the CPU waits for the transfer, as on the console, and all 15 checks pass. |
 | gpu/animated-triangle | can't run | No reference. It runs and draws. |
-| gpu/bandwidth | fail | Fills, copies and draws take almost no time (console: 23-779 MB/s). GPU drawing time is only estimated (`gpu.c:gpu_account`). Not changed: slower drawing would shift the timing of every game (frame pacing, loading), so it needs its own round of game testing. With `[timing] dma = 1` the two DMA lines take as long as the DMA needs (cpuToVram 769 ms, console 772; vramToCpu 769 ms, console 1000; by default 459-460 ms). |
+| gpu/bandwidth | fail | With the default settings, fills, copies and draws take almost no time (console: 23-779 MB/s); GPU drawing time is only estimated (`gpu.c:gpu_account`). With `[timing] gpu = 1` every one of the 14 measurements comes within 2.2% of the console (see "GPU timing model" below), in both renderers. The lines still differ, because they print the time to the microsecond. |
 | gpu/benchmark | can't run | Performance screen. The reference is a screenshot of timings. |
 | gpu/clipping | pass | |
 | gpu/clut-cache | fail | A primitive's palette is read when it starts, as on the console (a rectangle drawn over its own CLUT row keeps the old colours). The console's CLUT cache can also keep a palette across some later VRAM writes: it survives a fill (GP0(02h)) but not a line drawn over it, and in 4-bit and mode-3 draws it brings back colours from earlier primitives. PCX always reads the current palette, so 3 of the test's 18 rows differ (768 px, both renderers). Not modelled: the rule cannot be read off this test, and games change palettes by uploading them and expect the new colours. |
@@ -110,6 +110,43 @@ and spu/memory-transfer pass every check, and dma/chain-looping,
 gpu/bandwidth and timers print other times (timers: one sample in some
 rows moves by 1-5 cycles; same line count). The pass/fail table above is
 for the default setting.
+
+GPU timing model (`[timing] gpu = 1`, off by default; `gpu.c:tm_account`).
+The suite was run with the setting off and on (`PSX_TIMING_GPU=1`), with the
+software renderer, and the GPU tests also with the hardware renderer.
+
+- Off: every test's output and every VRAM image is byte-identical to the
+  build before the model. The pass/fail counts and matching lines are the
+  same as above.
+- On: the pass/fail counts and the matching line and pixel counts are the
+  same as with it off, in both renderers. Three outputs change:
+  - gpu/bandwidth, scanlines for 400 operations (console / on / off):
+    vramToCpu 15770 / 15912 / 7259, cpuToVram 12195 / 12303 / 7258,
+    vramToVram 19132 / 19263 / 26, fill 1216 / 1249 / 30, rectangle
+    7603 / 7677 / 31, semi-transparent 11455 / 11578 / 31, textured
+    15138 / 15269 / 32, textured semi-transparent 15139 / 15270 / 32,
+    quad 7727 / 7810 / 35, semi-transparent 11648 / 11712 / 35, textured
+    39938 / 40820 / 30, textured semi-transparent 39938 / 40820 / 29, 1/4 off
+    screen 5845 / 5891 / 34, 1/2 off screen 3968 / 3972 / 34. The hardware
+    renderer gives the same figures within one scanline.
+  - cpu/io-access-bitwidth: GPUSTAT now has bit 26 (ready for a command)
+    set, as on the console (14802000h); the line still differs in bits 13
+    and 31 (interlace field, line parity), as before.
+  - dma/chopping: every DMA2 line now ends in "(GPU busy)": the GPU is still
+    writing the uploaded pixels when the transfer ends. On the console 70 of
+    its 130 DMA2 lines do; its transfers take 6000-23000 cycles, PCX's still
+    about 2080 (DMA time is not modelled, see dma/chopping above).
+
+The seven test games, 3000 frames each with the setting on, hardware
+renderer: none crashes or hangs, and no picture is broken. Crash Bandicoot
+(PAL) draws its title screen at 25 frames per second instead of 33, which is
+the PAL release's rate on a console. Tekken 3's screenshots are identical to
+those with the setting off. Breath of Fire IV, Resident Evil 2, Silent Hill
+and Tekken 2 keep their frame rates after loading (within 0.2 fps); their
+movies and loading screens run a few frames earlier or later. Frogger's
+language screen counts more frames with the setting on (23.5 and 41.6 per
+second in the last 500 frames, against 21.3 and 37.4); the picture is the
+same. No XA sectors are skipped in any game.
 
 Fixed while running the suite (files owned by this work):
 

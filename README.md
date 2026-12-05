@@ -99,6 +99,13 @@ Settings live in `pcx.ini` next to the exe, section `[video]`:
 | `adapter` | which graphics card to use: `auto` (the default: the high-performance GPU, so laptops with two GPUs use the NVIDIA or AMD one), a number from the adapter list in the log (`0` is the first), part of the card's name (e.g. `adapter = Radeon`, `adapter = GeForce`, `adapter = Intel`), or `warp` (Windows' software rasteriser, slow; for testing) |
 
 `--renderer`, `--scale` and `--adapter` on the command line override them.
+
+Section `[timing]` turns on timing models that are still being tested. They
+are off by default:
+
+| Setting | Values |
+|---|---|
+| `gpu` | `0` (the default) or `1`: drawing, fills and VRAM transfers take the time they take on the console, and GP0 commands wait in the GPU's 16-word FIFO while it is busy (see `gpu.c`). `--timing-gpu` on the command line or `PSX_TIMING_GPU=1` in the environment also turn it on |
 The log lists every adapter with its vendor and driver version and says which
 one is used. If the chosen card cannot run Direct3D 11 (feature level 11_0),
 the next card is tried, then WARP, then the software renderer. If the

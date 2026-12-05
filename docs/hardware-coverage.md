@@ -233,7 +233,7 @@ Snapshot: written against the runtime as of December 2026.
 | 00h, 03h-1Eh, E0h, E7h-EFh | NOP / unused | implemented (ignored) | gpu.c:exec_cmd |
 | 01h | clear texture cache | partial (no texture cache is modelled; a primitive's palette is read when it starts) | gpu.c:exec_cmd, clut_load |
 | 02h | fill VRAM rectangle (x&3F0h, width rounded to 16; ignores mask/clip) | implemented | gpu.c:cmd_fill |
-| 1Fh | GPU IRQ request | implemented | gpu.c:exec_cmd |
+| 1Fh | GPU IRQ request | implemented (with `[timing] gpu = 1` raised when the command leaves the FIFO) | gpu.c:exec_cmd, gpu_gp0 |
 | 20h-3Fh | polygons: flat/gouraud, tri/quad, textured, semi-transparent, raw | implemented (quad split 0-1-2 / 1-2-3; size limit 1023x511; top-left fill rule; colour and UV stepped with 12 fractional bits, gradients truncated toward zero, values starting half a step up, as measured by ps1-tests; both renderers share the set-up; at higher internal resolutions sub-pixels sample at their centres, and the top-left one takes the exact native value) | gpu.c:cmd_polygon, raster, gpu_tri_planes |
 | 40h-47h, 50h-57h | single line, flat/gouraud (both end points drawn, up to 1023x511, clipped to the drawing area, flat and gouraud lines dithered) | implemented (minor axis stepped in 16.16 from the pixel centre, colours as polygons, matching ps1-tests gpu/lines; both renderers draw the same pixels: gpu.c:line_pixel) | gpu.c:draw_line, hw_line |
 | 48h-4Fh, 58h-5Fh | polyline, terminated by 5xxx5xxxh in the first word of a vertex | implemented | gpu.c:gpu_gp0, line_vertex |
@@ -249,7 +249,8 @@ Snapshot: written against the runtime as of December 2026.
 | Dither (4x4 table) | 24-bit to 15-bit for shaded/modulated | implemented | gpu.c:shade |
 | Semi-transparency modes 0-3, per-texel bit 15 | | implemented | gpu.c:blend |
 | Texture modes 4/8/15 bit, CLUT | mode 3 reserved (same as 15 bit) | implemented (palette read when the primitive starts; the CLUT cache's survival across later VRAM writes is not modelled) | gpu.c:texel, clut_load |
-| Drawing time / busy model | | partial (estimated pixel count; much faster than the console, see ps1-tests gpu/bandwidth in hardware-tests.md) | gpu.c:gpu_account |
+| Drawing time / busy model | | partial. Default: an estimated pixel count, much faster than the console (see ps1-tests gpu/bandwidth in hardware-tests.md). With `[timing] gpu = 1`: a cost per command from its parameters, the same for both renderers, fitted to the console's gpu/bandwidth results (fills, VRAM copies, CPU-to-VRAM and VRAM-to-CPU, flat, semi-transparent and textured pixels, clipping to the drawing area, texture cache lines loaded); all 14 measurements come within 2.2% of the console. Not measured, so not modelled: Gouraud shading, dithering, CLUT loads, a cache that keeps texels between primitives | gpu.c:gpu_account, tm_account |
+| GP0 FIFO | 16 words; GP0(00h), (E3h)-(E5h) take no space | partial (with `[timing] gpu = 1` commands wait in it while the GPU is busy, and a linked-list DMA ends when its last word fits; the CPU is not stalled by a full FIFO, the command is taken anyway) | gpu.c:tm_account |
 
 E1h bit 10 ("drawing to display area allowed") has no drawing effect. psx-spx
 gives the bit but no rule for which pixels it protects, and says only that
@@ -289,10 +290,10 @@ bit is reported in GPUSTAT bit 10.
 | 19, 20, 21, 22 | vertical res, video mode, 24-bit, interlace | implemented (reported only) | gpu.c:gpu_stat |
 | 23 | display disabled | implemented | gpu.c:gpu_stat |
 | 24 | IRQ | implemented | gpu.c:gpu_stat |
-| 25 | DMA request (depends on direction) | implemented | gpu.c:gpu_stat |
-| 26 | ready for command | implemented (busy model) | gpu.c:gpu_stat |
-| 27 | ready to send VRAM to CPU | implemented | gpu.c:gpu_stat |
-| 28 | ready for DMA block | partial (always 1) | gpu.c:gpu_stat |
+| 25 | DMA request (depends on direction) | implemented (with `[timing] gpu = 1`: mode 1 FIFO not full, mode 2 bit 28, mode 3 bit 27) | gpu.c:gpu_stat |
+| 26 | ready for command | implemented (busy model; with `[timing] gpu = 1` also 0 while GP0(A0h) takes data) | gpu.c:gpu_stat |
+| 27 | ready to send VRAM to CPU | implemented (with `[timing] gpu = 1` from when GP0(C0h) leaves the FIFO) | gpu.c:gpu_stat |
+| 28 | ready for DMA block | partial (always 1; with `[timing] gpu = 1`, 0 while a command runs, 1 while GP0(A0h) takes data) | gpu.c:gpu_stat |
 | 29-30 | DMA direction | implemented | gpu.c:gpu_stat |
 | 31 | even/odd line | implemented (scanline parity / field) | gpu.c:gpu_stat |
 
