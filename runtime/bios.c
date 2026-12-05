@@ -139,10 +139,22 @@ static void deq_int(uint32_t prio, uint32_t elem) {
         if (mem_r32(cur) == elem) { mem_w32(cur, mem_r32(elem)); return; }
 }
 
+/* DefInt (priority 3): the event class of each IRQ (psx-spx "Default IRQ
+ * Handler Events"); IRQ5 and IRQ6 share F0000006h, as in the BIOS. */
+static const uint8_t defint_class[11] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x06, 0x08, 0x0B, 0x09, 0x0A };
+static uint8_t irq_autoack[11];          /* C(0Dh) SetIrqAutoAck: off for all by default */
+static int cd_irq_pending(void);
+static void cd_irq(CPU *c);
+static int th_pending = -1;              /* ChangeTh inside an IRQ handler: switch when it ends */
+static void switch_thread(CPU *c, int i);
+
 void bios_irq(CPU *c) {
     in_irq = 1;
     if (setjmp(irq_jb) == 0) {
         for (int prio = 0; prio < 4; prio++) {
+            /* the BIOS's own CD handler sits in the priority 0 chain behind
+             * the handlers the program added */
+            if (prio == 1 && cd_irq_pending()) cd_irq(c);
             for (uint32_t e = int_queue[prio]; e; e = mem_r32(e)) {
                 uint32_t handler = mem_r32(e + 4), verifier = mem_r32(e + 8);
                 if (!verifier) continue;
@@ -165,6 +177,14 @@ void bios_irq(CPU *c) {
                 if (clear_rcnt[n]) g_istat &= ~bit;
             }
         }
+        /* DefInt: F0000001h-F000000Bh, spec 1000h, for each enabled IRQ that
+         * is still pending; acknowledged here only where SetIrqAutoAck asks */
+        uint32_t left = g_istat & g_imask;
+        for (int n = 0; n < 11; n++) {
+            if (!(left & (1u << n))) continue;
+            deliver_event(c, 0xF0000000u | defint_class[n], 0x1000);
+            if (irq_autoack[n]) g_istat &= ~(1u << n);
+        }
         if (hook_addr) {
             c->r[31] = mem_r32(hook_addr + 0);
             c->r[29] = mem_r32(hook_addr + 4);
@@ -178,6 +198,15 @@ void bios_irq(CPU *c) {
         }
     }
     in_irq = 0;
+    if (th_pending >= 0) {
+        /* ChangeTh was called inside the handler: the BIOS returns from the
+         * exception into the new current thread. The interrupted thread
+         * resumes here when it is switched back to, and the exception code
+         * restores its registers. */
+        int i = th_pending;
+        th_pending = -1;
+        switch_thread(c, i);
+    }
 }
 
 /* --------------------------------------------------------------- pads */
@@ -260,11 +289,8 @@ static uint32_t open_thread(uint32_t pc, uint32_t sp, uint32_t gp) {
     LOG("OpenThread(%08X, sp %08X): no free thread", pc, sp);
     return 0xFFFFFFFFu;
 }
-static void change_thread(CPU *c, uint32_t h) {
-    int i = (int)(h & 0xFFFF);
-    c->r[2] = 1;
-    if ((h >> 24) != 0xFF || i >= NTHREADS || (i && !th[i].used) || i == th_cur) return;
-    if (in_irq) fatal("ChangeThread inside an interrupt handler is not supported (ra=%08X)", c->r[31]);
+static void switch_thread(CPU *c, int i) {
+    if (i >= NTHREADS || (i && !th[i].used) || i == th_cur) return;
     if (!th[0].fiber) { th[0].fiber = ConvertThreadToFiber(NULL); th[0].used = 1; }
     GThread *from = &th[th_cur], *to = &th[i];
     /* each thread has its own status register (interrupt enable); a new
@@ -283,6 +309,22 @@ static void change_thread(CPU *c, uint32_t h) {
     pcb_store();
     SwitchToFiber(to->fiber);
     /* switched back: our registers (with v0 = 1) were restored by the switcher */
+}
+static void change_thread(CPU *c, uint32_t h) {
+    int i = (int)(h & 0xFFFF);
+    c->r[2] = 1;
+    if ((h >> 24) != 0xFF || i >= NTHREADS || (i && !th[i].used) || i == th_cur) return;
+    if (in_irq) {
+        /* inside an interrupt handler the switch takes effect when the
+         * handler returns (bios_irq); a program's own exception vector
+         * cannot be left on another thread here */
+        if (cpu_in_custom_exception())
+            fatal("ChangeThread inside the program's own exception handler is not supported (ra=%08X)", c->r[31]);
+        LOGN(2, "ChangeThread %d -> %d inside an IRQ handler: switching when it returns", th_cur, i);
+        th_pending = i;
+        return;
+    }
+    switch_thread(c, i);
 }
 
 /* --------------------------------------------------------- memory card */
@@ -369,17 +411,27 @@ static int mc_find(const char *name, uint8_t status) {
 }
 static int mc_next_block(int b) { uint16_t n; memcpy(&n, mc_dir(b) + 8, 2); return n == 0xFFFF ? -1 : n; }
 
-/* cd: a disc file; lba: its first sector; err: the handle's error number */
-typedef struct FileH { int used, first_blk, pos, size, mode, slot, cd; uint32_t lba, err; } FileH;
+/* cd: a disc file; lba: its first sector; err: the handle's error number;
+ * tty: the console ("tty:", "tty00:", "tty01:") */
+typedef struct FileH { int used, first_blk, pos, size, mode, slot, cd; uint32_t lba, err; int tty; } FileH;
 static FileH fh[16];
 
-/* Card completion events are delivered on the next vblank, like the real
- * card IRQ, so the game has always armed its event checks by then. */
+/* Memory card I/O that completes later: each request waits its turn in a
+ * queue and finishes after its own delay, one at a time, like the real card
+ * interrupt. The data moves when the request completes, and the completion
+ * events are delivered then. _card_status reports the slot busy until then. */
+enum { CARDOP_EVENT, CARDOP_SECTOR, CARDOP_FILE };
+typedef struct CardOp {
+    int kind, slot, write, fd, len;
+    uint32_t spec, sec, buf;     /* spec: the event to deliver (CARDOP_EVENT) */
+    uint32_t st;                 /* CARDOP_EVENT: _card_status once done */
+    uint32_t delay;              /* cycles from the start of this request */
+} CardOp;
 
-static void card_events(CPU *c, int ok) {
-    (void)c;
-    card_queue(ok ? 0x0004 : 0x8000);
-}
+/* _card_status values (psx-spx): 01h ready, 02h busy/read, 04h busy/write,
+ * 08h busy/info, 11h failed/timeout (no card), 21h failed/general error */
+static uint32_t card_st[2] = { 1, 1 };
+static int card_busy(int slot) { return card_st[slot] == 0x02 || card_st[slot] == 0x04 || card_st[slot] == 0x08; }
 
 static void card_events_raise(uint32_t spec) {
     LOGN(2, "card event %04X", spec);
@@ -387,25 +439,41 @@ static void card_events_raise(uint32_t spec) {
     deliver_event(&g_cpu, 0xF4000001u, spec);
 }
 
-/* Completion events arrive a short time after the request, like the real
- * card interrupt (a few hundred microseconds per sector), one at a time. */
+/* A single card command (_card_info, _card_read, _card_write) takes a few
+ * hundred microseconds. The file functions in asynchronous mode go at the
+ * BIOS's own pace instead: it moves one sector per frame and serves slot 1
+ * only on every second frame (psx-spx "Poor Memcard Performance"), so two
+ * frames per 80h-byte sector. */
 #define CARD_DELAY 20000
-static uint32_t card_q[32];
+#define CARD_FILE_SECTOR (CPU_HZ / 30)
+static CardOp card_q[32];
 static int card_qn;
+static void card_op_done(const CardOp *op);
 
 static void card_event_fire(uint64_t when) {
     if (!card_qn) return;
-    uint32_t spec = card_q[0];
-    memmove(card_q, card_q + 1, sizeof(uint32_t) * (card_qn - 1));
+    CardOp op = card_q[0];
+    memmove(card_q, card_q + 1, sizeof(CardOp) * (card_qn - 1));
     card_qn--;
-    if (card_qn) sched_set(EV_CARD, when + CARD_DELAY, card_event_fire);
-    card_events_raise(spec);
+    if (card_qn) sched_set(EV_CARD, when + card_q[0].delay, card_event_fire);
+    card_op_done(&op);
 }
 
-static void card_queue(uint32_t spec) {
+static void card_push(const CardOp *op) {
     if (card_qn >= 32) return;
-    card_q[card_qn++] = spec;
-    if (card_qn == 1) sched_set(EV_CARD, g_cpu.cyc + CARD_DELAY, card_event_fire);
+    card_q[card_qn++] = *op;
+    if (card_qn == 1) sched_set(EV_CARD, g_cpu.cyc + op->delay, card_event_fire);
+}
+
+/* a request that only ends with an event (and the slot's status) */
+static void card_queue_st(int slot, uint32_t busy_st, uint32_t spec, uint32_t done_st) {
+    CardOp op = { CARDOP_EVENT, slot, 0, 0, 0, spec, 0, 0, done_st, CARD_DELAY };
+    card_st[slot] = busy_st;
+    card_push(&op);
+}
+static void card_queue(uint32_t spec) {
+    CardOp op = { CARDOP_EVENT, -1, 0, 0, 0, spec, 0, 0, 0, CARD_DELAY };
+    card_push(&op);
 }
 
 /* _card_info(port): 0004h = card ready, 0100h = no card (timeout) */
@@ -433,10 +501,9 @@ static const char *strip_dev(const char *p) {
  * whole 80h-byte sectors at 80h-aligned positions, as the BIOS requires.
  * Failing calls set the error number that _get_errno (B(54h)) and, for a
  * handle, _get_error (B(55h)) return. */
-enum { FE_NOENT = 0x02, FE_BADF = 0x09, FE_IO = 0x10, FE_EXIST = 0x11, FE_XDEV = 0x12,
+enum { FE_NOENT = 0x02, FE_PORT = 0x06, FE_BADF = 0x09, FE_IO = 0x10, FE_EXIST = 0x11, FE_XDEV = 0x12,
        FE_NODEV = 0x13, FE_INVAL = 0x16, FE_MFILE = 0x18, FE_NOSPC = 0x1C };
 static uint32_t file_errno;
-static uint32_t card_st[2] = { 1, 1 };   /* _card_status: 01h ready, 11h timeout (no card) */
 static uint32_t conf[3] = { 16, 4, 0x801FFF00u };   /* SetConf/GetConf: EvCBs, TCBs, stack top */
 static char cd_dir[128];                 /* B(40h) cd: current directory on the disc */
 static int disc_find(const char *path, uint32_t *lba, uint32_t *size);
@@ -451,7 +518,20 @@ static int file_open(CPU *c, const char *path, uint32_t mode) {
         if (!disc_find(path, &lba, &size)) { file_errno = FE_NOENT; return -1; }
         for (int i = 2; i < 16; i++) {
             if (fh[i].used) continue;
-            fh[i] = (FileH){ 1, 0, 0, (int)size, (int)mode, 0, 1, lba, 0 };
+            fh[i] = (FileH){ 1, 0, 0, (int)size, (int)mode, 0, 1, lba, 0, 0 };
+            return i;
+        }
+        file_errno = FE_MFILE;
+        return -1;
+    }
+    if (!strncmp(path, "tty", 3) && strchr(path, ':')) {
+        /* the console: the BIOS's dummy TTY (no DUART), output goes to the
+         * log; ports 2 and up do not exist (error 06h) */
+        uint32_t port = (uint32_t)strtoul(path + 3, NULL, 16);
+        if (port >= 2) { file_errno = FE_PORT; return -1; }
+        for (int i = 2; i < 16; i++) {
+            if (fh[i].used) continue;
+            fh[i] = (FileH){ 1, 0, 0, 0, (int)mode, 0, 0, 0, 0, 1 };
             return i;
         }
         file_errno = FE_MFILE;
@@ -485,7 +565,7 @@ static int file_open(CPU *c, const char *path, uint32_t mode) {
     for (int i = 2; i < 16; i++) {
         if (!fh[i].used) {
             uint32_t sz; memcpy(&sz, mc_dir(b) + 4, 4);
-            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot, 0, 0, 0 };
+            fh[i] = (FileH){ 1, b, 0, (int)sz, (int)mode, mc_slot, 0, 0, 0, 0 };
             return i;
         }
     }
@@ -499,9 +579,38 @@ static FileH *file_handle(int fd) {
 }
 static int file_fail(FileH *h, uint32_t err) { file_errno = err; h->err = err; return -1; }
 
+/* Moves whole sectors between a card file and RAM at the handle's position;
+ * returns the bytes moved. */
+static int card_file_xfer(FileH *h, uint32_t buf, int len, int write) {
+    int done = 0;
+    mc_slot = h->slot;
+    while (done < len && h->pos < h->size) {
+        int blk = h->first_blk;
+        for (int k = h->pos / 8192; k > 0 && blk >= 0; k--) blk = mc_next_block(blk);
+        if (blk < 0) break;
+        uint8_t *p = mc + (blk + 1) * 8192 + (h->pos % 8192);
+        int n = 8192 - (h->pos % 8192);
+        if (n > len - done) n = len - done;
+        for (int i = 0; i < n; i++) {
+            if (write) p[i] = (uint8_t)mem_r8(buf + done + i);
+            else mem_w8(buf + done + i, p[i]);
+        }
+        done += n;
+        h->pos += n;
+    }
+    if (write) mc_save();
+    return done;
+}
+
+static void tty_putc(int ch);
 static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
     FileH *h = file_handle(fd);
     if (!h) return -1;
+    if (h->tty) {                                  /* console: output to the log, no input */
+        if (len < 0) return file_fail(h, FE_INVAL);
+        if (write) { for (int i = 0; i < len; i++) tty_putc((int)mem_r8(buf + i)); return len; }
+        return 0;
+    }
     if (h->cd) {                                   /* disc file: read only */
         if (write) return 0;
         if (len < 0 || h->pos >= h->size) return file_fail(h, FE_INVAL);
@@ -522,29 +631,56 @@ static int file_rw(CPU *c, int fd, uint32_t buf, int len, int write) {
         LOG("%s(fd %d, len %d) at %d: not whole sectors inside the file", write ? "write" : "read", fd, len, h->pos);
         return file_fail(h, FE_INVAL);
     }
-    int done = 0;
-    mc_slot = h->slot;
-    while (done < len && h->pos < h->size) {
-        int blk = h->first_blk;
-        for (int k = h->pos / 8192; k > 0 && blk >= 0; k--) blk = mc_next_block(blk);
-        if (blk < 0) break;
-        uint8_t *p = mc + (blk + 1) * 8192 + (h->pos % 8192);
-        int n = 8192 - (h->pos % 8192);
-        if (n > len - done) n = len - done;
-        for (int i = 0; i < n; i++) {
-            if (write) p[i] = (uint8_t)mem_r8(buf + done + i);
-            else mem_w8(buf + done + i, p[i]);
-        }
-        done += n;
-        h->pos += n;
+    if (h->mode & 0x8000) {
+        /* Asynchronous mode: returns 0 at once; the transfer is done at the
+         * BIOS's pace and its end is signalled by the events (class fd,
+         * F4000001h and F0000011h, spec 4) */
+        int n = len < h->size - h->pos ? len : h->size - h->pos;
+        CardOp op = { CARDOP_FILE, h->slot, write, fd, len, 0x0004, 0, buf, 0, (uint32_t)((n + 127) / 128) * CARD_FILE_SECTOR };
+        card_st[h->slot] = write ? 0x04 : 0x02;
+        card_push(&op);
+        LOG("%s(fd %d, buf %08X, len %d) async at %d ra=%08X", write ? "write" : "read", fd, buf, len, h->pos, c->r[31]);
+        return 0;
     }
-    if (write) mc_save();
-    card_events(c, 1);
+    int done = card_file_xfer(h, buf, len, write);
+    { CardOp op = { CARDOP_EVENT, -1, 0, fd, 0, 0x0004, 0, 0, 0, CARD_DELAY }; card_push(&op); }
     LOG("%s(fd %d, buf %08X, len %d) -> %d (pos now %d) ra=%08X", write ? "write" : "read", fd, buf, len, done, h->pos, c->r[31]);
-    /* Async (mode 0x8000) card I/O returns 0 once the request is accepted;
-     * completion is signalled by the card events. */
-    if (h->mode & 0x8000) return 0;
     return done;
+}
+
+/* A queued card request has completed: move its data, set the slot's
+ * status and deliver its events. */
+static void card_op_done(const CardOp *op) {
+    switch (op->kind) {
+    case CARDOP_EVENT:
+        if (op->slot >= 0) card_st[op->slot] = op->st;
+        if (op->fd >= 2) deliver_event(&g_cpu, (uint32_t)op->fd, op->spec);
+        card_events_raise(op->spec);
+        break;
+    case CARDOP_SECTOR: {                          /* _card_read / _card_write */
+        mc_slot = op->slot; mc_load();
+        uint8_t *p = mc + op->sec * 128;
+        for (int i = 0; i < 128; i++) {
+            if (op->write) p[i] = (uint8_t)mem_r8(op->buf + i);
+            else mem_w8(op->buf + i, p[i]);
+        }
+        if (op->write) mc_save();
+        card_st[op->slot] = 0x01;
+        LOGN(2, "_card_%s(slot %d, sector %u) done", op->write ? "write" : "read", op->slot, op->sec);
+        card_events_raise(0x0004);
+        break;
+    }
+    case CARDOP_FILE: {                            /* asynchronous read / write of a file */
+        FileH *h = &fh[op->fd];
+        card_st[op->slot] = 0x01;
+        if (!h->used || h->cd || h->tty) { card_events_raise(0x8000); break; }
+        int done = card_file_xfer(h, op->buf, op->len, op->write);
+        LOG("async %s(fd %d) done: %d bytes (pos now %d)", op->write ? "write" : "read", op->fd, done, h->pos);
+        deliver_event(&g_cpu, (uint32_t)op->fd, 0x0004);
+        card_events_raise(0x0004);
+        break;
+    }
+    }
 }
 
 /* lseek(fd, offset, type): 0 from the start, 1 from the current position.
@@ -803,6 +939,235 @@ static void heap_free(uint32_t a) {
 #define A2 c->r[6]
 #define A3 c->r[7]
 #define RET(v) (c->r[2] = (uint32_t)(v))
+
+/* --------------------------------------------------------- CD driver */
+/* The BIOS CD functions (psx-spx "BIOS CDROM Functions"): A(78h)
+ * CdAsyncSeekL, A(7Ch) CdAsyncGetStatus, A(7Eh) CdAsyncReadSector, A(81h)
+ * CdAsyncSetMode, and A(A5h) CdReadSector / A(A6h) CdGetStatus, which wait
+ * for them. They send their commands to the CD-ROM controller through its
+ * registers and go on from its interrupts (INT1-INT5), as the BIOS's own CD
+ * interrupt handler does; sector data is taken from the controller's data
+ * FIFO. Completion is signalled by events of class F0000003h: 20h when the
+ * command sequence has completed, 10h (as well) when all sectors of a read
+ * have been transferred, 80h when a read reaches the end of the disc (INT4)
+ * and 8000h on an error (INT5). After the last sector the drive is paused.
+ * The handler takes the CD interrupt only while one of these functions has
+ * a command running, so programs that drive the controller themselves see
+ * it as before. */
+enum { CD_IDLE, CD_RUN, CD_PAUSING };
+typedef struct CdReq {
+    int ncmd;
+    uint8_t cmd[3], npar[3], par[3][3];
+    uint32_t stat_dst;          /* Getstat: byte that receives the status */
+    uint32_t dst;               /* read: destination, sectors left, bytes per sector */
+    int left, size;
+} CdReq;
+static CdReq cd_req, cd_next;
+static int cd_state, cd_step, cd_have_next;
+static int cd_result;           /* the latest request: 0 running, 1 done, -1 failed */
+static uint8_t cd_int5[2];      /* CdromGetInt5errCode: the latest INT5's status and error code */
+
+static int cd_irq_pending(void) { return cd_state != CD_IDLE && (g_istat & g_imask & (1u << IRQ_CDROM)); }
+
+/* Write a command and its parameters to the controller. The index register
+ * is put back as it was. */
+static void cd_send(uint8_t cmd, const uint8_t *par, int n) {
+    uint8_t idx = cdrom_read(0) & 3;
+    cdrom_write(0, 1); cdrom_write(3, 0x40);          /* clear the parameter FIFO */
+    cdrom_write(0, 0);
+    for (int i = 0; i < n; i++) cdrom_write(2, par[i]);
+    cdrom_write(1, cmd);
+    cdrom_write(0, idx);
+    LOGN(2, "BIOS CD: command %02X (%d parameters)", cmd, n);
+}
+static void cd_send_step(void) { cd_send(cd_req.cmd[cd_step], cd_req.par[cd_step], cd_req.npar[cd_step]); }
+
+static void cd_begin(const CdReq *r) {
+    cd_req = *r;
+    cd_step = 0;
+    cd_state = CD_RUN;
+    cd_result = 0;
+    /* the handler works from the CD interrupt: enable it in the controller
+     * and in I_MASK, as the BIOS's CD initialisation leaves them */
+    uint8_t idx = cdrom_read(0) & 3;
+    cdrom_write(0, 1); cdrom_write(2, 0x1F);
+    cdrom_write(0, idx);
+    g_imask |= 1u << IRQ_CDROM;
+    irq_check_soon();
+    cd_send_step();
+}
+
+/* Start a request: 1, or 0 while another one is running. A request made
+ * while the drive is being paused after a read starts when the pause is
+ * done. */
+static int cd_start(const CdReq *r) {
+    if (cd_state == CD_RUN || (cd_state == CD_PAUSING && cd_have_next)) return 0;
+    if (cd_state == CD_PAUSING) { cd_next = *r; cd_have_next = 1; cd_result = 0; return 1; }
+    cd_begin(r);
+    return 1;
+}
+
+static void cd_done(CPU *c, int ok, uint32_t spec) {
+    cd_state = CD_IDLE;
+    cd_result = ok ? 1 : -1;
+    deliver_event(c, 0xF0000003u, spec);
+}
+
+/* One CD interrupt with its response bytes */
+static void cd_int(CPU *c, int irq, const uint8_t *r, int n) {
+    if (cd_state == CD_PAUSING) {
+        if (irq == 2 || irq == 5) {                     /* pause done (or failed) */
+            cd_state = CD_IDLE;
+            if (cd_have_next) { cd_have_next = 0; cd_begin(&cd_next); }
+        }
+        return;                                         /* INT3, or a sector read before the pause */
+    }
+    if (cd_state != CD_RUN) return;
+    uint8_t cmd = cd_req.cmd[cd_step];
+    if (irq == 5) {
+        cd_int5[0] = n > 0 ? r[0] : 0; cd_int5[1] = n > 1 ? r[1] : 0;
+        LOGN(1, "BIOS CD: command %02X failed (INT5 %02X %02X)", cmd, cd_int5[0], cd_int5[1]);
+        cd_done(c, 0, 0x8000);
+        return;
+    }
+    if (irq == 4) {                                     /* end of the disc while reading */
+        if (cmd == 0x06 || cmd == 0x1B) cd_done(c, 0, 0x0080);
+        return;
+    }
+    if (irq == 3) {
+        if (cmd == 0x01 && cd_req.stat_dst) mem_w8(cd_req.stat_dst, n > 0 ? r[0] : 0);
+        if (cmd == 0x15 || cmd == 0x06 || cmd == 0x1B) return;   /* acknowledged; the rest follows */
+        if (++cd_step < cd_req.ncmd) { cd_send_step(); return; }
+        cd_done(c, 1, 0x0020);
+        return;
+    }
+    if (irq == 2 && cmd == 0x15) { cd_done(c, 1, 0x0020); return; }   /* SeekL complete */
+    if (irq == 1 && (cmd == 0x06 || cmd == 0x1B)) {
+        if (cd_req.left <= 0) return;
+        cdrom_write(0, 0); cdrom_write(3, 0x80);       /* data wanted: sector to the data FIFO */
+        for (int i = 0; i < cd_req.size; i += 4) mem_w32(cd_req.dst + i, cdrom_dma_read());
+        cdrom_write(3, 0x00);
+        cd_req.dst += (uint32_t)cd_req.size;
+        if (--cd_req.left == 0) {
+            cd_send(0x09, NULL, 0);                     /* Pause */
+            cd_state = CD_PAUSING;
+            cd_result = 1;
+            deliver_event(c, 0xF0000003u, 0x0010);
+            deliver_event(c, 0xF0000003u, 0x0020);
+        }
+    }
+}
+
+/* The BIOS CD interrupt handler: read the response, take the sector,
+ * acknowledge, act on it. */
+static void cd_irq(CPU *c) {
+    uint8_t idx = cdrom_read(0) & 3;
+    for (int k = 0; k < 8 && cd_state != CD_IDLE; k++) {
+        cdrom_write(0, 1);
+        int irq = cdrom_read(3) & 7;
+        if (!irq) break;
+        uint8_t r[16]; int n = 0;
+        while ((cdrom_read(0) & 0x20) && n < 16) r[n++] = cdrom_read(1);
+        int state = cd_state;
+        if (irq == 1 && state == CD_RUN) cd_int(c, irq, r, n);    /* takes the sector before the acknowledge */
+        g_istat &= ~(1u << IRQ_CDROM);
+        cdrom_write(0, 0); cdrom_write(3, 0x00);       /* no data wanted (drops an unread sector) */
+        cdrom_write(0, 1); cdrom_write(3, 0x1F);       /* acknowledge; a queued response follows */
+        if (!(irq == 1 && state == CD_RUN)) cd_int(c, irq, r, n);
+    }
+    cdrom_write(0, idx);
+}
+
+/* Wait (letting time pass) until the latest request is done; with
+ * interrupts off the handler is called from here. */
+static int cd_wait(CPU *c, int until_idle) {
+    uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
+    while ((until_idle ? cd_state == CD_RUN : cd_result == 0) && c->cyc < limit) {
+        if (c->evt > c->cyc) c->cyc = c->evt;
+        run_events(c);
+        if (g_istat & (1u << IRQ_CDROM)) cd_irq(c);
+    }
+    return until_idle ? cd_state != CD_RUN : cd_result;
+}
+
+static uint8_t i2bcd_u(int i) { return (uint8_t)(((i / 10) << 4) | (i % 10)); }
+static void cd_lba_msf(uint32_t lba, uint8_t *p) {
+    lba += 150;
+    p[0] = i2bcd_u((int)(lba / 4500)); p[1] = i2bcd_u((int)(lba / 75 % 60)); p[2] = i2bcd_u((int)(lba % 75));
+}
+
+/* CdAsyncReadSector(count, dst, mode): Setmode, then ReadN (mode bit 8 = 0)
+ * or ReadS; sector size 918h with mode bit 4, else 924h with bit 5, else
+ * 800h */
+static void cd_read_req(CdReq *r, int count, uint32_t dst, uint32_t mode) {
+    memset(r, 0, sizeof *r);
+    r->ncmd = 2;
+    r->cmd[0] = 0x0E; r->npar[0] = 1; r->par[0][0] = (uint8_t)mode;
+    r->cmd[1] = (mode & 0x100) ? 0x1B : 0x06;
+    r->dst = dst; r->left = count;
+    r->size = (mode & 0x10) ? 0x918 : (mode & 0x20) ? 0x924 : 0x800;
+}
+
+static void cd_reset(void) {                              /* _96_init, CdInitSubFunc */
+    cd_state = CD_IDLE; cd_have_next = 0; cd_result = 0;
+}
+
+/* The CD functions of the A table; 1 if fn is one of them */
+static int bios_cd(CPU *c, uint32_t fn) {
+    CdReq r;
+    memset(&r, 0, sizeof r);
+    switch (fn) {
+    case 0x54: case 0x71: case 0x95: cd_reset(); RET(0); return 1;   /* _96_init, CdInitSubFunc */
+    case 0x78:                                                  /* CdAsyncSeekL(src): Setloc + SeekL */
+        r.ncmd = 2;
+        r.cmd[0] = 0x02; r.npar[0] = 3;
+        for (int i = 0; i < 3; i++) r.par[0][i] = (uint8_t)mem_r8(A0 + i);
+        r.cmd[1] = 0x15;
+        RET(cd_start(&r)); return 1;
+    case 0x7C:                                                  /* CdAsyncGetStatus(dst): Getstat */
+        r.ncmd = 1; r.cmd[0] = 0x01; r.stat_dst = A0;
+        RET(cd_start(&r)); return 1;
+    case 0x7E:                                                  /* CdAsyncReadSector(count, dst, mode) */
+        cd_read_req(&r, (int)A0, A1, A2);
+        RET((int)A0 > 0 ? cd_start(&r) : 0); return 1;
+    case 0x81:                                                  /* CdAsyncSetMode(mode): Setmode */
+        r.ncmd = 1; r.cmd[0] = 0x0E; r.npar[0] = 1; r.par[0][0] = (uint8_t)A0;
+        RET(cd_start(&r)); return 1;
+    case 0x94:                                                  /* CdromGetInt5errCode(dst1, dst2) */
+        if (A0) mem_w8(A0, cd_int5[0]);
+        if (A1) mem_w8(A1, cd_int5[1]);
+        RET(1); return 1;
+    case 0xA4: {                                                /* CdGetLbn(filename) */
+        char path[128];
+        uint32_t lba, size;
+        read_guest_str(A0, path, sizeof path);
+        int ok = disc_find(path, &lba, &size);
+        LOG("CdGetLbn(%s) -> %d", path, ok ? (int)lba : -1);
+        RET(ok ? lba : 0xFFFFFFFFu); return 1;
+    }
+    case 0xA5: {                                                /* CdReadSector(count, sector, buf), mode 80h */
+        int count = (int)A0;
+        uint32_t sector = A1, buf = A2;
+        if (count <= 0 || !cd_wait(c, 1)) { RET(-1); return 1; }
+        cd_read_req(&r, count, buf, 0x80);
+        r.ncmd = 3;                                             /* Setmode, Setloc, ReadN */
+        r.cmd[2] = r.cmd[1];
+        r.cmd[1] = 0x02; r.npar[1] = 3; cd_lba_msf(sector, r.par[1]);
+        if (!cd_start(&r)) { RET(-1); return 1; }
+        int res = cd_wait(c, 0);
+        LOG("CdReadSector(%d, %u, %08X) -> %d", count, sector, buf, res == 1 ? count : -1);
+        RET(res == 1 ? count : -1); return 1;
+    }
+    case 0xA6: {                                                /* CdGetStatus() */
+        static const uint32_t KRAM_CDSTAT = 0x0000F100u;        /* unused kernel RAM */
+        if (!cd_wait(c, 1)) { RET(-1); return 1; }
+        r.ncmd = 1; r.cmd[0] = 0x01; r.stat_dst = KRAM_CDSTAT;
+        if (!cd_start(&r) || cd_wait(c, 0) != 1) { RET(-1); return 1; }
+        RET(mem_r8(KRAM_CDSTAT)); return 1;
+    }
+    }
+    return 0;
+}
 
 /* BIOS console (TTY): games print debug text through putchar/puts/printf.
  * Output is collected per line and written to the game's log, and with
@@ -1097,8 +1462,8 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         }
         case 0xAF: {                                                 /* card_write_test(port) */
             uint32_t r = card_info(a);
-            card_st[(a >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
-            card_queue(r); RET(1); return 1;
+            card_queue_st((a >> 4) & 1, 0x04, r, r == 0x0004 ? 0x01 : 0x11);
+            RET(1); return 1;
         }
         }
     } else if (vec == 0xB0) {
@@ -1148,8 +1513,9 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         }
     } else if (vec == 0xC0) {
         switch (fn) {
-        case 0x00: case 0x01: case 0x07: case 0x09: case 0x0C: case 0x0D: case 0x12: case 0x13: case 0x1C:
+        case 0x00: case 0x01: case 0x07: case 0x09: case 0x0C: case 0x12: case 0x13: case 0x1C:
             RET(0); return 1;          /* kernel setup calls: the replacement BIOS is already set up */
+        case 0x0D: if (a <= 10) irq_autoack[a] = b != 0; RET(0); return 1;   /* SetIrqAutoAck(irq, flag) */
         case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
         case 0x04: {                                                 /* get_free_EvCB_slot */
             int i = 0; while (i < NEVENTS && ev[i].status != EvStFREE) i++;
@@ -1174,6 +1540,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
     if (vec == 0xA0 && fn <= 0x09) { vec = 0xB0; fn += 0x32; }
     else if (vec == 0xA0 && fn >= 0x3B && fn <= 0x3E) { vec = 0xB0; fn += 1; }
     if (vec == 0xA0) {
+        if (bios_cd(c, fn)) return 1;
         switch (fn) {
         case 0x13: {                                          /* setjmp(buf) */
             static const int regs[12] = { 31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23, 28 };
@@ -1200,8 +1567,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x70: case 0x71: case 0x72: RET(0); return 1;   /* _bu_init/_96_init/_96_remove */
         case 0xAB: case 0xAC: {                               /* _card_info / _card_load */
             uint32_t r = card_info(A0);
-            card_st[(A0 >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
-            card_queue(r);
+            card_queue_st((A0 >> 4) & 1, fn == 0xAB ? 0x08 : 0x02, r, r == 0x0004 ? 0x01 : 0x11);
             RET(1); return 1;
         }
         case 0xAD: RET(0); return 1;                         /* set_card_auto_format */
@@ -1261,29 +1627,31 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
         case 0x4D: {                                             /* _card_info(port) */
             uint32_t r = card_info(A0);
-            card_st[(A0 >> 4) & 1] = r == 0x0004 ? 0x01 : 0x11;
-            card_queue(r);
+            card_queue_st((A0 >> 4) & 1, 0x08, r, r == 0x0004 ? 0x01 : 0x11);
             RET(1); return 1;
         }
         case 0x4E: case 0x4F: {                                  /* _card_write / _card_read */
+            /* the sector moves when the request completes, with the event */
             uint32_t port = A0, sec = A1, buf = A2;
             int slot = (port >> 4) & 1;
-            if (!mc_present(slot)) { card_st[slot] = 0x11; card_queue(0x0100); RET(0); return 1; }   /* no card: timeout */
-            mc_slot = slot; mc_load();
+            if (!mc_present(slot)) { card_queue_st(slot, fn == 0x4E ? 0x04 : 0x02, 0x0100, 0x11); RET(0); return 1; }   /* no card: timeout */
             if (sec >= 1024) { card_queue(0x8000); RET(0); return 1; }
-            uint8_t *p = mc + sec * 128;
-            for (int i = 0; i < 128; i++) {
-                if (fn == 0x4E) p[i] = (uint8_t)mem_r8(buf + i);
-                else mem_w8(buf + i, p[i]);
-            }
-            if (fn == 0x4E) mc_save();
-            card_st[slot] = 0x01;
-            card_queue(0x0004);
+            CardOp op = { CARDOP_SECTOR, slot, fn == 0x4E, 0, 0, 0x0004, sec, buf, 0, CARD_DELAY };
+            card_st[slot] = fn == 0x4E ? 0x04 : 0x02;
+            card_push(&op);
             LOGN(2, "_card_%s(port %X, sector %u)", fn == 0x4E ? "write" : "read", port, sec);
             RET(1); return 1;
         }
         case 0x50: RET(1); return 1;                             /* _new_card */
-        case 0x5C: case 0x5D: RET(card_st[A0 & 1]); return 1;    /* _card_status / _card_wait(slot): never busy here */
+        case 0x5C: RET(card_st[A0 & 1]); return 1;               /* _card_status(slot) */
+        case 0x5D: {                                             /* _card_wait(slot): until not busy */
+            uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
+            while (card_busy(A0 & 1) && c->cyc < limit) {
+                if (c->evt > c->cyc) c->cyc = c->evt;
+                run_events(c);
+            }
+            RET(card_st[A0 & 1]); return 1;
+        }
         case 0x41:                                               /* format(dev) */
             read_guest_str(A0, path, sizeof path);
             if (mc_select(path) < 0) { file_errno = FE_NODEV; RET(0); return 1; }

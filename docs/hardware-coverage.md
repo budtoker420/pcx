@@ -73,22 +73,22 @@ Snapshot: written against the runtime as of December 2026.
 | A(4Fh)/A(50h)/A(53h) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(51h) | LoadExec(file,sp,off) | implemented (on a load failure or return, the boot executable runs again) | bios.c:load_exec |
 | A(52h) | GetSysSp | implemented (fixed 801FFFF0h) | bios.c:bios_more |
-| A(54h)-A(5Ah) | _96_init, _bu_init, _96_remove, return 0 x4 | implemented (stubs, like the hardware) | bios.c:bios_more |
+| A(54h)-A(5Ah) | _96_init, _bu_init, _96_remove, return 0 x4 | implemented (_96_init resets the BIOS CD driver, see A(78h); _96_remove does nothing, as its SysDeqIntRP bug leaves the handler in place; the others are stubs, like the hardware) | bios.c:bios_cd, bios_more |
 | A(5Bh) | dev_tty_init | partial (returns 0) | bios.c:bios_more |
-| A(5Ch)-A(5Eh) | dev_tty_open / in_out / ioctl | missing | - |
+| A(5Ch)-A(5Eh) | dev_tty_open / in_out / ioctl (take a FCB) | missing (the `tty:` device works through open/read/write, see B(32h)) | - |
 | A(5Fh)-A(64h) | dev_cd_open/read/close/firstfile/nextfile/chdir | missing | - |
 | A(65h)-A(6Eh) | dev_card_open/read/write/close/firstfile/nextfile/erase/undelete/format/rename | missing | - |
 | A(6Fh) | card_clear_error(fcb) | missing | - |
-| A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (stubs) | bios.c:bios_hle |
+| A(70h)-A(72h) | _bu_init, _96_init, _96_remove | implemented (as A(55h), A(54h), A(56h)) | bios.c:bios_cd, bios_hle |
 | A(73h)-A(77h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
-| A(78h) | CdAsyncSeekL | missing | - |
+| A(78h) | CdAsyncSeekL(src): Setloc (3 BCD bytes at src) and SeekL; 1 = started, 0 = failed | implemented (commands go to the CD-ROM controller through its registers; the BIOS CD handler goes on from the CD interrupts; event F0000003h,20h on INT2, 8000h on INT5; 0 while another request runs) | bios.c:bios_cd, cd_irq |
 | A(79h)-A(7Bh), A(7Dh), A(7Fh)-A(80h), A(82h)-A(8Fh) | return 0 | implemented (logged once) | bios.c:bios_dummy |
-| A(7Ch) | CdAsyncGetStatus | missing | - |
-| A(7Eh) | CdAsyncReadSector | missing | - |
-| A(81h) | CdAsyncSetMode | missing | - |
+| A(7Ch) | CdAsyncGetStatus(dst): Getstat, status byte to [dst] | implemented (event 20h on INT3, 8000h on INT5) | bios.c:bios_cd, cd_int |
+| A(7Eh) | CdAsyncReadSector(count,dst,mode): Setmode(mode bits 0-7), ReadN (bit 8 = 0) or ReadS; sectors of 918h (bit 4), 924h (bit 5) or 800h bytes | implemented (each INT1's sector is taken from the data FIFO to dst; after the last one the drive is paused and events 10h and 20h are delivered; INT4 gives 80h, INT5 8000h. The data moves at the INT1, not by DMA3, so no DMA interrupt) | bios.c:bios_cd, cd_int |
+| A(81h) | CdAsyncSetMode(mode): Setmode only | implemented (event 20h on INT3) | bios.c:bios_cd |
 | A(90h)-A(93h) | CdromIo/DmaIrqFunc1/2 | missing | - |
-| A(94h) | CdromGetInt5errCode | missing | - |
-| A(95h) | CdInitSubFunc | missing | - |
+| A(94h) | CdromGetInt5errCode(dst1,dst2): status and error code of the latest INT5 (not reset by later successes) | implemented | bios.c:bios_cd |
+| A(95h) | CdInitSubFunc | implemented (as _96_init) | bios.c:bios_cd |
 | A(96h)-A(99h) | AddCDROMDevice, AddMemCardDevice, AddDuartTtyDevice, add_nullcon_driver | missing | - |
 | A(9Ah)/A(9Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(9Ch) | SetConf(EvCB,TCB,stacktop) | partial (the values are kept for GetConf; nothing is reallocated or reset) | bios.c:bios_more |
@@ -98,9 +98,9 @@ Snapshot: written against the runtime as of December 2026.
 | A(A0h) | _boot | missing | - |
 | A(A1h) | SystemError(type,code) | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | A(A2h)/A(A3h) | EnqueueCdIntr / DequeueCdIntr | partial (no BIOS CD handler installed) | bios.c:bios_more |
-| A(A4h) | CdGetLbn(filename) | missing (the `cdrom:` file functions are there, see B(32h)) | - |
-| A(A5h) | CdReadSector(count,sector,buf) | missing | - |
-| A(A6h) | CdGetStatus | missing | - |
+| A(A4h) | CdGetLbn(filename): first sector of the file, -1 on error | implemented (from the disc's ISO 9660 tree, with or without "cdrom:"; a missing file gives -1, where the BIOS returns garbage) | bios.c:bios_cd, disc_find |
+| A(A5h) | CdReadSector(count,sector,buf): mode 80h, waits; count or -1 | implemented (Setmode 80h, Setloc, ReadN through the controller, as A(7Eh); waits, letting time pass; events as A(7Eh)) | bios.c:bios_cd, cd_wait |
+| A(A6h) | CdGetStatus: CdAsyncGetStatus and wait; status or -1 | implemented | bios.c:bios_cd |
 | A(A7h)-A(AAh), A(AEh) | bufs_cb_0..4 (card callbacks) | missing | - |
 | A(ABh) | _card_info(port) | implemented (event shortly after; both slots, timeout if slot 2 is turned off) | bios.c:card_info |
 | A(ACh) | _card_load(port) | implemented (same path) | bios.c:bios_hle |
@@ -128,7 +128,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(0Ch)/B(0Dh) | EnableEvent / DisableEvent | implemented | bios.c:bios_hle |
 | B(0Eh) | OpenTh(pc,sp,gp), handle FF000000h+n | implemented (8 slots, host fibers) | bios.c:open_thread |
 | B(0Fh) | CloseTh | implemented | bios.c:bios_more |
-| B(10h) | ChangeTh | partial (fatal inside an IRQ handler) | bios.c:change_thread |
+| B(10h) | ChangeTh | implemented (inside an IRQ handler the switch takes effect when the handler returns, as the BIOS returns from the exception into the new current thread; fatal inside a program's own 80000080h handler) | bios.c:change_thread, bios_irq |
 | B(11h), B(24h)-B(29h), B(2Ch)-B(31h) | jump to 0 | missing (fatal) | - |
 | B(12h) | InitPAD2(buf1,siz1,buf2,siz2) | implemented (port 2 = XInput controller 2 when connected, else absent) | bios.c:bios_hle, bios_vblank_pads |
 | B(13h)/B(14h) | StartPAD2 / StopPAD2 | implemented | bios.c:bios_hle |
@@ -139,7 +139,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(19h) | HookEntryInt(addr) | implemented | bios.c:bios_hle / bios_irq |
 | B(1Ah)-B(1Fh), B(21h)-B(23h), B(2Ah)-B(2Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
 | B(20h) | UnDeliverEvent | implemented | bios.c:bios_more |
-| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`: create, "?" in names, whole 80h-byte sectors at aligned positions, read/write synchronous, async mode returns 0 + event; `cdrom:` read only, synchronous, any length; error numbers set; no `tty:` device) | bios.c:file_open/file_rw/file_seek |
+| B(32h)-B(36h) | open/lseek/read/write/close | partial (`bu00:` and `bu10:`: create, "?" in names, whole 80h-byte sectors at aligned positions; synchronous read/write complete at once; async mode (bit 15) returns 0 and moves the data later, at the BIOS's pace of two frames per sector, then delivers the events (class fd, F4000001h, F0000011h, spec 4); `cdrom:` read only, synchronous, any length, read from the image without the drive; `tty:`/`tty00:`/`tty01:` the dummy TTY: output to the log, reads return 0, ports 2 and up error 06h; error numbers set) | bios.c:file_open/file_rw/file_seek, card_op_done |
 | B(37h) | ioctl | partial (returns 0) | bios.c:bios_more |
 | B(38h) | exit | implemented (fatal) | bios.c:bios_more |
 | B(39h) | isatty | implemented (0: no device has the DUART TTY flag) | bios.c:bios_more |
@@ -154,7 +154,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(47h)-B(49h) | AddDrv, DelDrv, PrintInstalledDevices | partial (stubs) | bios.c:bios_more |
 | B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_hle |
 | B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_hle |
-| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; completion event later) | bios.c:bios_hle |
+| B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; the sector moves when the request completes, with the event, a short time later) | bios.c:bios_hle, card_op_done |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_hle |
 | B(51h)/B(53h) | Krom2RawAdd / Krom2Offset (Kanji font in BIOS ROM) | partial by design (returns -1, "not available": PCX does not ship Sony's font or ROM data, see [LEGAL.md](LEGAL.md)) | bios.c:bios_more |
 | B(52h), B(5Ah) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
@@ -163,7 +163,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(58h) | _card_chan | partial (returns 0) | bios.c:bios_more |
 | B(59h) | testdevice | missing | - |
 | B(5Bh) | ChangeClearPAD(int) | implemented | bios.c:bios_hle |
-| B(5Ch)/B(5Dh) | _card_status / _card_wait(slot) | implemented (01h ready, 11h after a timeout with no card; never busy, as card I/O completes at once here) | bios.c:bios_hle |
+| B(5Ch)/B(5Dh) | _card_status / _card_wait(slot) | implemented (02h/04h/08h busy while a read, write or info request is queued; then 01h ready or 11h timeout with no card; _card_wait lets time pass until the slot is not busy) | bios.c:bios_hle |
 | B(5Eh)-B(FFh) | N/A | missing (fatal) | - |
 
 ### 1.3 C0 functions (`call 0xC0`)
@@ -180,8 +180,8 @@ Snapshot: written against the runtime as of December 2026.
 | C(09h) | SysInitKernelVariables | partial (stub) | bios.c:bios_more |
 | C(0Ah) | ChangeClearRCnt(t,flag) | implemented | bios.c:bios_hle |
 | C(0Bh) | SystemError | implemented (logged once, returns 0) | bios.c:bios_dummy |
-| C(0Ch) | InitDefInt(prio) | partial (stub) | bios.c:bios_more |
-| C(0Dh) | SetIrqAutoAck(irq,flag) | partial (stub, no effect) | bios.c:bios_more |
+| C(0Ch) | InitDefInt(prio) | partial (stub; the default handler is always last in the chain) | bios.c:bios_more |
+| C(0Dh) | SetIrqAutoAck(irq,flag) | implemented (the default handler acknowledges that IRQ after delivering its event) | bios.c:bios_more, bios_irq |
 | C(0Eh)-C(11h), C(14h) | return 0 | implemented (logged once) | bios.c:bios_dummy |
 | C(12h)/C(13h) | InstallDevices / FlushStdInOutPut | partial (stubs) | bios.c:bios_more |
 | C(15h)-C(19h) | _cdevinput, _cdevscan, _circgetc, _circputc, _ioabort | missing | - |
@@ -207,9 +207,9 @@ Snapshot: written against the runtime as of December 2026.
 | EvCB status values | 0 free, 1000h disabled, 2000h enabled/busy, 4000h ready | implemented | bios.c (`ev[]`) |
 | Event modes 1000h / 2000h | callback / mark ready | implemented | bios.c:deliver_event |
 | Root counter events F2000000h-F2000003h, spec 2 | timers 0-2 and VBlank | implemented | bios.c:bios_irq |
-| Memory card events F0000011h / F4000001h (4, 100h, 2000h, 8000h) | card I/O completion | partial (only 4 / 100h / 8000h; no 2000h eject, no 8001h) | bios.c:card_events_raise |
-| Hardware events F0000001h-F000000Bh | BIOS default IRQ handlers | missing | - |
-| CD events F0000003h (10h,20h,40h,80h,8000h) | BIOS CD driver | missing | - |
+| Memory card events F0000011h / F4000001h (4, 100h, 2000h, 8000h, 8001h), file events 0000000xh,4 | card I/O completion | partial (4, 100h (no card) and 8000h (bad sector) when the request completes; class fd,4 for file reads/writes. No 2000h or 8001h: the cards are never changed, unformatted or failing here, and a missing or unformatted card file is presented as a formatted card) | bios.c:card_op_done, card_events_raise |
+| Hardware events F0000001h-F000000Bh, spec 1000h | BIOS default IRQ handler (DefInt, last in the chain) | implemented (for each enabled IRQ still pending after the other handlers, unless one ended the chain with ReturnFromException; IRQ5 and IRQ6 both F0000006h, IRQ8 F000000Bh, IRQ9 F0000009h, IRQ10 F000000Ah; acknowledged only with SetIrqAutoAck. Events such as F0000009h,20h that games wait on come from their own libraries) | bios.c:bios_irq |
+| CD events F0000003h (10h,20h,40h,80h,8000h) | BIOS CD driver | implemented for the BIOS CD functions (20h complete, 10h all sectors read, 80h end of disc, 8000h error; 40h is delivered only by functions the BIOS does not use). The handler takes the CD interrupt only while a BIOS CD request runs, where the console's handler sees every CD interrupt; programs that drive the controller themselves are not affected | bios.c:cd_irq, cd_int |
 | Exception event F0000010h | BRK / bad syscall / overflow | partial (BRK 1000h, SYS(04h+) 4000h, unresolved RI/IBE 1000h; no overflow or address-error exceptions) | cpu.c:do_syscall, do_break, raise_exc |
 | EvCB/TCB arrays in kernel RAM (table of tables at 100h) | games can read TCBs directly | implemented (PCB, TCB and EvCB copied to kernel RAM on every change; writes by the game are not read back; no ExCB) | bios.c:ev_store, tcb_store |
 | Interrupt chain (4 priorities) with verifier/handler pairs | SysEnqIntRP structures | implemented | bios.c:bios_irq |
