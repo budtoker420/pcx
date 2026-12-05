@@ -679,8 +679,8 @@ static void interp_call(CPU *c, uint32_t pc) { interp_run(c, pc, c->r[31]); }
 /* Instruction fetch from the scratchpad (a data cache) or the I/O ports is a
  * bus error (IBE). The ps1-tests results recorded on a console (cpu/code-in-io)
  * show two exceptions: code in the DMA registers (1F801080h-1F8010FFh) and
- * in the SPU registers (1F801C00h-1F801FFFh) runs. One compare per
- * instruction on the fast path. */
+ * in the SPU registers (1F801C00h-1F801FFFh) runs. Checked when the
+ * interpreter jumps (see interp_run). */
 #define FETCH_IBE(pc) ((((pc) & 0x1FFFFFFFu) - 0x1F800000u) < 0x4000u && fetch_faults(pc))
 static int fetch_faults(uint32_t pc) {
     uint32_t p = pc & 0x1FFFFFFFu;
@@ -703,23 +703,22 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
         if (!g_entry_is_jump) note_discovered(pc);
     }
     g_entry_is_jump = 0;
+    goto fetch_check;
     for (;;) {
         if (c->cyc >= c->evt) { g_event_pc = pc; ld_flush(c); run_events(c); }
         g_interp_insns++;
         uint32_t tgt = 0, t2 = 0;
-        int k = FETCH_IBE(pc) ? fetch_error(c, pc, &tgt) : step(c, pc, mem_r32(pc), &tgt);
+        int k = step(c, pc, mem_r32(pc), &tgt);
         if (k == K_NONE) { pc += 4; continue; }
         if (k != K_EXC) {
             g_in_delay = 1;   /* delay slot */
-            if ((FETCH_IBE(pc + 4) ? fetch_error(c, pc + 4, &t2) : step(c, pc + 4, mem_r32(pc + 4), &t2)) == K_EXC) {
-                k = K_EXC; tgt = t2;
-            }
+            if (step(c, pc + 4, mem_r32(pc + 4), &t2) == K_EXC) { k = K_EXC; tgt = t2; }
             g_in_delay = 0;
         }
         if (k == K_EXC) {   /* continue where the exception handler returned to */
             pc = tgt;
             if (pc == ret && c->r[29] >= sp0) { ld_flush(c); return; }
-            continue;
+            goto fetch_check;
         }
         trace_xfer(k == K_CALL ? 'c' : (k == K_JR ? 'r' : 'j'), pc, tgt);
         uint32_t tp = tgt & 0x1FFFFFFF;
@@ -745,6 +744,15 @@ static void interp_run(CPU *c, uint32_t pc, uint32_t ret) {
             else pc = tgt;   /* a load in the delay slot stays pending for the target */
         } else {
             pc = tgt;
+        }
+    fetch_check:
+        /* only where pc jumps: straight-line code cannot run from RAM into
+         * the scratchpad or I/O, so the sequential path has no check */
+        while (FETCH_IBE(pc)) {
+            uint32_t et;
+            fetch_error(c, pc, &et);
+            pc = et;
+            if (pc == ret && c->r[29] >= sp0) { ld_flush(c); return; }
         }
     }
 }
