@@ -574,7 +574,7 @@ bit is reported in GPUSTAT bit 10.
 | Expansion 1 1F000000h | | implemented (reads FFh, no ROM header) | mem.c:io_read_ |
 | Expansion 2 1F802000h (DUART, POST 1F802041h) | | partial (writes ignored, reads FFh: nothing connected) | mem.c:io_read_ |
 | Expansion 3 1FA00000h | | partial (reads 0) | mem.c:io_read_ |
-| 8/16-bit stores to 32-bit I/O registers | the CPU puts its whole 32-bit register on the bus | partial (mem.c writes the whole value for a store to a DMA register's own address, but cpu.c/recomp.h pass only the low 8/16 bits, so the upper bits read 0. Other devices keep their own handling) | mem.c:io_write |
+| 8/16-bit stores to 32-bit I/O registers | the CPU puts its whole 32-bit register on the bus | implemented (SB/SH pass the whole register to io_write; a store to a DMA register's own address writes the whole value. Other devices keep their own handling of narrow writes) | recomp.h:mem_w8/mem_w16, mem.c:io_write |
 | 16/32-bit access to the CD-ROM ports | byte accesses to the same port, low byte first | implemented | mem.c:io_read_, io_write |
 | Open bus (upper halves of 16-bit registers read as 32 bits, BIOS ROM, expansion 3) | | missing (read 0) | mem.c:io_read_ |
 | Unaligned access / bus error exceptions | | partial (bus error on instruction fetch from the scratchpad and I/O ports, see 1; no address-error or data bus-error exceptions) | cpu.c:interp_run |

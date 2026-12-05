@@ -308,7 +308,7 @@ void sio_write(uint32_t r, uint32_t v, int size) {
     LOGN(4, "  SIO wr %02X = %04X  cyc=%llu", r, v, (unsigned long long)g_cpu.cyc);
     switch (r) {
     case 0x40: transfer((uint8_t)v); break;
-    case 0x48: mode = (uint16_t)v; break;
+    case 0x48: mode = (uint16_t)(v & 0x13F); break;   /* bits 6-7 and 9-15 read 0 */
     case 0x4A: {
         uint16_t old = ctrl;
         ctrl = (uint16_t)v;

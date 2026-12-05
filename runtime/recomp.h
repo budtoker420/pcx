@@ -116,16 +116,21 @@ static FORCEINLINE void mem_w32(uint32_t a, uint32_t v) {
     if ((p & 0xFFFFFC00) == 0x1F800000) { memcpy(g_scratch + (p & 0x3FC), &v, 4); return; }
     io_write(p, v, 4);
 }
-static FORCEINLINE void mem_w16(uint32_t a, uint16_t v) {
+/* SH/SB take the CPU's whole 32-bit register. RAM and the scratchpad keep
+ * the low 16/8 bits. io_write gets the whole value: on the console the CPU
+ * puts the full register on the bus, so a 32-bit I/O register can store all
+ * of it. Each device decides what a narrow store keeps. */
+static FORCEINLINE void mem_w16(uint32_t a, uint32_t v) {
     uint32_t p = a & 0x1FFFFFFF;
-    if (p < 0x800000) { if (!g_cache_isolated) { memcpy(g_ram + (p & 0x1FFFFE), &v, 2); WATCH(p & 0x1FFFFC); } return; }
-    if ((p & 0xFFFFFC00) == 0x1F800000) { memcpy(g_scratch + (p & 0x3FE), &v, 2); return; }
+    uint16_t h = (uint16_t)v;
+    if (p < 0x800000) { if (!g_cache_isolated) { memcpy(g_ram + (p & 0x1FFFFE), &h, 2); WATCH(p & 0x1FFFFC); } return; }
+    if ((p & 0xFFFFFC00) == 0x1F800000) { memcpy(g_scratch + (p & 0x3FE), &h, 2); return; }
     io_write(p, v, 2);
 }
-static FORCEINLINE void mem_w8(uint32_t a, uint8_t v) {
+static FORCEINLINE void mem_w8(uint32_t a, uint32_t v) {
     uint32_t p = a & 0x1FFFFFFF;
-    if (p < 0x800000) { if (!g_cache_isolated) { g_ram[p & 0x1FFFFF] = v; WATCH(p & 0x1FFFFC); } return; }
-    if ((p & 0xFFFFFC00) == 0x1F800000) { g_scratch[p & 0x3FF] = v; return; }
+    if (p < 0x800000) { if (!g_cache_isolated) { g_ram[p & 0x1FFFFF] = (uint8_t)v; WATCH(p & 0x1FFFFC); } return; }
+    if ((p & 0xFFFFFC00) == 0x1F800000) { g_scratch[p & 0x3FF] = (uint8_t)v; return; }
     io_write(p, v, 1);
 }
 

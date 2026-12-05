@@ -656,8 +656,8 @@ static int exec_one(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt) {
     case 0x24: { uint32_t v = mem_r8(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
     case 0x25: { uint32_t v = mem_r16(c->r[RS] + SIMM); LDSET(RT, v); } return K_NONE;
     case 0x26: LDSET(RT, op_lwr(LDBASE(RT), c->r[RS] + SIMM)); return K_NONE;
-    case 0x28: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFF); mem_w8(c->r[RS] + SIMM, (uint8_t)c->r[RT]); return K_NONE;
-    case 0x29: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFFFF); mem_w16(c->r[RS] + SIMM, (uint16_t)c->r[RT]); return K_NONE;
+    case 0x28: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFF); mem_w8(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
+    case 0x29: WSTORE(c->r[RS] + SIMM, c->r[RT] & 0xFFFF); mem_w16(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
     case 0x2A: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swl(c->r[RT], c->r[RS] + SIMM); return K_NONE;
     case 0x2B: WSTORE(c->r[RS] + SIMM, c->r[RT]); mem_w32(c->r[RS] + SIMM, c->r[RT]); return K_NONE;
     case 0x2E: WSTORE(c->r[RS] + SIMM, c->r[RT]); op_swr(c->r[RT], c->r[RS] + SIMM); return K_NONE;

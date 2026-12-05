@@ -409,9 +409,8 @@ void io_write(uint32_t p, uint32_t v, int size) {
             if (size < 4 && (r & 3)) {
                 /* An 8- or 16-bit store to the register's own address writes
                  * the whole register: the CPU puts its full 32-bit register
-                 * on the bus (the value given here; today the CPU passes only
-                 * the low 8/16 bits). One to a higher byte is merged into the
-                 * register. For DICR, the old flag bits (write 1 to
+                 * on the bus (mem_w8/mem_w16 pass it here). One to a higher
+                 * byte is merged into the register. For DICR, the old flag bits (write 1 to
                  * acknowledge) must not be written back. */
                 uint32_t sh = (r & 3) * 8, m = (size == 1 ? 0xFFu : 0xFFFFu) << sh;
                 uint32_t cur = dma_read(r & ~3u);
