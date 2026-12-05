@@ -673,9 +673,9 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
     (`[timing] cop`, see 3 and 12). Translated code has no such waits.
 25. ~~**(E) MDEC integer colour conversion and status bits 16-18/30.**~~ Done.
 
-Lower priority: SIO1 link cable; mouse, GunCon and multitap; the BIOS CD
-functions A(A4h)-A(A6h) and A(78h)-A(81h) (rarely used by retail games, which
-program the drive themselves; the `cdrom:` file functions are done); code
+Lower priority: SIO1 link cable; mouse, GunCon and multitap; the BIOS device functions A(5Ch)-A(6Fh), CD interrupt
+sub-functions A(90h)-A(93h) and A(96h)-A(99h) (the BIOS CD functions
+A(78h)-A(81h) and A(A4h)-A(A6h) are done); code
 patches that games write into BIOS functions (psx-spx "BIOS Patches") land in
 unused kernel RAM and have no effect; CPU overflow, address-error and data bus-error exceptions; COP0
 breakpoints; expansion port devices.
