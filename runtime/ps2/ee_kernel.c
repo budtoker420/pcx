@@ -1,0 +1,475 @@
+/* Minimal EE kernel, high-level emulated: ELF loading, threads, semaphores
+ * and the handful of other syscalls that test programs make. There is no BIOS.
+ * Syscall numbers are the ones in the public ps2sdk headers/stubs. */
+#include <stdlib.h>
+#include <string.h>
+#include "ee.h"
+
+#define MAX_THREADS 256
+#define MAX_SEMAS 256
+
+enum { TS_RUN = 1, TS_READY = 2, TS_WAIT = 4, TS_SUSPEND = 8, TS_DORMANT = 0x10 };
+enum { WT_NONE = 0, WT_SLEEP = 1, WT_SEMA = 2 };
+
+typedef struct Thread {
+    int used, status, wait_type, wait_id;
+    uint32_t func, stack, stack_size, gp, attr, option;
+    int init_prio, prio, wakeups;
+    int64_t seq;
+    /* saved context */
+    Reg128 r[32], hi, lo;
+    uint64_t sa;
+    uint32_t pc, npc, fpr[32], acc, fcr31;
+} Thread;
+typedef struct Sema {
+    int used, count, max_count, init_count, attr;
+    uint32_t option;
+    int waiters[MAX_THREADS], nwait;
+} Sema;
+
+static Thread g_th[MAX_THREADS];
+static Sema g_sema[MAX_SEMAS];
+static int g_cur;               /* index of the running thread */
+static int64_t g_seq;
+static int g_ended, g_exit_code;
+static uint32_t g_heap_start, g_heap_end, g_stack_base;
+static uint32_t g_root_stub;    /* address of the ExitThread stub (thread return address) */
+static uint32_t g_main_gp;
+static int g_dispatch_off;
+
+#define STUB_ADDR 0x80001000u
+
+int ee_kernel_ended(void) { return g_ended; }
+void ee_kernel_exit(int code) { g_ended = 1; g_exit_code = code; g_ee.halted = 1; }
+int ee_kernel_tick(void) { return g_ended; }
+
+/* ----------------------------------------------------------------- ELF */
+uint32_t ee_kernel_load_elf(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { LOG("ee: cannot open %s", path); return 0; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 52 || size > (64 << 20)) { fclose(f); LOG("ee: bad ELF size"); return 0; }
+    uint8_t *d = malloc((size_t)size);
+    if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) { fclose(f); free(d); return 0; }
+    fclose(f);
+    uint32_t entry = 0;
+    uint16_t machine, phnum, phentsize;
+    uint32_t phoff;
+    memcpy(&machine, d + 18, 2); memcpy(&entry, d + 24, 4); memcpy(&phoff, d + 28, 4);
+    memcpy(&phentsize, d + 42, 2); memcpy(&phnum, d + 44, 2);
+    if (memcmp(d, "\x7F" "ELF", 4) || d[4] != 1 || d[5] != 1 || machine != 8) {
+        LOG("ee: not a 32-bit little-endian MIPS ELF"); free(d); return 0;
+    }
+    g_heap_start = 0;
+    for (int i = 0; i < phnum; i++) {
+        uint8_t *ph = d + phoff + (size_t)i * phentsize;
+        if (phoff + (size_t)(i + 1) * phentsize > (size_t)size) break;
+        uint32_t type, off, va, filesz, memsz;
+        memcpy(&type, ph, 4); memcpy(&off, ph + 4, 4); memcpy(&va, ph + 8, 4);
+        memcpy(&filesz, ph + 16, 4); memcpy(&memsz, ph + 20, 4);
+        if (type != 1) continue;
+        uint8_t *dst = ee_ptr(va, memsz);
+        if (!dst || (uint64_t)off + filesz > (uint64_t)size) { LOG("ee: segment %08X+%X does not fit", va, memsz); continue; }
+        memcpy(dst, d + off, filesz);
+        memset(dst + filesz, 0, memsz - filesz);
+        if (va + memsz > g_heap_start) g_heap_start = va + memsz;
+        LOG("ee: segment %08X, %X bytes (%X in file)", va, memsz, filesz);
+    }
+    free(d);
+    return entry;
+}
+
+/* ------------------------------------------------------------- threads */
+static void ctx_save(Thread *t) {
+    memcpy(t->r, g_ee.r, sizeof t->r); t->hi = g_ee.hi; t->lo = g_ee.lo; t->sa = g_ee.sa;
+    t->pc = g_ee.pc; t->npc = g_ee.npc;
+    memcpy(t->fpr, g_ee.fpr, sizeof t->fpr); t->acc = g_ee.acc; t->fcr31 = g_ee.fcr31;
+}
+static void ctx_load(Thread *t) {
+    memcpy(g_ee.r, t->r, sizeof t->r); g_ee.hi = t->hi; g_ee.lo = t->lo; g_ee.sa = t->sa;
+    g_ee.pc = t->pc; g_ee.npc = t->npc; g_ee.branch_next = 0;
+    memcpy(g_ee.fpr, t->fpr, sizeof t->fpr); g_ee.acc = t->acc; g_ee.fcr31 = t->fcr31;
+}
+static Thread *thread_by_id(int id) {
+    if (id == 0) return &g_th[g_cur];
+    if (id < 0 || id >= MAX_THREADS || !g_th[id].used) return NULL;
+    return &g_th[id];
+}
+static int is_ready(const Thread *t) { return t->used && t->status == TS_READY; }
+static void make_ready(Thread *t) { t->status = TS_READY; t->seq = ++g_seq; }
+
+static int g_in_cb;   /* running a guest callback on behalf of "hardware": no thread switch until it returns */
+
+static void resched(void) {
+    if (g_in_cb) return;
+    if (g_dispatch_off && g_th[g_cur].used && g_th[g_cur].status == TS_RUN) return;
+    int best = -1;
+    for (int i = 1; i < MAX_THREADS; i++) {
+        Thread *t = &g_th[i];
+        if (!(is_ready(t) || (i == g_cur && t->used && t->status == TS_RUN))) continue;
+        if (best < 0 || t->prio < g_th[best].prio || (t->prio == g_th[best].prio && t->seq < g_th[best].seq)) best = i;
+    }
+    if (best < 0) {
+        /* nothing can run and there are no interrupts or alarms to wake anything */
+        if (!g_ended) LOG("ee: every thread is blocked: ending (current thread %d, status %d, wait type %d)", g_cur, g_th[g_cur].status, g_th[g_cur].wait_type);
+        g_ended = 1;
+        g_ee.halted = 1;
+        return;
+    }
+    if (best == g_cur) return;
+    Thread *c = &g_th[g_cur];
+    if (c->used) {
+        ctx_save(c);
+        if (c->status == TS_RUN) c->status = TS_READY;
+    }
+    g_cur = best;
+    g_th[best].status = TS_RUN;
+    ctx_load(&g_th[best]);
+}
+
+static void sema_remove_waiter(Sema *s, int tid) {
+    for (int i = 0; i < s->nwait; i++)
+        if (s->waiters[i] == tid) { memmove(s->waiters + i, s->waiters + i + 1, (size_t)(s->nwait - i - 1) * sizeof(int)); s->nwait--; return; }
+}
+
+static void thread_release_wait(Thread *t, int tid) {
+    if (t->status & TS_WAIT) {
+        if (t->wait_type == WT_SEMA && t->wait_id > 0 && t->wait_id < MAX_SEMAS) sema_remove_waiter(&g_sema[t->wait_id], tid);
+        t->wait_type = WT_NONE; t->wait_id = 0;
+        t->status &= ~TS_WAIT;
+        if (t->status & TS_SUSPEND) return;   /* still suspended */
+        make_ready(t);
+    }
+}
+
+static void ret(uint64_t v) { g_ee.r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
+static void ret_to_thread(Thread *t, uint64_t v) { t->r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
+
+/* Run guest code at addr(a0) to completion, as an interrupt handler would. */
+void ee_call_guest(uint32_t addr, uint32_t a0) {
+    EE saved = g_ee;
+    int in_delay = g_ee.branch_next;
+    (void)in_delay;
+    g_ee.r[4].d[0] = a0;
+    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)((uint32_t)g_ee.r[29].d[0] - 0x400u);
+    g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
+    ee_set_pc(addr);
+    g_in_cb++;
+    for (int i = 0; i < 1000000 && g_ee.pc != STUB_ADDR + 8 && !g_ee.halted && !g_ended; i++) ee_run_slice(1);
+    g_in_cb--;
+    uint64_t cycles = g_ee.cycles;
+    int halted = g_ee.halted;
+    g_ee = saved;
+    g_ee.cycles = cycles;
+    g_ee.halted = halted;
+}
+
+int ee_kernel_signal_sema(int id) {
+    if (id <= 0 || id >= MAX_SEMAS || !g_sema[id].used) return -1;
+    Sema *s = &g_sema[id];
+    if (s->nwait) {
+        int tid = s->waiters[0];
+        memmove(s->waiters, s->waiters + 1, (size_t)(s->nwait - 1) * sizeof(int));
+        s->nwait--;
+        Thread *t = &g_th[tid];
+        t->wait_type = WT_NONE; t->wait_id = 0; t->status &= ~TS_WAIT;
+        ret_to_thread(t, id);
+        if (!(t->status & TS_SUSPEND)) make_ready(t);
+    } else if (s->count >= s->max_count) return -1;
+    else s->count++;
+    return id;
+}
+
+/* ---------------------------------------------------------- syscalls */
+static int sema_new(void) { for (int i = 1; i < MAX_SEMAS; i++) if (!g_sema[i].used) return i; return -1; }
+
+int ee_syscall(void) {
+    int n = (int)(int32_t)g_ee.r[3].d[0];
+    int neg = n < 0;
+    if (neg) n = -n;
+    uint32_t a0 = (uint32_t)g_ee.r[4].d[0], a1 = (uint32_t)g_ee.r[5].d[0], a2 = (uint32_t)g_ee.r[6].d[0], a3 = (uint32_t)g_ee.r[7].d[0];
+    uint32_t t0 = (uint32_t)g_ee.r[8].d[0];
+    (void)neg; (void)a3;
+    Thread *cur = &g_th[g_cur];
+    static uint8_t warned[256];
+    LOGN(2, "ee: syscall %#x (%X %X %X) in thread %d, ra %08X", n, a0, a1, a2, g_cur, (uint32_t)g_ee.r[31].d[0]);
+
+    switch (n) {
+    case 0x04: LOG("ee: Exit(%d)", (int)a0); ee_kernel_exit((int)a0); return 1;
+    case 0x3C: {   /* SetupThread(gp, stack, stack_size, args, root) */
+        g_main_gp = a0;
+        if (!cur->used) {
+            memset(cur, 0, sizeof *cur);
+            g_cur = 1;
+            cur = &g_th[1];
+            cur->used = 1; cur->status = TS_RUN; cur->prio = cur->init_prio = 0;
+            g_th[0].used = 0;
+        }
+        uint32_t stack = a1, size = a2;
+        if (stack == 0xFFFFFFFFu) { stack = 0x02000000u - 0x20000u; size = 0x1F000u; }   /* default: top of RAM */
+        g_stack_base = stack;
+        cur->gp = a0; cur->stack = stack; cur->stack_size = size;
+        ret(stack + size - 0x10);
+        (void)t0; (void)a3;
+        return 1;
+    }
+    case 0x3D:     /* SetupHeap(heap_start, heap_size) */
+        g_heap_start = a0 ? a0 : g_heap_start;
+        g_heap_end = (a1 == 0xFFFFFFFFu) ? g_stack_base : a0 + a1;
+        ret(g_heap_start);
+        return 1;
+    case 0x3E: ret(g_heap_end); return 1;   /* EndOfHeap */
+    case 0x64: ret(0); return 1;            /* FlushCache */
+    case 0x20: {   /* CreateThread(ee_thread_t *) */
+        int id = -1;
+        for (int i = 2; i < MAX_THREADS; i++) if (!g_th[i].used) { id = i; break; }
+        if (id < 0) { ret(-1); return 1; }
+        Thread *t = &g_th[id];
+        memset(t, 0, sizeof *t);
+        t->used = 1; t->status = TS_DORMANT;
+        t->func = (uint32_t)ee_rd(a0 + 4, 4); t->stack = (uint32_t)ee_rd(a0 + 8, 4);
+        t->stack_size = (uint32_t)ee_rd(a0 + 12, 4); t->gp = (uint32_t)ee_rd(a0 + 16, 4);
+        t->init_prio = t->prio = (int)(int32_t)ee_rd(a0 + 20, 4);
+        t->attr = (uint32_t)ee_rd(a0 + 28, 4); t->option = (uint32_t)ee_rd(a0 + 32, 4);
+        LOG("ee: CreateThread -> %d (func %08X stack %08X+%X prio %d)", id, t->func, t->stack, t->stack_size, t->init_prio);
+        ret(id);
+        return 1;
+    }
+    case 0x21: {   /* DeleteThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || t == cur || a0 == 0 || t->status != TS_DORMANT) { ret(-1); return 1; }
+        t->used = 0;
+        ret((int)a0);
+        return 1;
+    }
+    case 0x22: {   /* StartThread(id, arg) */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || a0 == 0 || t->status != TS_DORMANT) { ret(-1); return 1; }
+        memset(t->r, 0, sizeof t->r);
+        t->hi = t->lo = (Reg128){ 0 };
+        t->r[4].d[0] = a1;
+        t->r[29].d[0] = (uint64_t)(int64_t)(int32_t)(t->stack + t->stack_size - 0x10);
+        t->r[28].d[0] = (uint64_t)(int64_t)(int32_t)(t->gp ? t->gp : g_main_gp);
+        t->r[31].d[0] = (uint64_t)(int64_t)(int32_t)STUB_ADDR;
+        t->pc = t->func; t->npc = t->func + 4;
+        t->prio = t->init_prio; t->wakeups = 0;
+        t->fcr31 = 0x01000001u;
+        make_ready(t);
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x23: case 0x24: {   /* ExitThread, ExitDeleteThread */
+        cur->status = TS_DORMANT;
+        cur->prio = cur->init_prio;
+        if (n == 0x24) cur->used = 0;
+        ret(0);
+        if (!cur->used) { /* its context is gone; make resched not save it */ }
+        {
+            int old = g_cur;
+            resched();
+            if (g_cur == old && g_ended) return 1;
+        }
+        return 1;
+    }
+    case 0x25: case 0x26: {   /* TerminateThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || a0 == 0 || t == cur) { ret(-1); return 1; }
+        thread_release_wait(t, (int)a0);
+        t->status = TS_DORMANT; t->prio = t->init_prio; t->wakeups = 0;
+        ret((int)a0);
+        return 1;
+    }
+    case 0x27: g_dispatch_off = 1; ret(0); return 1;
+    case 0x28: g_dispatch_off = 0; ret(0); resched(); return 1;
+    case 0x29: case 0x2A: {   /* ChangeThreadPriority(id, prio) */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || t->status == TS_DORMANT || (int32_t)a1 < 0 || (int32_t)a1 > 127) { ret(-1); return 1; }
+        int old = t->prio;
+        t->prio = (int)a1;
+        if (t->status == TS_READY) t->seq = ++g_seq;
+        ret(old);
+        resched();
+        return 1;
+    }
+    case 0x2B: case 0x2C: {   /* RotateThreadReadyQueue(prio) */
+        for (int i = 1; i < MAX_THREADS; i++) {
+            Thread *t = &g_th[i];
+            if (t->used && t->prio == (int)a0 && (t->status == TS_READY || t->status == TS_RUN)) { t->seq = ++g_seq; }
+        }
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x2D: case 0x2E: {   /* ReleaseWaitThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || a0 == 0 || t == cur || !(t->status & TS_WAIT)) { ret(-1); return 1; }
+        thread_release_wait(t, (int)a0);
+        ret_to_thread(t, -1);
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x2F: ret(g_cur); return 1;   /* GetThreadId */
+    case 0x30: case 0x31: {            /* ReferThreadStatus(id, ee_thread_status_t *) */
+        Thread *t = thread_by_id((int)a0);
+        if (!t) { ret(-1); return 1; }
+        int st = t->status;
+        if (a1) {
+            ee_wr(a1 + 0, 4, (uint32_t)st); ee_wr(a1 + 4, 4, t->func); ee_wr(a1 + 8, 4, t->stack);
+            ee_wr(a1 + 12, 4, t->stack_size); ee_wr(a1 + 16, 4, t->gp);
+            ee_wr(a1 + 20, 4, (uint32_t)t->init_prio); ee_wr(a1 + 24, 4, (uint32_t)t->prio);
+            ee_wr(a1 + 28, 4, t->attr); ee_wr(a1 + 32, 4, t->option);
+            ee_wr(a1 + 36, 4, (uint32_t)t->wait_type); ee_wr(a1 + 40, 4, (uint32_t)t->wait_id);
+            ee_wr(a1 + 44, 4, (uint32_t)t->wakeups);
+        }
+        ret(st);
+        return 1;
+    }
+    case 0x32: {   /* SleepThread */
+        if (cur->wakeups > 0) { cur->wakeups--; ret(0); return 1; }
+        cur->status = TS_WAIT; cur->wait_type = WT_SLEEP; cur->wait_id = 0;
+        ret(0);
+        resched();
+        return 1;
+    }
+    case 0x33: case 0x34: {   /* WakeupThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || t == cur) { ret(-1); return 1; }
+        if (t->status == TS_DORMANT) { ret(-1); return 1; }
+        if ((t->status & TS_WAIT) && t->wait_type == WT_SLEEP) { thread_release_wait(t, (int)a0); ret_to_thread(t, 0); }
+        else t->wakeups++;
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x35: case 0x36: {   /* CancelWakeupThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t) { ret(-1); return 1; }
+        int w = t->wakeups; t->wakeups = 0;
+        ret(w);
+        return 1;
+    }
+    case 0x37: case 0x38: {   /* SuspendThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || t == cur || t->status == TS_DORMANT || (t->status & TS_SUSPEND)) { ret(-1); return 1; }
+        t->status |= TS_SUSPEND;
+        t->status &= ~TS_READY;
+        ret((int)a0);
+        return 1;
+    }
+    case 0x39: case 0x3A: {   /* ResumeThread */
+        Thread *t = thread_by_id((int)a0);
+        if (!t || t == cur || !(t->status & TS_SUSPEND)) { ret(-1); return 1; }
+        t->status &= ~TS_SUSPEND;
+        if (!(t->status & TS_WAIT)) make_ready(t);
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x40: {   /* CreateSema(ee_sema_t *): count, max_count, init_count, wait_threads, attr, option */
+        int id = sema_new();
+        if (id < 0) { ret(-1); return 1; }
+        Sema *s = &g_sema[id];
+        memset(s, 0, sizeof *s);
+        s->used = 1;
+        s->max_count = (int)(int32_t)ee_rd(a0 + 4, 4);
+        s->init_count = (int)(int32_t)ee_rd(a0 + 8, 4);
+        s->attr = (int)ee_rd(a0 + 16, 4); s->option = (uint32_t)ee_rd(a0 + 20, 4);
+        s->count = s->init_count;
+        ret(id);
+        return 1;
+    }
+    case 0x41: {   /* DeleteSema */
+        if ((int)a0 <= 0 || (int)a0 >= MAX_SEMAS || !g_sema[a0].used) { ret(-1); return 1; }
+        Sema *s = &g_sema[a0];
+        for (int i = 0; i < s->nwait; i++) {
+            Thread *t = &g_th[s->waiters[i]];
+            t->wait_type = WT_NONE; t->status &= ~TS_WAIT;
+            ret_to_thread(t, -1);
+            if (!(t->status & TS_SUSPEND)) make_ready(t);
+        }
+        s->used = 0;
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x42: case 0x43: {   /* SignalSema */
+        int r = ee_kernel_signal_sema((int)a0);
+        ret(r);
+        if (r >= 0) resched();
+        return 1;
+    }
+    case 0x44: {   /* WaitSema */
+        if ((int)a0 <= 0 || (int)a0 >= MAX_SEMAS || !g_sema[a0].used) { ret(-1); return 1; }
+        Sema *s = &g_sema[a0];
+        if (s->count > 0) { s->count--; ret((int)a0); return 1; }
+        cur->status = TS_WAIT; cur->wait_type = WT_SEMA; cur->wait_id = (int)a0;
+        s->waiters[s->nwait++] = g_cur;
+        ret((int)a0);
+        resched();
+        return 1;
+    }
+    case 0x45: case 0x46: {   /* PollSema */
+        if ((int)a0 <= 0 || (int)a0 >= MAX_SEMAS || !g_sema[a0].used) { ret(-1); return 1; }
+        Sema *s = &g_sema[a0];
+        if (s->count > 0) { s->count--; ret((int)a0); } else ret(-1);
+        return 1;
+    }
+    case 0x47: case 0x48: {   /* ReferSemaStatus */
+        if ((int)a0 <= 0 || (int)a0 >= MAX_SEMAS || !g_sema[a0].used) { ret(-1); return 1; }
+        Sema *s = &g_sema[a0];
+        if (a1) {
+            ee_wr(a1, 4, (uint32_t)s->count); ee_wr(a1 + 4, 4, (uint32_t)s->max_count);
+            ee_wr(a1 + 8, 4, (uint32_t)s->init_count); ee_wr(a1 + 12, 4, (uint32_t)s->nwait);
+            ee_wr(a1 + 16, 4, (uint32_t)s->attr); ee_wr(a1 + 20, 4, s->option);
+        }
+        ret((int)a0);
+        return 1;
+    }
+    case 0x70: ret(0); return 1;   /* GsGetIMR */
+    case 0x71: ret(0); return 1;   /* GsPutIMR */
+    case 0x73: ret(0); return 1;   /* SetVSyncFlag */
+    case 0x74: ret(0); return 1;   /* SetSyscall */
+    case 0x75: {   /* console output of a string (a0 = pointer) */
+        for (uint32_t p = a0, i = 0; i < 4096; i++, p++) { int c = (int)ee_rd(p, 1); if (!c) break; ee_tty_putc(c); }
+        ret(0);
+        return 1;
+    }
+    case 0x76: ret(0); return 1;   /* SifDmaStat: transfers complete at once */
+    case 0x77: { uint32_t r = ee_sif_set_dma(a0, (int)a1); ret((int)r); resched(); return 1; }
+    case 0x78: ret(0); return 1;   /* SifSetDChain */
+    case 0x79: ee_sif_reg_wr((int)a0 | 0x10000, a1); ret(0); return 1;   /* SifSetReg */
+    case 0x7A: ret((int)ee_sif_reg_rd((int)a0 | 0x10000)); return 1;     /* SifGetReg */
+    case 0x7E: ret(0); return 1;   /* MachineType */
+    case 0x7F: ret(32 << 20); return 1;   /* GetMemorySize */
+    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x10: case 0x11:
+    case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
+    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+        if (!warned[n]) { warned[n] = 1; LOG("ee: syscall %#x (interrupt/alarm setup) ignored", n); }
+        ret(0);
+        return 1;
+    default:
+        if (n < 256 && !warned[n]) { warned[n] = 1; LOG("ee: unimplemented syscall %d (%#x) at %08X", n, n, g_ee.pc - 4); }
+        ret(0);
+        return 1;
+    }
+}
+
+void ee_kernel_init(void) {
+    memset(g_th, 0, sizeof g_th);
+    memset(g_sema, 0, sizeof g_sema);
+    g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0;
+    g_heap_end = 0; g_stack_base = 0x01F00000u;
+    /* ExitThread stub that thread entry functions return into: li v1,35; syscall */
+    ee_wr(STUB_ADDR, 4, 0x24030023u);
+    ee_wr(STUB_ADDR + 4, 4, 0x0000000Cu);
+    g_root_stub = STUB_ADDR;
+    /* the program's own main thread exists from the start */
+    Thread *m = &g_th[1];
+    m->used = 1; m->status = TS_RUN; m->prio = m->init_prio = 0;
+    g_cur = 1;
+    ee_sif_init();
+}

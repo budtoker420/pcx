@@ -544,9 +544,11 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+static const char *g_tty_arg;   /* --tty <file>: text output of the program */
 /* the console that runs a platform's games (GameInfo.platform) */
 int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n);   /* library.c */
 
+const char *host_tty_path(void) { return g_tty_arg; }
 static const Core *core_for_platform(int platform) {
     switch (platform) {
     case PLATFORM_PS1: return &ps1_core;
@@ -571,6 +573,7 @@ int main(int argc, char **argv) {
     load_settings();
     for (int c = 0; c < N_CORES; c++) if (g_cores[c]->settings) g_cores[c]->settings();
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--tty") && i + 1 < argc) g_tty_arg = argv[i + 1];   /* a core still consumes it */
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) g_exit_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_level = atoi(argv[++i]);
@@ -591,9 +594,8 @@ int main(int argc, char **argv) {
      * or the picker. A bare PS-X EXE runs with an empty drive. */
     char disc_path[MAX_PATH];
     disc_path[0] = 0;
-    if (disc_arg)
-        for (int c = 0; c < N_CORES && !g_core; c++)
-            if (g_cores[c]->open_file && g_cores[c]->open_file(disc_arg)) g_core = g_cores[c];
+    for (int c = 0; c < N_CORES && !g_core; c++)   /* "" when there is no file: only options such as --ps2-elf can take it */
+        if (g_cores[c]->open_file && g_cores[c]->open_file(disc_arg ? disc_arg : "")) g_core = g_cores[c];
     if (!g_core) {
         if (!library_choose(disc_arg, game_arg, disc_path, sizeof disc_path)) return 0;
         g_core = core_for_platform(g_game->platform);
