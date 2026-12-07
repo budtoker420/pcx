@@ -138,6 +138,26 @@ better without it):
 | `cop` | `1` (the default): GTE commands take their documented time (5-44 cycles), multiplies 6-13 cycles and divides 36, and the CPU waits when it reads a result (MFC2, CFC2, SWC2, MFHI, MFLO) or starts a GTE command before then. Results are the same either way. `0`: every operation finishes at once. `PSX_TIMING_COP=0` or `1` overrides it for one run. |
 | `cpu` | `1` (the default): the CPU's 4 KB instruction cache is modelled (256 lines of 4 words); a fetch that misses refills the line from RAM, 4 cycles for the first word and 3 for each further one (see `memtime.c`). `0`: cached code never misses. Every instruction costs one cycle either way. `PSX_TIMING_CPU=0` or `1` overrides it for one run. |
 
+## PlayStation 2 progress
+
+PlayStation 2 support is being built in rounds, BIOS-free like the
+PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
+details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs are listed
+but don't run yet.
+
+| Round | Part | Status |
+|---|---|---|
+| R0-R1 | Host/core split; PS2 discs found and identified | done |
+| R2 | Emotion Engine CPU (integer, 128-bit MMI, FPU) and a small built-in kernel | done |
+| R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
+| R4 | Vector units (VU0/VU1) and VIF | next |
+| R5 | I/O processor, disc drive, the game's own IOP modules | planned: Jak and Daxter boot logos |
+| R6-R8 | Controllers, memory cards, sound, video decoding | planned |
+| R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
+
+ps2autotests (real-console results): 39 of 55 programs match; most of the rest
+test the vector units (round R4).
+
 ## Profiles (optional)
 
 `profiles/<id>/profile.ini` can describe a release: title, release text, whether
@@ -186,12 +206,12 @@ Games run without one. Profiles are not kept in git: write your own in
 - `--ps2-elf <file.elf>` (PlayStation 2, work in progress) runs a 32-bit MIPS
   homebrew test program on the Emotion Engine interpreter with a small
   high-level kernel, headless-friendly (`--fast --frames N`); its printf output
-  goes to `--tty`. There is no graphics output yet. `python -I
+  goes to `--tty`; the picture comes from the GS software renderer. `python -I
   tools\ps2tests.py <ps2autotests folder> <scratch folder>` runs the
   ps2autotests programs (ISC, not included) and compares them with their
   recorded real-console output; see [docs/ps2-hardware.md](docs/ps2-hardware.md).
-  	ools\ps2test\ holds small homebrew test programs (a Gouraud triangle by DMA and by the GIF
-  FIFO, a GS-register printout) and uild.ps1 to build them with the open-source ps2dev
+  `tools\ps2test\` holds small homebrew test programs (a Gouraud triangle by DMA and by the GIF
+  FIFO, a GS-register printout) and `build.ps1` to build them with the open-source ps2dev
   toolchain; the ELFs are not committed.
 - `python -I tools\ps1tests.py <suite folder> <scratch folder> [--cd <disc>]`
   runs the ps1-tests suite (MIT, not included) and compares it with the
