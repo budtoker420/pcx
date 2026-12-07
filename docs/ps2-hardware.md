@@ -120,3 +120,25 @@ FILEIO server. Until the IOP exists (R5), `ee_sif.c` plays the server for
 the way the IOP's replies would (marks the request packet free, runs the
 client's end function, signals its semaphore). Everything else it is asked
 returns 0 and is logged.
+## GS local memory and drawing (`gs_mem.c`, `gs_draw.c`)
+
+The GS software rasteriser is the reference renderer. `tools/gs_selftest.c`
+(built by hand, not part of pcx.exe) round-trips every pixel format through
+host and local transfers and draws a test scene into local memory; the output
+was inspected by eye, there are no recorded real-console GS images yet. `gs_read_pixel(psm, bp, bw, x, y)`
+takes `bp` in 64-word blocks (a frame buffer pointer FBP counts 32 blocks).
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Local memory, pages/blocks/columns for CT32, CT24, CT16, CT16S, T8, T4, T8H, T4HL, T4HH, Z32, Z24, Z16, Z16S | implemented | page and block orders and column layouts from public tables; the Z16S block order and the CLUT entry order for 16-bit CLUTs are the least certain |
+| BITBLTBUF, TRXPOS, TRXREG, TRXDIR; host-to-local, local-to-host, local-to-local | implemented | host transfers always run left-to-right, top-to-bottom; the direction flags (DIR) order local copies only. 24-bit pixels are packed 3 bytes, 4-bit low nibble first. CT24 writes keep the upper byte |
+| PRIM, PRMODE, PRMODECONT, RGBAQ, ST, UV, XYZF2/XYZ2/XYZF3/XYZ3 (kick and no-kick), FOG, FOGCOL | implemented | PRMODECONT starts at 1 (PRIM attributes). Writing PRIM clears the vertex queue |
+| Points, lines, line strips, triangles, strips, fans, sprites; flat and Gouraud | implemented | pixel centres at +0.5, top-left fill rule, 12.4 coordinates, XYOFFSET, scissor. Gouraud and Z are interpolated in floating point and truncated, so values can differ from hardware in the last bit. Lines are a simple DDA along the major axis; AA1 (anti-aliasing) is ignored |
+| TEX0/TEX2/TEX1/CLAMP/MIPTBP/TEXA/TEXCLUT, TEXFLUSH | implemented | nearest and bilinear (weights in 1/16), ST with Q and UV, repeat/clamp/region clamp/region repeat, CLUT CSM1 and CSM2, CPSM, CSA, CLD load conditions (loaded when TEX0/TEX2 is written), TCC, modulate/decal/highlight/highlight2 |
+| Mipmapping | partial | LOD from Q, L, K (or fixed K), levels 1-6 from MIPTBP, all six MMIN filters; the level choice truncates LOD, MTBA is ignored |
+| Fog | partial | (F*C + (256-F)*FOGCOL) >> 8 per pixel with F interpolated |
+| TEST: alpha test (all modes, all AFAIL), destination alpha test, depth test | implemented | ZTE=0 is treated as always-pass |
+| ALPHA, PABE, COLCLAMP, FBA, FBMSK, ZBUF ZMSK, DTHE/DIMX | implemented | (A-B)*C >> 7 + D with 0x80 = 1.0; dither only for 16-bit frames |
+| SCANMSK | partial | MSK 2 skips even lines, MSK 3 odd lines |
+| SIGNAL, FINISH, LABEL | forwarded | `gs_priv_event` |
+| Reading the Z buffer as a texture or copying between formats | partial | raw stored bits are copied; no conversion |

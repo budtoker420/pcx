@@ -169,3 +169,15 @@ No code was found that looks transcribed from SDK source. The algorithms
 (GTE divide table, ADPCM filters, reverb, dither table, MDEC zigzag, card
 filesystem, event status values) match the formulas and tables published in
 psx-spx.
+
+### PS2 GS local memory and rasteriser (`gs_mem.c`, `gs_draw.c`, `tools/gs_selftest.c`)
+
+- **ps2tek** (psi-rockin), GS section: register layouts and bit fields, pixel
+  storage format codes, TRXDIR/TRXPOS semantics, test, alpha and blend rules.
+  Its page, block and column layouts are drawn as pictures; the block and
+  column orderings in `gs_mem.c` come from the publicly documented tables as
+  known from public PS2 development notes, and are checked only for
+  consistency (every format round-trips and addresses never alias), not
+  against recorded hardware output. No emulator source (GPL or otherwise)
+  was read or copied.
+- **ps2sdk / gsKit headers** (ps2dev): register numbers and PSM values only.
