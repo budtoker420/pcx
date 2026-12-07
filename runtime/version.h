@@ -6,7 +6,7 @@
 #pragma once
 
 #define PCX_VERSION_MAJOR 0
-#define PCX_VERSION_MINOR 6
+#define PCX_VERSION_MINOR 7
 #define PCX_VERSION_PATCH 0
 
 #define PCX_STR2(x) #x
