@@ -12,10 +12,12 @@ static void card_queue(uint32_t spec);
 
 /* Kernel RAM. The event and thread control blocks are kept on the host, and
  * copied to kernel RAM in the documented layout whenever they change, for
- * games that read them; the table of tables at 100h points to them. */
+ * games that read them; the table of tables at 100h points to them and to
+ * the interrupt chains (ExCB). */
 #define KRAM_EVCB 0x0000A000u     /* NEVENTS x 1Ch: class, status, spec, mode, func */
 #define KRAM_TCB  0x0000A400u     /* NTHREADS x C0h: status, -, r0-r31, epc, hi, lo, sr, cause */
 #define KRAM_PCB  0x0000AA00u     /* pointer to the current TCB */
+#define KRAM_EXCB 0x0000AA20u     /* 4 x 8 bytes: the first element of each interrupt priority chain */
 #define KSEG0(a) (0x80000000u | (a))
 
 /* The exception vector at 80000080h: by default four opcodes that jump
@@ -132,7 +134,14 @@ static int wait_event(CPU *c, int i) {
 }
 
 /* ------------------------------------------------------- interrupt chain */
-static uint32_t int_queue[4];
+/* The priority chains of SysEnqIntRP live in kernel RAM, in the ExCB array
+ * that the table of tables at 100h points to (psx-spx "BIOS Memory Map"):
+ * one 8-byte entry per priority whose first word is the chain's first
+ * element. Some libraries add their handlers by linking them into a chain
+ * there themselves instead of calling SysEnqIntRP (Spyro the Dragon's
+ * memory card driver does), so the chains are read from it each time. */
+#define int_head(prio) mem_r32(KRAM_EXCB + (uint32_t)(prio) * 8)
+#define int_set_head(prio, e) mem_w32(KRAM_EXCB + (uint32_t)(prio) * 8, (e))
 static uint32_t hook_addr;
 static int clear_pad = 1, clear_rcnt[4] = { 1, 1, 1, 1 };
 static jmp_buf irq_jb;
@@ -140,14 +149,14 @@ static int in_irq;
 
 static void enq_int(uint32_t prio, uint32_t elem) {
     if (prio > 3) return;
-    mem_w32(elem, int_queue[prio]);
-    int_queue[prio] = elem;
+    mem_w32(elem, int_head(prio));
+    int_set_head(prio, elem);
     LOG("SysEnqIntRP(%d, %08X) handler=%08X verifier=%08X", prio, elem, mem_r32(elem + 4), mem_r32(elem + 8));
 }
 static void deq_int(uint32_t prio, uint32_t elem) {
     if (prio > 3) return;
-    if (int_queue[prio] == elem) { int_queue[prio] = mem_r32(elem); return; }
-    for (uint32_t cur = int_queue[prio]; cur; cur = mem_r32(cur))
+    if (int_head(prio) == elem) { int_set_head(prio, mem_r32(elem)); return; }
+    for (uint32_t cur = int_head(prio); cur; cur = mem_r32(cur))
         if (mem_r32(cur) == elem) { mem_w32(cur, mem_r32(elem)); return; }
 }
 
@@ -167,7 +176,7 @@ void bios_irq(CPU *c) {
             /* the BIOS's own CD handler sits in the priority 0 chain behind
              * the handlers the program added */
             if (prio == 1 && cd_irq_pending()) cd_irq(c);
-            for (uint32_t e = int_queue[prio]; e; e = mem_r32(e)) {
+            for (uint32_t e = int_head(prio); e; e = mem_r32(e)) {
                 uint32_t handler = mem_r32(e + 4), verifier = mem_r32(e + 8);
                 if (!verifier) continue;
                 c->r[29] = EXC_STACK;
@@ -1767,7 +1776,7 @@ void bios_init(void) {
         io_write(0x1FFE0130, 0x0001E988, 4);
     }
     memset(ev, 0, sizeof ev);
-    memset(int_queue, 0, sizeof int_queue);
+    for (int i = 0; i < 4; i++) { int_set_head(i, 0); mem_w32(KRAM_EXCB + i * 8 + 4, 0); }
     hook_addr = 0;
     /* Function tables in kernel RAM: each entry holds its function's stub
      * address (see KTAB_A); A(00h)-A(09h) and A(3Bh)-A(3Eh) hold those of
@@ -1783,7 +1792,8 @@ void bios_init(void) {
     mem_w32(KTAB_C + 6 * 4, KSEG0(KRAM_EXC_COPY));
     { static const char ver[] = "PCX HLE BIOS";               /* GetSystemInfo(2) */
       for (int i = 0; i < (int)sizeof ver; i++) mem_w8(KRAM_VERSION + i, (uint8_t)ver[i]); }
-    /* table of tables: (address, size) of the PCB, TCB and EvCB arrays */
+    /* table of tables: (address, size) of the ExCB, PCB, TCB and EvCB arrays */
+    mem_w32(0x100, KSEG0(KRAM_EXCB)); mem_w32(0x104, 4 * 8);
     mem_w32(0x108, KSEG0(KRAM_PCB)); mem_w32(0x10C, 4);
     mem_w32(0x110, KSEG0(KRAM_TCB)); mem_w32(0x114, NTHREADS * 0xC0);
     mem_w32(0x120, KSEG0(KRAM_EVCB)); mem_w32(0x124, NEVENTS * 0x1C);
