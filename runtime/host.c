@@ -342,41 +342,60 @@ static uint8_t axis(SHORT v, int invert) {
     return (uint8_t)(x < 0 ? 0 : (x > 255 ? 255 : x));
 }
 
-/* scripted input for automated testing: "frame:button[+hold],..." */
-static struct { int frame, button, hold; } g_script[256];
+/* scripted input for automated testing, comma-separated items:
+ *   frame:button[+hold]                  one press (hold in frames, default 3)
+ *   first..last:button[+hold] every N    a press at first, first+N, ... up to last
+ *   first..last:button                   held from first to last */
+static struct { int frame, last, every, button, hold; } g_script[256];
 static int g_script_n;
 
 static void parse_script(const char *s) {
     static const char *names[16] = { "select", "l3", "r3", "start", "up", "right", "down", "left",
                                      "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square" };
     while (*s && g_script_n < 256) {
-        int f = atoi(s);
+        while (*s == ' ') s++;
+        int f = atoi(s), last = -1, every = 0, hold = 3, has_hold = 0;
         const char *c = strchr(s, ':');
         if (!c) break;
+        const char *dots = strstr(s, "..");
+        if (dots && dots < c) last = atoi(dots + 2);
         c++;
-        int hold = 3;
+        const char *comma = strchr(c, ',');
+        const char *ev = strstr(c, "every");
+        if (ev && (!comma || ev < comma)) every = atoi(ev + 5);
         for (int i = 0; i < 16; i++) {
             size_t n = strlen(names[i]);
             if (!strncmp(c, names[i], n)) {
                 const char *h = c + n;
-                if (*h == '+') hold = atoi(h + 1);
+                if (*h == '+') { hold = atoi(h + 1); has_hold = 1; }
+                if (last >= f && !every && !has_hold) hold = last - f + 1;   /* a range without "every": held throughout */
                 g_script[g_script_n].frame = f;
+                g_script[g_script_n].last = last >= f ? last : f;
+                g_script[g_script_n].every = every > 0 && last >= f ? every : 0;
                 g_script[g_script_n].button = i;
                 g_script[g_script_n].hold = hold;
                 g_script_n++;
                 break;
             }
         }
-        const char *comma = strchr(c, ',');
         if (!comma) break;
         s = comma + 1;
     }
 }
 
+static int script_active(int i) {
+    int d = (int)g_frame_no - g_script[i].frame;
+    if (d < 0) return 0;
+    if (!g_script[i].every) return d < g_script[i].hold;
+    int k = d / g_script[i].every;                     /* the latest repeat that has started */
+    if (g_script[i].frame + k * g_script[i].every > g_script[i].last) k = (g_script[i].last - g_script[i].frame) / g_script[i].every;
+    return d - k * g_script[i].every < g_script[i].hold;
+}
+
 void host_poll(PadState *p) {
     uint16_t pressed = 0;
     for (int i = 0; i < g_script_n; i++)
-        if (g_frame_no >= g_script[i].frame && g_frame_no < g_script[i].frame + g_script[i].hold)
+        if (script_active(i))
             pressed |= 1u << g_script[i].button;
     int fg = GetForegroundWindow() == g_hwnd;
     if (fg) {

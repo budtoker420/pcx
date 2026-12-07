@@ -174,6 +174,12 @@ Games run without one. Profiles are not kept in git: write your own in
   text picks NTSC or PAL timing (logs go to `logs\SLUS-EXE\`, `SLES-EXE` or
   `SLPS-EXE`). `--cd <disc image>` puts a disc in the drive for it; without
   one the drive is empty. All the switches below work with it.
+- `--fast --frames N --shot K --input "<script>"` runs without pacing, stops
+  after N frames, saves a screenshot every K frames and presses buttons from a
+  script of comma-separated items: `frame:button+hold` (one press, hold in
+  frames, default 3), `first..last:button+hold every N` (a press every N frames
+  from first to last) or `first..last:button` (held throughout). Buttons:
+  `select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square`.
 - `--tty <file>` writes the program's console output (BIOS putchar, puts,
   printf, putc and write to fd 1) to a file unchanged; it is also in the log
   as `console:` lines. Output stops at 64 MB.
