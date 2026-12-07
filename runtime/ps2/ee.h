@@ -80,8 +80,16 @@ void ee_kernel_intc_irq(int cause);             /* an INTC source (timers: 9-12)
 /* ee_dmac.c */
 int dmac_cpcond(void);                          /* COP0 condition for BC0F/BC0T */
 
-/* ee_sif.c: the EE side of the SIF with a minimal IOP-less FILEIO responder */
+/* ee_sif.c: the EE side of the SIF (real transfers through DMA channels 5 and 6) */
 void ee_sif_init(void);
-uint32_t ee_sif_set_dma(uint32_t list, int count);
-uint32_t ee_sif_reg_rd(int reg);
-void ee_sif_reg_wr(int reg, uint32_t v);
+uint32_t ee_sif_set_dma(uint32_t list, int count);   /* SifSetDma: returns the transfer id (0 = failed) */
+int ee_sif_dma_stat(int id);
+void ee_sif_set_dchain(void);
+void ee_sif_tick(void);                         /* between slices: start the next queued transfer */
+uint32_t ee_sif_get_reg(uint32_t n);
+void ee_sif_set_reg(uint32_t n, uint32_t v);
+uint32_t ee_sif_reg_rd(int off);
+void ee_sif_reg_wr(int off, uint32_t v);
+/* FIFO access for the DMAC (iop_sif.c): channels 5, 6, 7 */
+int sif_ee_fifo_push(int fifo, const uint32_t *qw4);   /* 1 = taken, 0 = full */
+int sif_ee_fifo_pop(int fifo, uint32_t *qw4);          /* 1 = got a quadword, 0 = empty */

@@ -1,0 +1,64 @@
+/* The I/O processor (IOP, MIPS R3000A at 36.864 MHz): shared declarations for
+ * runtime/ps2/iop*.c. Written from public documentation only (ps2tek, the
+ * ps2sdk headers for numbers, the IRX file format); see docs/SOURCES.md.
+ * Never includes psx.h. */
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#include "host.h"
+#include "ps2_hw.h"
+
+#define IOP_RAM_SIZE (2u << 20)
+
+typedef struct IopCpu {
+    uint32_t r[32], hi, lo, pc, npc;
+    uint32_t sr, cause, epc, badv, prid;       /* COP0 12, 13, 14, 8, 15 */
+    uint32_t cop0[32];                          /* the rest, stored only */
+    uint32_t ld_reg, ld_val;                    /* load in its delay slot */
+    int idle;                                   /* nothing to run until an interrupt or a timeout */
+    int stop;                                   /* leave the interpreter loop (after a trap changed the flow) */
+    uint64_t cycles;                            /* IOP clock ticks since reset (the system clock) */
+} IopCpu;
+extern IopCpu g_iop;
+
+/* iop_cpu.c */
+void iop_cpu_reset(void);
+void iop_step(void);                            /* one instruction */
+uint32_t iop_rd(uint32_t va, int size);         /* 1, 2, 4 */
+void iop_wr(uint32_t va, int size, uint32_t v);
+uint32_t iop_fetch(uint32_t va);
+uint8_t *iop_ptr(uint32_t va, uint32_t len);    /* host pointer into RAM (or scratchpad), NULL if not there */
+int iop_cstr(uint32_t va, char *out, int max);  /* copy a guest C string */
+uint32_t iop_call_guest(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);   /* run guest code to its return (interrupt handlers, callbacks) */
+int iop_in_nested(void);
+#define IOP_BREAK_HLE 0x10000u                  /* BREAK codes from here on are HLE traps */
+
+/* iop_mem.c: the I/O window, INTC, DMA, timers */
+void iop_dev_reset(void);
+void iop_dev_run(int iop_cycles);
+int iop_irq_line(void);                         /* an unmasked INTC source is pending */
+uint32_t iop_io_rd(uint32_t pa, int size);
+void iop_io_wr(uint32_t pa, int size, uint32_t v);
+void iop_intc_ack(int bit);
+uint32_t iop_intc_stat(void);
+void iop_timer_setup_hook(void);
+
+/* iop_sif.c: SIF FIFOs, SBUS registers, IOP DMA channels 2, 9, 10 */
+void sif_reset(void);
+uint32_t sif_reg_rd(int iop_side, uint32_t off);
+void sif_reg_wr(int iop_side, uint32_t off, uint32_t v);
+int sif_dma_run(int ch, uint32_t *regs);        /* IOP DMA channel 2, 9 or 10 step; regs = madr, bcr, chcr, tadr. returns 1 when finished */
+
+/* HLE (iop_hle.c and friends): the ROM modules, the kernel services, threads */
+typedef uint32_t (*HleFn)(void);                /* arguments in g_iop.r[4..7] and on the stack; returns v0 */
+#define HLE_NORET 0x7FFFFFF1u                   /* the handler set pc itself (blocked, switched, called) */
+void hle_reset(void);                           /* the console's state after start-up */
+void hle_run_boot(void);
+void hle_tick(void);                            /* threads, alarms, delays: called by the run loop after devices ran */
+int hle_trap(uint32_t code);                    /* a BREAK with code >= IOP_BREAK_HLE; 1 = handled */
+void hle_irq(void);                             /* an unmasked INTC source is pending and the CPU can take it */
+void hle_exception(int code, uint32_t badva);   /* a CPU exception that is not an interrupt */
+void hle_vblank(int start);
+int hle_runnable(void);                         /* a thread can run */
+void iop_hle_boot_from_image(const char *arg);  /* UDNL reboot: the module image path from the disc ("" = ROM modules only) */
+void iop_reset_request(const char *arg);        /* the EE asked for an IOP reset (SifIopReset) */

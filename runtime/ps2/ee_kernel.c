@@ -688,11 +688,11 @@ int ee_syscall(void) {
         ret(0);
         return 1;
     }
-    case 0x76: ret(0); return 1;   /* SifDmaStat: transfers complete at once */
+    case 0x76: ret(ee_sif_dma_stat((int)a0)); return 1;   /* SifDmaStat */
     case 0x77: { uint32_t r = ee_sif_set_dma(a0, (int)a1); ret((int)r); resched(); return 1; }
-    case 0x78: ret(0); return 1;   /* SifSetDChain */
-    case 0x79: ee_sif_reg_wr((int)a0 | 0x10000, a1); ret(0); return 1;   /* SifSetReg */
-    case 0x7A: ret((int)ee_sif_reg_rd((int)a0 | 0x10000)); return 1;     /* SifGetReg */
+    case 0x78: ee_sif_set_dchain(); ret(0); return 1;   /* SifSetDChain */
+    case 0x79: ee_sif_set_reg(a0, a1); ret(0); return 1;   /* SifSetReg */
+    case 0x7A: ret((int)ee_sif_get_reg(a0)); return 1;     /* SifGetReg */
     case 0x7E: ret(0); return 1;   /* MachineType */
     case 0x7F: ret(32 << 20); return 1;   /* GetMemorySize */
     case 0x10: case 0x12: {   /* AddIntcHandler / AddDmacHandler(cause, handler, next); the negative number is the ...2 form with an argument */

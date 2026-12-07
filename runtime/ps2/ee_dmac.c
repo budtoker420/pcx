@@ -15,7 +15,7 @@
  *
  * Not implemented: MFIFO (D_RBSR/D_RBOR are stored only), stall control
  * (D_CTRL STS/STD, D_STADR stored only), cycle stealing/release period,
- * channel priority (D_PCR), IPU/SIF channel targets (data is consumed and
+ * channel priority (D_PCR), IPU channel targets (data is consumed and
  * dropped, logged once), and the DMAC's bus-error conditions other than an
  * unmapped address. */
 #include <string.h>
@@ -191,7 +191,9 @@ static int xfer(int ch, DCh *c, int nmax) {
         uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16);
         if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16); }
         if (!p) return -1;
-        if (ch <= 1 && (from || ch == 1)) {      /* VIF0/VIF1 (R4): the VIF may stall */
+        if (ch >= 5 && ch <= 7) {                /* SIF0/1/2: one quadword through the FIFO; a full or empty FIFO stalls */
+            if (from ? !sif_ee_fifo_push(ch == 6 ? 1 : 3, (const uint32_t *)p) : !sif_ee_fifo_pop(ch == 5 ? 0 : 2, (uint32_t *)p)) break;
+        } else if (ch <= 1 && (from || ch == 1)) {      /* VIF0/VIF1 (R4): the VIF may stall */
             if (!(from ? vif_dma_write(ch, (const uint64_t *)p, 1) : vif_dma_read((uint64_t *)p, 1))) break;
         } else if (from) {
             if (ch == 2) gif_path3_write((const uint64_t *)p, k);
@@ -217,9 +219,9 @@ static int chain_tag(int ch, DCh *c) {
     int dest = !from_mem(ch, c->chcr);
     uint64_t t[2];
     if (dest) {                                   /* destination chain: the tag comes from the device */
-        if (ch != 8) { warn_no_target(ch); c->tag_end = 1; c->qwc = 0; return 0; }
-        memcpy(t, g_ee_spr + (c->sadr & 0x3FFF), 16);
-        c->sadr = (c->sadr + 16) & 0x3FFF;
+        if (ch == 5) { uint32_t q[4]; if (!sif_ee_fifo_pop(0, q)) return 1; memcpy(t, q, 16); }   /* SIF0: the IOP sends the tag ahead of its data; empty = wait */
+        else if (ch != 8) { warn_no_target(ch); c->tag_end = 1; c->qwc = 0; return 0; }
+        else { memcpy(t, g_ee_spr + (c->sadr & 0x3FFF), 16); c->sadr = (c->sadr + 16) & 0x3FFF; }
     } else {
         uint8_t *p = mptr(c->tadr, ch, 16);
         if (!p) return -1;
@@ -228,6 +230,7 @@ static int chain_tag(int ch, DCh *c) {
     uint32_t qwc = (uint32_t)(t[0] & 0xFFFF), id = (uint32_t)((t[0] >> 28) & 7), irq = (uint32_t)((t[0] >> 31) & 1);
     uint32_t addr = (uint32_t)(t[0] >> 32) & 0xFFFFFFF0u;
     if (!dest && (c->chcr & CHCR_TTE) && ch <= 1 && !vif_dma_tag(ch, t[1])) return 1;   /* the VIF is full: read the tag again later */
+    if (!dest && (c->chcr & CHCR_TTE) && ch == 6) { uint32_t q[4] = { (uint32_t)t[1], (uint32_t)(t[1] >> 32), 0, 0 }; if (!sif_ee_fifo_push(1, q)) return 1; }   /* SIF1: the tag's upper half is the IOP's tag */
     c->chcr = (c->chcr & 0xFFFFu) | (uint32_t)(t[0] & 0xFFFF0000u);
     c->qwc = qwc;
     if (dest) {
