@@ -19,14 +19,15 @@ not included in this repository).
 | cpu/ee_cop0 (performance counters) | 1 | 1 | |
 | cpu/ee_fpu | 9 | 8 | one rsqrt.s row differs (1/sqrt(25) rounds up on hardware, truncates here) |
 | cpu/ee_simd (MMI) | 6 | 6 | |
-| cpu/vu0_macro | 2 | 0 | VU0 macro mode not implemented (R4) |
+| cpu/vu0_macro | 2 | 2 | COP2 transfers, control registers, LQC2/SQC2, VCALLMS, the integer operations |
 | kernel/ee/thread | 8 | 8 | |
 | kernel/ee/interrupt | 2 | 2 | INTC and DMAC handler order |
 | memory/ee | 1 | 1 | |
 | dma/dmac, dma/spr | 5 | 5 | CPCOND, tag interrupts, scratchpad normal/chain/interleave |
 | dma/vif | 6 | 6 | VIF0/VIF1 stream, UNPACK, write cycles, modes, masks, i-bit stalls, MSKPATH3 (R4) |
-| gs, vu | 11 | 2 | gs/label and gs/signal pass; the vu tests need the VU (R4) |
-| **Total** | **55** | **45** | |
+| gs | 4 | 2 | gs/label and gs/signal pass |
+| vu (micro mode) | 7 | 6 | branch, fdivdelay, integer, random, clip and the multiply-by-I program pass; efu differs in the last bit of the fitted functions (see the VU section) |
+| **Total** | **55** | **53** | |
 
 ## CPU
 
@@ -44,7 +45,7 @@ not included in this repository).
 | TLB (TLBR/TLBWI/TLBWR/TLBP, mapped addresses) | missing | kuseg is identity-mapped to RAM; no TLB exceptions |
 | Exceptions (overflow, traps, address error, reserved instruction, break) | partial | raised, logged, and the program stops: there is no handler to run without a BIOS |
 | Interrupts (INTC, DMAC, timers) | partial | VBLANK, DMAC (D_STAT status and mask) and timer (INTC 9-12) interrupts run the handlers registered through the kernel, between instruction slices; COP0 does not take interrupts; BC0F/BC0T read the DMAC's CPCOND |
-| COP2 (VU0 macro mode), LQC2/SQC2, BC2 | missing | logged once, ignored |
+| COP2 (VU0 macro mode), LQC2/SQC2, BC2 | implemented | see the VU0 and VU1 section |
 | CACHE, PREF, SYNC | implemented | no-ops (no cache model) |
 | Cycle timing | missing | one instruction = one cycle; no pipeline, no dual issue |
 
@@ -185,3 +186,24 @@ takes `bp` in 64-word blocks (a frame buffer pointer FBP counts 32 blocks).
 | SCANMSK | partial | MSK 2 skips even lines, MSK 3 odd lines |
 | SIGNAL, FINISH, LABEL | forwarded | `gs_priv_event` |
 | Reading the Z buffer as a texture or copying between formats | partial | raw stored bits are copied; no conversion |
+
+## VU0 and VU1 (R4: runtime/ps2/vu.c, vu0_macro.c)
+
+Both vector units run micro programs from `vu_micro_mem` (4 KB and 16 KB; 8
+bytes per instruction pair, lower word first) on 128-bit VF and 16-bit VI
+registers. `vu_start` begins at a byte address (MSCAL, CALLMS, CMSAR1),
+`vu_run` spends VU cycles (one per two EE cycles counted by the core) and a
+program ends one instruction pair after the one with the E bit. VU0's data
+addresses at 0x4000 and above (quadword 0x400) reach VU1's VF and VI
+registers; the memories repeat every 4 KB (VU0) in the EE window.
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Upper set: ADD/SUB/MUL/MADD/MSUB with vector, broadcast, I and Q forms, the A (ACC) forms, MAX/MINI, OPMULA/OPMSUB, ABS, ITOF/FTOI 0/4/12/15, CLIP, NOP | implemented | no NaN, Inf or denormals: exponent 255 is an ordinary number, overflow clamps to +-0x7FFFFFFF, underflow gives zero; add, subtract and multiply truncate and the smaller addend keeps two guard bits (matches the multiply-by-I program; the number of guard bits is a guess between 1 and 4) |
+| Flags | implemented | MAC (O, U, S, Z per lane), status (current and sticky bits), clip (24 bits, shifted six per CLIP) reach their registers four cycles after the instruction (FCGET right behind a CLIP still sees the old value, as the tests measure). MAX, MINI, ITOF, FTOI and ABS leave the MAC and status flags alone (not verified on hardware) |
+| Lower set: LQ/SQ/ILW/ISW and the increment/decrement/register forms, integer ALU, MOVE/MR32/MFIR/MTIR, B/BAL/JR/JALR and the conditional branches (delay slot; a branch in a delay slot starts after the first target instruction), FMAND/FMEQ/FMOR, FSAND/FSEQ/FSOR/FSSET, FCAND/FCEQ/FCOR/FCSET/FCGET, RINIT/RGET/RNEXT/RXOR, XTOP, XITOP, XGKICK | implemented | R is a 23-bit shift register with taps at bits 22 and 4; JALR reads its target before writing the link; XGKICK calls `gif_path1_kick` at once |
+| DIV, SQRT, RSQRT, WAITQ, EFU instructions, WAITP, MFP | implemented | Q arrives 7 cycles after DIV and SQRT and 13 after RSQRT; a second divide, WAITQ, WAITP and an EFU op wait for the unit; FMAC results are read through a per-lane four-cycle interlock (these delays match fdivdelay exactly). EFU latencies are ps2tek's. ESQRT/ERSQRT/ERCPR/ELENG/ERLENG/ERSADD results differ from hardware in the last bit in 9 of the test's rows; ESIN, EATAN, EATANxy/xz, EEXP use libm instead of the hardware's fitted polynomials (the unknown coefficients make their last bits and a few edge cases differ; edge cases for zero, -1 and huge inputs are copied from the test) |
+| E bit, D/T bits, I bit | implemented / partial | a D or T bit stops the unit when FBRST enables it and raises INTC cause 6 or 7; the M bit is ignored |
+| Control registers (CFC2/CTC2 0-31) | implemented | status 0xFC0 writable (sticky bits), MAC read-only, clip 24 bits, R 23 bits, I/Q 32, TPC, CMSAR0/CMSAR1 (writing CMSAR1 starts VU1), FBRST (force break and reset per unit; reads 0), VPU_STAT (busy, D, T per unit), reserved registers read the values the test shows |
+| VU0 macro mode (COP2) | implemented | QMFC2/QMTC2/CFC2/CTC2, all upper operations and VIADD/VISUB/VIADDI/VIAND/VIOR/VMOVE/VMR32/VLQI/VSQI/VLQD/VSQD/VDIV/VSQRT/VRSQRT/VWAITQ/VMTIR/VMFIR/VILWR/VISWR/VRNEXT/VRGET/VRINIT/VRXOR, VCALLMS/VCALLMSR, BC2F/BC2T/BC2FL/BC2TL (taken while VU0 runs), LQC2/SQC2. An access without the I bit first lets a running VU0 program finish (the interlock); macro operations take effect completely at once |
+| Timing | approximate | one pair per VU cycle plus stalls; two EE-side cycles per VU cycle; a program started by the EE runs during the next `vu_run` |
