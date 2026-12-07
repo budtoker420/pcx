@@ -8,6 +8,7 @@
 #include "host.h"
 #include "recomp.h"      /* GameInfo, g_game */
 #include "ee.h"
+#include "ps2_hw.h"
 
 static const char *g_elf;
 static GameInfo g_elf_game;
@@ -50,6 +51,7 @@ static int ps2_boot(const char *disc_path) {
         return 0;
     }
     ee_mem_init();
+    dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset();
     ee_cpu_reset(0);
     ee_kernel_init();
     g_entry = ee_kernel_load_elf(g_elf);
@@ -64,12 +66,18 @@ static int ps2_boot(const char *disc_path) {
 static void ps2_run(void) {
     const int slice = 20000, per_frame = 4915200;   /* 294.912 MHz / 60 */
     for (;;) {
-        for (int done = 0; done < per_frame && !g_ee.halted && !g_ee.idle && !ee_kernel_ended(); done += slice) ee_run_slice(slice);
+        /* VBLANK ends at the start of the frame and starts at its end (the blanking length is approximate) */
+        gs_vblank(0); timer_vblank(0);
+        for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
+            if (!g_ee.idle) ee_run_slice(slice);
+            dmac_run(slice); timer_run(slice);
+        }
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
             ee_tty_flush();
             if (host_headless()) return;
         }
+        gs_vblank(1); timer_vblank(1);
         ee_kernel_vblank();
         host_present();
         host_frame_pace();
@@ -79,9 +87,7 @@ static void ps2_run(void) {
 
 static void ps2_present(HostFrame *f, int capture) {
     (void)capture;
-    f->w = 640; f->h = 448; f->aspect = 4.0 / 3.0;
-    memset(f->px, 0, (size_t)f->w * f->h * 4);
-    snprintf(f->info, sizeof f->info, "no GS yet");
+    gs_present(f);
 }
 
 static void ps2_stats(char *out, int n) { snprintf(out, n, "ee pc=%08X", g_ee.pc); }

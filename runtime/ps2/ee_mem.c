@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ee.h"
+#include "ps2_hw.h"
 
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
@@ -69,9 +70,9 @@ uint32_t ee_io_rd(uint32_t pa, int size) {
     case 0xF130: return 0;                  /* SIO: status (TX never full) */
     }
     if (a >= 0xF200 && a < 0xF300) return ee_sif_reg_rd((int)(a - 0xF200));
-    if ((a >= 0x0000 && a < 0x0800) ||                           /* timers */
-        (a >= 0x8000 && a < 0xF000)) return g_io[a >> 2];         /* DMA channels and DMAC registers */
-    if (a == 0xF520 || a == 0xF590) return g_io[a >> 2];
+    if (a < 0x2000) return timer_io_rd(a);                                         /* timers */
+    if (a >= 0x3000 && a < 0x3800) return gif_io_rd(a);                            /* GIF */
+    if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) return dmac_io_rd(a);   /* DMAC */
     log_once("read", pa, size, 0);
     return 0;
 }
@@ -83,15 +84,14 @@ void ee_io_wr(uint32_t pa, int size, uint32_t v) {
     case 0xF180: ee_tty_putc((int)(v & 0xFF)); return;
     }
     if (a >= 0xF200 && a < 0xF300) { ee_sif_reg_wr((int)(a - 0xF200), v); return; }
-    if ((a >= 0x0000 && a < 0x0800) || (a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) {
-        g_io[a >> 2] = v;
-        return;
-    }
+    if (a < 0x2000) { timer_io_wr(a, v); return; }
+    if (a >= 0x3000 && a < 0x3800) { gif_io_wr(a, v); return; }
+    if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) { dmac_io_wr(a, v); return; }
     log_once("write", pa, size, v);
 }
 
 /* ---- address translation: kseg0/kseg1, uncached views, scratchpad */
-typedef enum { M_RAM, M_SPR, M_IO, M_VU, M_IOPRAM, M_ZERO, M_BAD } MemKind;
+typedef enum { M_RAM, M_SPR, M_IO, M_VU, M_IOPRAM, M_ZERO, M_GS, M_BAD } MemKind;
 static MemKind xlate(uint32_t va, uint32_t *off) {
     uint32_t pa;
     switch (va >> 28) {
@@ -107,6 +107,7 @@ static MemKind xlate(uint32_t va, uint32_t *off) {
     if (pa < 0x02000000u) { *off = pa; return M_RAM; }
     if (pa >= 0x10000000u && pa < 0x10010000u) { *off = pa; return M_IO; }
     if (pa >= 0x11000000u && pa < 0x11010000u) { *off = pa - 0x11000000u; return M_VU; }
+    if (pa >= 0x12000000u && pa < 0x12002000u) { *off = pa; return M_GS; }
     if (pa >= 0x1C000000u && pa < 0x1C200000u) { *off = pa - 0x1C000000u; return M_IOPRAM; }
     if (pa >= 0x1FC00000u && pa < 0x20000000u) { *off = pa; return M_ZERO; }
     *off = pa;
@@ -137,6 +138,10 @@ uint64_t ee_rd(uint32_t va, int size) {
     uint32_t o;
     MemKind k = xlate(va, &o);
     uint64_t v = 0;
+    if (k == M_GS) {
+        v = gs_priv_rd(o & ~7u) >> ((o & 7) * 8);
+        return size == 8 ? v : v & ((1ull << (size * 8)) - 1);
+    }
     if (k == M_IO) {
         if (size == 8) return (uint64_t)ee_io_rd(o, 4) | ((uint64_t)ee_io_rd(o + 4, 4) << 32);
         v = ee_io_rd(o, size);
@@ -154,6 +159,14 @@ uint64_t ee_rd(uint32_t va, int size) {
 void ee_wr(uint32_t va, int size, uint64_t v) {
     uint32_t o;
     MemKind k = xlate(va, &o);
+    if (k == M_GS) {
+        if (size == 8) gs_priv_wr(o, v);
+        else {   /* a narrower write merges into the 64-bit register */
+            uint64_t m = ((1ull << (size * 8)) - 1) << ((o & 7) * 8);
+            gs_priv_wr(o & ~7u, (gs_priv_rd(o & ~7u) & ~m) | ((v << ((o & 7) * 8)) & m));
+        }
+        return;
+    }
     if (k == M_IO) {
         if (size == 8) { ee_io_wr(o, 4, (uint32_t)v); ee_io_wr(o + 4, 4, (uint32_t)(v >> 32)); }
         else ee_io_wr(o, size, (uint32_t)(size == 4 ? v : v << ((o & 3) * 8)));
@@ -174,7 +187,9 @@ void ee_rd128(uint32_t va, Reg128 *out) {
 void ee_wr128(uint32_t va, const Reg128 *v) {
     uint32_t o;
     MemKind k = xlate(va, &o);
+    if (k == M_IO && (o & 0xF000) == 0x6000) { gif_path3_write(v->d, 1); return; }   /* GIF FIFO */
     if (k == M_IO) { for (int i = 0; i < 4; i++) ee_io_wr(o + 4 * i, 4, v->w[i]); return; }
+    if (k == M_GS) { gs_priv_wr(o & ~15u, v->d[0]); gs_priv_wr((o & ~15u) + 8, v->d[1]); return; }
     uint8_t *p = backing(k, o, 16);
     if (!p) { log_once("write", va, 16, v->d[0]); return; }
     memcpy(p, v, 16);
