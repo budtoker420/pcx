@@ -476,9 +476,9 @@ same code paths but were not run.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented (dequantised AC values kept in halves, (level*q*qscale)>>2; IDCT with the scale table cut to 14 bits, each product cut toward zero to 12 fraction bits, result /32 rounded; fitted to the ps1-tests frame: 88% of luma and 93% of chroma values exact, the rest off by 1) | mdec.c:rle_halfword, idct |
+| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented (coefficients in halves: AC (level*q*qscale)>>2, DC level*q*2, an even result moved one half toward zero (MPEG-1 style "oddification"); IDCT with the scale table >>3 (13 bits), first pass products >>7 and sum >>4, second pass products >>8 and sum rounded >>8, all rounded down; result saturated to -128..127 for colour output. Fitted to the ps1-tests frame: 99.9% of luma and chroma values exact, the rest off by 1 at a rounding edge) | mdec.c:rle_halfword, idct |
 | Output depth 4/8/24/15 bit, signed, bit 15 | | implemented (15-bit rounds to nearest from the 8.3 sum, not from the 8-bit value; 4-bit rounds to nearest; as the console's output shows) | mdec.c:block_to_buffer |
-| YUV to RGB | documented factors; exact fixed point unknown | implemented (factors 359, -88, -183, 454 /256; each product keeps 3 fraction bits, the sum is rounded once; fitted: matches every Y/Cr/Cb combination in the ps1-tests frame. 82% of 24-bit output bytes match the console, the rest are off by 1 from the IDCT) | mdec.c:block_to_buffer |
+| YUV to RGB | documented factors; exact fixed point unknown | implemented (factors 359, -88, -183, 454 /256; each product keeps 3 fraction bits, the sum is rounded once; fitted: matches every Y/Cr/Cb combination in the ps1-tests frame. 99.9% of 24-bit output bytes match the console, the rest are off by 1 from the IDCT) | mdec.c:block_to_buffer |
 | Cmd 2 quant tables (luma / chroma) | | implemented | mdec.c:execute_table |
 | Cmd 3 IDCT scale table | | implemented | mdec.c:execute_table |
 | Cmd 0, 4-7 (no function) | | partial (ignored) | mdec.c:mdec_write |

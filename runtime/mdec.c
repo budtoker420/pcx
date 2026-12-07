@@ -109,55 +109,53 @@ static int colour(void) { return out_depth >= 2; }
 static uint32_t block_words(void) { static const uint32_t n[4] = { 8, 16, 48, 32 }; return n[out_depth]; }
 static uint32_t per_mb(void) { return colour() ? block_words() * 4 : block_words(); }
 
-/* IDCT arithmetic. psx-spx gives the structure (two passes of 8-point
- * matrix products with the uploaded scale table, which the hardware uses
- * only to 13 bits) but marks its roundings as a guess. The roundings below
- * were fitted to the console's output in ps1-tests mdec/frame (24-bit,
- * 320x240). With the colour conversion in block_to_buffer that image gives
- * the console's IDCT output (whole numbers) for all but 4 of its 2x2 pixel
- * groups. This arithmetic reproduces 88% of those luma and 93% of the
- * chroma values; the rest are one off. (psx-spx's version: 68% and 79%;
- * exact arithmetic rounded once: 73% and 85%.)
+/* Dequantisation and IDCT arithmetic. psx-spx gives the structure (two
+ * passes of 8-point matrix products with the uploaded scale table, used to
+ * 13 bits) but marks its roundings as a guess. The arithmetic below was
+ * fitted to the console's output in ps1-tests mdec/frame (24-bit, 320x240):
+ * with the colour conversion in block_to_buffer that image gives the
+ * console's IDCT output (whole numbers) for every 2x2 pixel group, and this
+ * arithmetic reproduces 99.9% of those values (the rest are one off, all
+ * within 1/256 of a rounding step). mdec/4bit and mdec/8bit match too,
+ * except one 8-bit byte (another value 1/256 short of a rounding step).
  *
- * - Coefficients carry one fraction bit: level * q * qscale / 8 is rounded
- *   down to halves (and saturated to -400h..3FFh, i.e. -800h..7FFh halves).
- *   Exact eighths, or whole numbers, match the console less well.
- * - The scale table is cut to sign and 13 bits of magnitude (>> 2).
- * - Each product is cut toward zero by 12 bits (a sign-magnitude
- *   multiplier), in both passes; the second pass's sum is then rounded
- *   (half down) by 5 more bits.
- * No other combination of pass order, product and sum roundings, table
- * precision or intermediate clipping that was tried does better. */
-#define IDCT_KSH 2                 /* scale table entries >> 2 (sign-magnitude) */
-#define IDCT_PSH 12                /* product cut, both passes */
-#define IDCT_OSH 5                 /* final rounding of the second pass */
-static int32_t scale_k[64];        /* scale[] cut to 13 bits, sign-magnitude */
-
-static inline int32_t mul_cut(int32_t a, int32_t k) {
-    int32_t p = a * k;             /* |a| <= 800h, |k| < 2000h: fits */
-    return (p + ((p >> 31) & ((1 << IDCT_PSH) - 1))) >> IDCT_PSH;   /* toward zero */
-}
+ * - Coefficients are kept in halves: AC = (level * q * qscale) >> 2, DC =
+ *   level * q * 2 (the same with qscale 8). A nonzero even result is then
+ *   moved one half toward zero, so every coefficient is odd (as MPEG-1's
+ *   "oddification"), and saturated to -800h..7FFh. Averaged over the frame
+ *   the console's coefficients come out exactly at these odd halves.
+ * - The scale table is used as entry >> 3 (13 bits, rounded down).
+ * - First pass: each product >> 7, the sum >> 4 (3 fraction bits left).
+ *   Second pass: each product >> 8, the sum rounded (+80h) >> 8. All cuts
+ *   round down (two's complement).
+ * - The result is saturated to -128..127 before the colour conversion: the
+ *   frame has luma values the console clipped there.
+ * No other pass order, product or sum rounding, table precision or
+ * coefficient rounding that was tried does better. */
+#define IDCT_KSH 3                 /* scale table entries >> 3 */
+static int32_t scale_k[64];        /* scale[] cut to 13 bits */
 
 /* One pass: dst[x + y*8] = sum over z of src[y + z*8] * k[z][x] (the
- * result comes out transposed, so two passes give rows and columns). */
-static void idct_pass(const int *src, int *dst, int last) {
+ * result comes out transposed, so two passes give rows and columns).
+ * Products are cut by psh bits, the sum by ssh bits (after adding rnd). */
+static void idct_pass(const int *src, int *dst, int psh, int ssh, int rnd) {
     for (int y = 0; y < 8; y++) {
         int32_t s[8] = {0};
         for (int z = 0; z < 8; z++) {
             int32_t a = src[y + z * 8];
             if (!a) continue;      /* most coefficients are zero */
             const int32_t *k = scale_k + z * 8;
-            for (int x = 0; x < 8; x++) s[x] += mul_cut(a, k[x]);
+            /* |a| <= 8000h (first pass 800h), |k| <= 1000h: fits */
+            for (int x = 0; x < 8; x++) s[x] += (a * k[x]) >> psh;
         }
-        if (last) for (int x = 0; x < 8; x++) dst[x + y * 8] = (s[x] + (1 << (IDCT_OSH - 1)) - 1) >> IDCT_OSH;
-        else for (int x = 0; x < 8; x++) dst[x + y * 8] = s[x];
+        for (int x = 0; x < 8; x++) dst[x + y * 8] = (s[x] + rnd) >> ssh;
     }
 }
 
 static void idct(const int blk[64], int out[64]) {
     int tmp[64];
-    idct_pass(blk, tmp, 0);
-    idct_pass(tmp, out, 1);
+    idct_pass(blk, tmp, 7, 4, 0);
+    idct_pass(tmp, out, 8, 8, 0x80);
 }
 
 static int clamp8(int v) { return v < -128 ? -128 : (v > 127 ? 127 : v); }
@@ -175,6 +173,7 @@ static void block_to_buffer(void) {
     idct(coef_blk, px);
     bb_full = 1; bb_pos = coef_pos; bb_n = 0;
     coef_ready = 0;
+    if (colour()) for (int i = 0; i < 64; i++) px[i] = clamp8(px[i]);   /* see idct */
     if (colour() && coef_pos < 2) {
         memcpy(coef_pos ? cb_px : cr_px, px, sizeof px);
         return;
@@ -188,8 +187,8 @@ static void block_to_buffer(void) {
          * 3 fraction bits (rounded down) and is added to Y; 24-bit output
          * rounds that sum to 8 bits, 15-bit output straight to 5 bits.
          * Fitted to the console's output (ps1-tests mdec/frame and
-         * mdec/step-by-step-log): with this all but 4 of the 19200 2x2
-         * pixel groups of the 24-bit frame are explained by whole-number Y,
+         * mdec/step-by-step-log): with this every one of the 19200 2x2
+         * pixel groups of the 24-bit frame is explained by whole-number Y,
          * Cr and Cb. Rounding
          * the green sum once leaves about 7% of green values one too high;
          * 15-bit made from the rounded 8 bits differs in 2.5 times as many
@@ -263,7 +262,8 @@ static void rle_halfword(uint16_t n) {
         if (rle_k > 63) { block_done(); return; }
         val = (sign10(n & 0x3FF) * qt[rle_k] * rle_q) >> 2;   /* /8, down to halves */
     }
-    /* coefficients in halves (see idct) */
+    /* coefficients in halves, made odd (see idct) */
+    if (!(val & 1) && val) val += val > 0 ? -1 : 1;
     if (rle_q == 0) val = sign10(n & 0x3FF) * 4;
     if (val < -0x800) val = -0x800;
     if (val > 0x7FF) val = 0x7FF;
@@ -330,8 +330,8 @@ static void execute_table(void) {
         if (cmd & 1) memcpy(qt_c, b + 64, 64);
     } else if (op == 3) {
         memcpy(scale, in_buf, 128);
-        for (int i = 0; i < 64; i++)   /* sign and 13 bits of magnitude */
-            scale_k[i] = scale[i] < 0 ? -((-scale[i]) >> IDCT_KSH) : scale[i] >> IDCT_KSH;
+        for (int i = 0; i < 64; i++)   /* 13 bits, rounded down */
+            scale_k[i] = scale[i] >> IDCT_KSH;
     }
     busy = 0;
     last_word = 1;
