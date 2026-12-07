@@ -10,11 +10,14 @@
  * is written; most commands answer like Getstat. */
 #define T_FIRST       0xC4E1     /* Getstat, motor on */
 #define T_FIRST_STOP  0x5CF4     /* Getstat, motor stopped */
-#define T_FIRST_INIT  0x13CCE    /* Init (and ReadTOC, documented as similar) initialise first */
+#define T_FIRST_INIT  75086      /* Init (and ReadTOC, documented as similar) initialise first. Fitted: the
+                                  * ps1-tests console averages 75086 over 100 Inits (psx-spx: 0x13CCE) */
 /* Second responses (INT2), counted from the first */
 #define T_GETID       0x4A00
-#define T_PAUSE_1X    0x21181C   /* about 5 sectors */
-#define T_PAUSE_2X    0x10BD93
+/* Pause while reading, fitted to the ps1-tests console (documented: 0x21181C
+ * and 0x10BD93 on a PAL PSone): 2060494 and 1036816 cycles, about 4.6 sectors */
+#define T_PAUSE_1X    2060494
+#define T_PAUSE_2X    1036816
 #define T_PAUSE_IDLE  0x1DF2     /* already paused */
 #define T_STOP_1X     0xD38ACA
 #define T_STOP_2X     0x18A6076
