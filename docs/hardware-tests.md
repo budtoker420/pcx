@@ -60,8 +60,8 @@ images are identical pixel for pixel.
 | dma/dpcr | pass | A start with the channel's DPCR enable off now waits (fixed in `mem.c:dma_start`). |
 | dma/otc-test | fail | 13 of 15 checks pass by default (the reference log is from an older build without two of them). Fixed: OTC needs the trigger bit and the DPCR enable. By default CHCR shows the busy bits right after the start, because completion is scheduled 16 + 1 cycle per word later (completing at once with a CPU stall for OTC alone shifted Tekken 2's and Breath of Fire IV's audio by 1-3 samples). With `[timing] dma = 1` the CPU waits for the transfer, as on the console, and all 15 checks pass. |
 | gpu/animated-triangle | can't run | No reference. It runs and draws. |
-| gpu/bandwidth | fail | With the default settings, fills, copies and draws take almost no time (console: 23-779 MB/s); GPU drawing time is only estimated (`gpu.c:gpu_account`). With `[timing] gpu = 1` every one of the 14 measurements comes within 2.2% of the console (see "GPU timing model" below), in both renderers. The lines still differ, because they print the time to the microsecond. |
-| gpu/benchmark | can't run | Performance screen. The reference is a screenshot of timings. |
+| gpu/bandwidth | fail | With the default settings, fills, copies and draws take almost no time (console: 23-779 MB/s); GPU drawing time is only estimated (`gpu.c:gpu_account`). With `[timing] gpu = 1` (the default) every one of the 14 measurements comes within 0.7% of the console (see "GPU drawing time" at the end), the same in both renderers. 2 of 16 lines match; the others print the time to the microsecond. |
+| gpu/benchmark | can't run | Performance screen. The reference is a screenshot of timings: 100 flat triangles of random size take 10.52 ms on the console; PCX draws the same triangles and shows 10.32 ms (2% faster) with `[timing] gpu = 1`. |
 | gpu/clipping | pass | |
 | gpu/clut-cache | pass | 0 pixels differ in both renderers (768 before the CLUT cache). The CLUT cache keeps a palette across a fill and across draws over the CLUT row, reloads it for a different CLUT, after GP0(01h), and when an 8-bit draw follows a 4-bit one, and keeps it for a 4-bit draw after an 8-bit one and across E1h writes. See "CLUT cache" below. |
 | gpu/gp0-e1 | pass | |
@@ -438,9 +438,10 @@ the front-most ordering-table entries, the fighters' limbs, which were
 drawn after the picture was taken and covered by the next frame's
 background. Walking the list at once (as before), or node by node at the
 DMA's own pace, gives whole fighters; holding nodes for the GPU, with or
-without the CPU stalls and MADR updates, did not. GPU nodes and blocks now
-move at the DMA's own pace, and the channel still completes when the FIFO
-takes the last word.
+without the CPU stalls and MADR updates, did not. GPU nodes and blocks then
+moved at the DMA's own pace, and the channel still completed when the FIFO
+took the last word. The drawing model has since been corrected and GPU DMA
+waits for the GPU again (see "GPU drawing time" below).
 
 The whole suite was run before the change and after it, with the setting on
 and off (cdrom tests reading the Crash Bandicoot disc):
@@ -540,3 +541,90 @@ same (Breath of Fire IV decodes 798 sectors in 3000 frames instead of 799;
 Tekken 3's fight still skips 656-657 per 250 frames). Screenshots match or
 differ only in random elements (Silent Hill's snow, Tekken 3's random
 opponent) and FMV frame phase.
+
+## GPU drawing time (`[timing] gpu`) and GPU DMA pacing
+
+The drawing-time model (`gpu.c:tm_account`) was too slow for Tekken 3's
+fights: one GPU list of about 1050 commands (1430 triangles, 218000 4-bit
+textured pixels) starts 169000 cycles after the vertical blank, and the
+model put the end of its drawing at 685000 cycles on average, past the next
+blank (681000 on PAL). A count per cost item in a fight frame (temporary
+instrumentation) showed where: 808000 GPU clocks per frame, of which 530000
+were texture cache lines (26500 lines at 20 clocks), 91000 triangle setup,
+53000 per-row costs, 79000 textured pixels. The model charged every pixel
+row each cache line it crosses and kept nothing between primitives, so a
+row of 16 4-bit texels mapped 1:1 cost one line per row and primitive even
+where the cache (256 lines of 16 4-bit texels, psx-spx / no$psx "GPU Texture
+Caching") still held it.
+
+The model now follows the cache's tags as the GPU draws
+(`gpu.c:tm_tex_tri`, `tm_tex_rect`): row by row, left to right, as the
+texel cache already models them, a cache line at a time (the pixels up to
+the next line boundary read the line just checked), with the tags kept from
+one primitive to the next until a command empties the cache (GP0(01h), the
+VRAM copies, a texture page change, GP1(00h)). The same fight frame now
+loads 13300 lines, about one per 16 texels, and costs 568000 GPU clocks.
+psx-spx gives no drawing rates ("GPU polygon rendering time is unknown",
+"DMA Channels"), so the figures are fitted again to gpu/bandwidth's console
+log, now with the CPU's own time between the operations as the other timing
+settings give it (they made every measurement 1-6% slow since they were
+turned on):
+
+| Figure (GPU clocks) | Before | Now |
+|---|---|---|
+| texture cache line loaded | 20 | 19.4 |
+| textured pixel | 0.36 | 0.44 |
+| flat pixel / semi-transparent pixel | 0.835 / 1.265 | 0.824 / 1.246 |
+| fill, per row besides 8 pixels per clock | 3 | 0.48 |
+| VRAM copy / CPU-to-VRAM / VRAM-to-CPU, per pixel | 2 / 1.355 / 1.752 | 1.98 / 1.34 / 1.73 |
+
+The two textured tests load exactly 20 lines per row (4-bit rectangle, 320
+texels: 16 lines over 4 cache entries per texel row, so every line is
+reloaded) and about 64 per row (15-bit quad, 256 texels squeezed into 320
+pixels); the estimate counted 21 and 65.
+
+gpu/bandwidth, scanlines for 400 operations (console / before / now):
+vramToCpu 15770 / 15929 / 15751, cpuToVram 12195 / 12321 / 12181,
+vramToVram 19132 / 19274 / 19135, fill 1216 / 1287 / 1214, rectangle 7603 /
+7715 / 7610, semi-transparent 11455 / 11617 / 11441, textured 15138 / 15308 /
+15150, textured semi-transparent 15139 / 15308 / 15150, quad 7727 / 7852 /
+7745, semi-transparent 11648 / 11754 / 11576, textured 39938 / 40836 / 39926,
+textured semi-transparent 39938 / 40836 / 39926, 1/4 off screen 5845 / 5932 /
+5853, 1/2 off screen 3968 / 4015 / 3961. All within 0.7% (before: up to
+5.8%). The hardware renderer prints the same output. gpu/benchmark (a
+console screenshot only) shows 10.32 ms for its 100 flat triangles, console
+10.52 ms.
+
+With the drawing model this close, GPU DMA waits for the GPU again, with
+`[timing] dma` and `[timing] gpu` both on (`mem.c:dg_node`, `dg_step`): a
+list node moves once the GPU's 16-word FIFO has taken the node before, and
+a sync-mode-1 block once the GPU asks for one (GPUSTAT bit 25:
+`gpu.c:gpu_dma_request_at`). In Tekken 3's fights the list now ends 543000
+cycles after the blank on average (at most 586000 over 900 fight frames,
+drawing done by 612000), about 95000 cycles before the next one.
+
+The whole suite (cdrom tests reading the Crash Bandicoot disc) was run with
+the build before and after, with the defaults and with
+`PSX_TIMING_GPU=0`:
+
+| Run | Result lines that differ from before |
+|---|---|
+| `PSX_TIMING_GPU=0` | none; every console output and VRAM image is byte-identical |
+| Defaults | no result line changes. gpu/bandwidth prints the times above (still 2 of 16 lines); dma/chopping prints the same times (one fewer line ends in "(GPU busy)": 78, console 70; still 4 of 132 lines); cpu/io-access-bitwidth reads GPUSTAT 14800000h instead of 94800000h (bit 31, the line parity, now as on the console's 14802000h; still 51 of 64 lines) |
+
+The seven test games ran 1800 frames (`--fast --shot 300`) with both
+builds: no crash, hang or new log message, the same game frame rates
+(Crash Bandicoot's title and demo 20.9 / 17.5 against 21.1 / 17.1, the
+others identical) and no XA sector skipped that was not skipped before;
+every screenshot is identical except two of Crash Bandicoot's (its demo
+runs a few frames apart).
+
+Gameplay: Tekken 3 fights (`--frames 3001 --shot 100 --scale 4`, start
+presses to frame 1100, cross at the character select on four pairs of
+frames: Xiaoyu against Eddy, Paul, Lei and Nina) show whole fighters in
+every shot from frame 2200 on; the game runs at 20 fps as before. A Tekken
+2 fight, Crash Bandicoot into N. Sanity Beach and Silent Hill's walk
+through the town look right and keep their frame rates (within 0.2 fps of
+the build before; Tekken 2 49.7, Silent Hill 24.9). Fast-forward speed is
+the same within the runs' spread (Tekken 3 fight, two runs each: 13.4 and
+12.4 s before, 14.1 and 12.6 s now, on a busy machine).

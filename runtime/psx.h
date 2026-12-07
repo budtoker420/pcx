@@ -76,6 +76,7 @@ void gpu_gp0(uint32_t v);
 void gpu_gp1(uint32_t v);
 uint32_t gpu_read(void);
 uint32_t gpu_stat(void);
+uint64_t gpu_dma_request_at(void);       /* DMA pacing: when the GPU asks for the next block (0: now) */
 void gpu_vblank(void);
 extern uint16_t g_vram[512 * 1024];
 typedef struct GpuDisplay { int x, y, w, h, depth24, enabled, interlace; } GpuDisplay;

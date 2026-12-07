@@ -68,33 +68,45 @@ static void gpu_account(void) {
     g_gpu_busy_until = base + cpu;
 }
 
-/* GPU timing model, [timing] gpu = 1 in pcx.ini (--timing-gpu,
- * PSX_TIMING_GPU=1). Off by default: then the estimate above is used and
- * nothing below runs.
+/* GPU timing model, [timing] gpu in pcx.ini (on by default; --timing-gpu,
+ * PSX_TIMING_GPU=0/1). Off: the estimate above is used and nothing below
+ * runs.
  *
  * Every GP0 command is costed from its parameters alone, in the command
  * path that both renderers share, so the software and the Direct3D 11
  * renderer give the same timing. Costs are in GPU clocks (CPU clock * 11/7,
- * psx-spx "GPU Timings") times 256. The figures are fitted to ps1-tests
- * gpu/bandwidth, recorded on a console: 400 operations on a 320x240 area,
- * timed in scanlines of about 3413 GPU clocks. Per pixel that is (GPU clocks):
- *   fill GP0(02h) 0.135          VRAM-to-VRAM copy 2.13
- *   CPU-to-VRAM 1.35             VRAM-to-CPU 1.75
- *   flat rectangle 0.845, semi-transparent 1.27
- *   flat quad 0.86, semi-transparent 1.29; a quad 1/4 or 1/2 outside the
- *     drawing area costs only its visible pixels (0.87 / 0.88 per pixel)
- *   textured rectangle, 4-bit, 1.68 (semi-transparent: the same)
- *   textured quad, 15-bit, 255x255 texels over 320x240 pixels, 4.44
- * Texture cache (psx-spx "GPU Texture Caching"): 2 KB, 256 entries of 8
- * bytes, a block of 64x64 texels at 4 bits, 32x64 at 8 bits, 32x32 at 15
- * bits. Counting the cache lines each pixel row loads (21 per row for the
- * rectangle, 65 for the quad) and solving the two textured results gives
- * about 20 clocks per line loaded and 0.36 per pixel. Every texel in those
- * two tests was transparent (the test's texture area is black), so a
- * textured pixel is charged at least what an untextured one costs.
- * Shading and dithering add nothing: no measurement shows a cost.
- * Setup and per-row costs are small and only roughly known: they make up
- * the remainder of each measurement.
+ * psx-spx "GPU Timings") times 256. psx-spx gives no drawing rates ("GPU
+ * polygon rendering time is unknown"), so the figures are fitted to
+ * ps1-tests gpu/bandwidth, recorded on a console: 400 operations on a
+ * 320x240 area, timed in scanlines of about 3413 GPU clocks, with the CPU's
+ * own time between the operations as PCX's other timing settings give it.
+ * Per pixel (GPU clocks):
+ *   fill GP0(02h) 8 pixels per clock, 0.48 per row
+ *   VRAM-to-VRAM copy 1.98 (+38 per row), CPU-to-VRAM 1.34, VRAM-to-CPU 1.73
+ *   flat rectangle or polygon 0.82, semi-transparent 1.25 (read, blend,
+ *     write); a polygon partly outside the drawing area costs only the
+ *     pixels inside it
+ *   textured 0.44 per pixel plus 19.4 per texture cache line loaded, but at
+ *     least what the untextured pixel costs (every texel in the two textured
+ *     tests is transparent, so nothing was written there)
+ * Texture cache (psx-spx / no$psx "GPU Texture Caching", the texel cache
+ * below): 256 lines of 16 4-bit, 8 8-bit or 4 15-bit texels, each at fixed
+ * VRAM addresses. The model follows the cache's tags as the GPU draws (row
+ * by row, see tm_tex_tri) and charges each line loaded; lines stay loaded
+ * from one primitive to the next until a command empties the cache. The two
+ * textured tests load 20 lines per row (4-bit rectangle, 320 texels wide)
+ * and 64 (15-bit quad, 256 texels squeezed into 320 pixels); solving them
+ * gives the two textured figures. ps1-tests gpu/benchmark (100 flat
+ * triangles of random size, one console screenshot) reads 10.52 ms on the
+ * console and 10.32 ms here. Shading and dithering add nothing: no
+ * measurement shows a cost. Setup and per-row costs are small and only
+ * roughly known.
+ *
+ * Earlier versions estimated a primitive's cache lines instead: each
+ * pixel row was charged every line it crosses, and nothing was kept between
+ * primitives. That doubled the lines of a Tekken 3 fight (about 26500 per
+ * frame for 218000 4-bit texels, against 13300 followed) and put the end of
+ * its drawing past the next vertical blank.
  *
  * FIFO and GPUSTAT (psx-spx "GPU I/O Ports", "GPUSTAT"): the GP0 FIFO holds
  * 16 words. A command that arrives while the GPU is busy waits in it and
@@ -103,26 +115,28 @@ static void gpu_account(void) {
  * and bit 28 (ready for a DMA block, the DMA2 request in mode 2) are 0;
  * bit 25 in mode 1 is 0 while the FIFO is full. Bit 27 (VRAM-to-CPU data
  * ready) comes on when GP0(C0h) starts. GP0(1Fh) raises its IRQ when it
- * runs. A linked-list DMA (mem.c) ends when its last word fits in the
- * FIFO, not when the drawing is done. The data words of GP0(A0h) and
- * GP0(C0h) still move at once; the transfer's time, counted from the
- * command's start, keeps the GPU busy after them. */
+ * runs. With [timing] dma on as well, DMA to the GPU waits for the GPU's
+ * request (mem.c, gpu_dma_request_at): a linked list sends its next node
+ * once the FIFO has taken the last one, blocks wait for bit 25. A list ends
+ * when its last word fits in the FIFO, not when the drawing is done. The
+ * data words of GP0(A0h) and GP0(C0h) still move at once; the transfer's
+ * time, counted from the command's start, keeps the GPU busy after them. */
 int g_timing_gpu;
 #define TQ 256                        /* cost unit: 1/256 GPU clock */
 #define T_CMD (16 * TQ)               /* every command that goes through the FIFO */
-#define T_PX_FLAT 214                 /* 0.835: untextured, opaque */
-#define T_PX_SEMI 324                 /* 1.265: untextured, semi-transparent */
-#define T_PX_TEX 92                   /* 0.36: textured, plus cache lines */
-#define T_TEX_LINE (20 * TQ)          /* a texture cache line loaded */
+#define T_PX_FLAT 211                 /* 0.824: untextured, opaque */
+#define T_PX_SEMI 319                 /* 1.246: untextured, semi-transparent */
+#define T_PX_TEX 113                  /* 0.441: textured, plus cache lines */
+#define T_TEX_LINE 4969               /* 19.41: a texture cache line loaded */
 #define T_TRI (64 * TQ)               /* triangle setup */
 #define T_TRI_ROW (3 * TQ)
 #define T_RECT_ROW (2 * TQ)
 #define T_LINE (16 * TQ)              /* line setup */
-#define T_FILL_ROW (3 * TQ)           /* fill: 8 pixels per clock plus this per row */
-#define T_COPY_PX (2 * TQ)
+#define T_FILL_ROW 122                /* fill: 8 pixels per clock plus 0.48 per row */
+#define T_COPY_PX 508                 /* 1.984 */
 #define T_COPY_ROW (38 * TQ)
-#define T_UPLOAD_PX 347               /* 1.355 */
-#define T_DOWNLOAD_PX 449             /* 1.752 */
+#define T_UPLOAD_PX 343               /* 1.340 */
+#define T_DOWNLOAD_PX 444             /* 1.734 */
 #define T_FIFO_WORDS 16
 #define TM_QN 1024
 static uint64_t tm_end;               /* the GPU is busy until this cycle */
@@ -130,6 +144,7 @@ static uint64_t tm_cost;              /* the current command's cost, in TQ */
 static uint64_t tm_rem;               /* fraction left over from the conversion to CPU cycles */
 static uint64_t tm_rd_ready;          /* GP0(C0h): data readable from this cycle */
 static uint64_t tm_rd_cost;           /* GP0(C0h): time to read the area, in CPU cycles */
+static uint64_t tm_xfer_start;        /* GP0(A0h): the GPU takes the data from this cycle */
 static struct { uint64_t start; int words; } tm_q[TM_QN];   /* commands waiting in the FIFO */
 static int tm_qh, tm_qn, tm_qwords;
 static uint64_t tm_overflows;
@@ -192,23 +207,6 @@ static int64_t tm_clip_rect(int x, int y, int w, int h, int *rows) {
     if (x2 < x1 || y2 < y1) { *rows = 0; return 0; }
     *rows = y2 - y1 + 1;
     return (int64_t)(x2 - x1 + 1) * (y2 - y1 + 1);
-}
-
-/* Cache lines loaded to texture px pixels in rows pixel rows, from a
- * footprint of tw x th texels drawn over sw screen pixels per row. Each row
- * loads the lines it crosses; a footprint that fits in one cache block is
- * loaded only once. */
-static uint64_t tm_tex_lines(int depth, int64_t px, int rows, int tw, int th, int sw) {
-    static const int per_line[3] = { 16, 8, 4 }, cw[3] = { 64, 32, 32 }, ch[3] = { 64, 64, 32 };
-    if (px <= 0) return 0;
-    if (tw < 1) tw = 1;
-    if (sw < 1) sw = 1;
-    uint64_t n = (uint64_t)px * (uint64_t)tw / ((uint64_t)sw * per_line[depth]) + (uint64_t)rows;
-    if (tw <= cw[depth] && th <= ch[depth]) {
-        uint64_t once = (uint64_t)((tw + per_line[depth] - 1) / per_line[depth] + 1) * (uint64_t)th;
-        if (once < n) n = once;
-    }
-    return n;
 }
 
 static void tm_pixels(int64_t px, int textured, int semi, uint64_t lines) {
@@ -695,12 +693,14 @@ static TcTab tc_tab;                  /* table of the primitive being drawn */
 static int tc_used;
 static uint32_t tc_hwflag;            /* HWM_TCACHE while drawing with tc_tab */
 
-static void tc_flush(void) {
+static uint32_t tm_tag[256];          /* the timing model's copy of the tags (tm_tex_tri) */
+static void tc_clear(void) {
     tc_nrec = 0; tc_rdany = 0; tc_nold = 0;
     memset(tc_rd, 0, sizeof tc_rd);
     memset(tc_tag, 0xFF, sizeof tc_tag);
     memset(tc_old, 0, sizeof tc_old);
 }
+static void tc_flush(void) { tc_clear(); memset(tm_tag, 0xFF, sizeof tm_tag); }
 
 /* texture page in use: a new base or a change to or from 4-bit empties it */
 static void tc_page(int tpx, int tpy, int depth) {
@@ -712,7 +712,7 @@ static void tc_page(int tpx, int tpy, int depth) {
 static void tc_check(void) {
     if (tc_nold && (tc_hw != g_gpu_hw || (g_gpu_hw && hw_tc_gen() != tc_gen))) {
         int px = tc_px, py = tc_py, f = tc_4;
-        tc_flush(); tc_px = px; tc_py = py; tc_4 = f;
+        tc_clear(); tc_px = px; tc_py = py; tc_4 = f;   /* the cache itself is unchanged */
     }
 }
 
@@ -1039,6 +1039,92 @@ static int tm_clip_edge(const double *in, int n, double *out, int axis, double l
     return m;
 }
 
+/* Timing model: texture cache lines a primitive loads. The cache's tags
+ * are followed as in tc_walk (row by row, left to right, each texel's line
+ * read before the next pixel), with tags of its own (tm_tag) that the same
+ * commands empty, so lines stay loaded from one primitive to the next.
+ * A row is walked a cache line at a time, not a pixel at a time: along a
+ * row the texel coordinates change linearly, so the pixels up to the next
+ * line boundary (16, 8 or 4 texels across, one texel down) all read the
+ * line already checked. A texture window breaks that, so then every pixel
+ * is checked. */
+static uint64_t tm_misses;
+static inline void tm_access(const DS *st, int u, int v, int tpx, int tpy, int depth) {
+    int x, y;
+    tc_texaddr(st, u, v, tpx, tpy, depth, &x, &y);
+    x &= 1023; y &= 511;
+    int l = tc_4 ? (((x >> 2) & 3) | ((y & 63) << 2)) : (((x >> 2) & 7) | ((y & 31) << 3));
+    uint32_t tag = ((uint32_t)y << 10) | (uint32_t)(x & ~3);
+    if (tm_tag[l] != tag) { tm_tag[l] = tag; tm_misses++; }
+}
+/* pixels from a plane value a (texel * 4096) stepping by g per pixel until
+ * a's texel crosses a multiple of 1 << lg (at most n) */
+static inline int64_t tm_run(int32_t a, int32_t g, int lg, int64_t n) {
+    if (!g) return n;
+    int64_t c = (int64_t)(a >> 12) >> lg, k;
+    if (g > 0) { int64_t b = ((c + 1) << lg) * 4096; k = (b - a + g - 1) / g; }
+    else { int64_t b = (c << lg) * 4096; k = (a - b) / -(int64_t)g + 1; }
+    return k < n ? k : n;
+}
+static uint64_t tm_tex_tri(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
+    DS st = cur_ds();
+    tc_page(pa->tpx, pa->tpy, pa->depth);
+    tm_misses = 0;
+    int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
+    if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
+    if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
+    if (v1.y < miny) miny = v1.y; if (v1.y > maxy) maxy = v1.y;
+    if (v2.y < miny) miny = v2.y; if (v2.y > maxy) maxy = v2.y;
+    int64_t area = edge(&v0, &v1, v2.x, v2.y);
+    if (area == 0) return 0;
+    if (area < 0) { Vtx t = v1; v1 = v2; v2 = t; }
+    if (minx < da_x1) minx = da_x1;
+    if (miny < da_y1) miny = da_y1;
+    if (maxx > da_x2) maxx = da_x2;
+    if (maxy > da_y2) maxy = da_y2;
+    if (minx > maxx || miny > maxy) return 0;
+    int bias[3];
+    int64_t dd[3];
+    tri_bias(&v0, &v1, &v2, bias, dd);
+    int X[3] = { v0.x, v1.x, v2.x }, Y[3] = { v0.y, v1.y, v2.y };
+    int A[3][5] = { { 0, 0, 0, v0.u, v0.v }, { 0, 0, 0, v1.u, v1.v }, { 0, 0, 0, v2.u, v2.v } };
+    int32_t gx[5], gy[5], base[5];
+    gpu_tri_planes(X, Y, A, gx, gy, base);
+    int lg = 4 - pa->depth, win = st.twmx || st.twmy;
+    for (int py = miny; py <= maxy; py++) {
+        int x0, x1;
+        if (!tri_span(&v0, &v1, &v2, bias, dd, minx, maxx, py, &x0, &x1)) continue;
+        uint32_t u = (uint32_t)base[3] + (uint32_t)gx[3] * (uint32_t)(x0 - v0.x) + (uint32_t)gy[3] * (uint32_t)(py - v0.y);
+        uint32_t v = (uint32_t)base[4] + (uint32_t)gx[4] * (uint32_t)(x0 - v0.x) + (uint32_t)gy[4] * (uint32_t)(py - v0.y);
+        for (int64_t left = (int64_t)x1 - x0 + 1; left > 0;) {
+            tm_access(&st, (int32_t)u >> 12, (int32_t)v >> 12, pa->tpx, pa->tpy, pa->depth);
+            int64_t n = win ? 1 : tm_run((int32_t)v, gx[4], 0, tm_run((int32_t)u, gx[3], lg, left));
+            u += (uint32_t)gx[3] * (uint32_t)n; v += (uint32_t)gx[4] * (uint32_t)n;
+            left -= n;
+        }
+    }
+    return tm_misses;
+}
+/* the same for a rectangle: one texel per pixel (flips as in tc_walk) */
+static uint64_t tm_tex_rect(int x0, int y0, int w, int h, int u0, int v0, int depth, int fx, int fy) {
+    DS st = cur_ds();
+    tc_page(tp_x, tp_y, depth);
+    tm_misses = 0;
+    int i0 = da_x1 - x0 > 0 ? da_x1 - x0 : 0, i1 = da_x2 - x0 < w - 1 ? da_x2 - x0 : w - 1;
+    int j0 = da_y1 - y0 > 0 ? da_y1 - y0 : 0, j1 = da_y2 - y0 < h - 1 ? da_y2 - y0 : h - 1;
+    int L = 16 >> depth, win = st.twmx || st.twmy;
+    for (int j = j0; j <= j1; j++) {
+        int v = fy ? v0 - j : v0 + j;
+        for (int i = i0; i <= i1;) {
+            int u = fx ? u0 + 1 - i : u0 + i;
+            tm_access(&st, u, v, tp_x, tp_y, depth);
+            int c = u & (L - 1);
+            i += win ? 1 : fx ? c + 1 : L - c;
+        }
+    }
+    return tm_misses;
+}
+
 static void tm_triangle(const Vtx *v0, const Vtx *v1, const Vtx *v2, const PolyAttr *pa) {
     double p[2][2 * 8];
     int n = 3;
@@ -1060,21 +1146,7 @@ static void tm_triangle(const Vtx *v0, const Vtx *v1, const Vtx *v2, const PolyA
     int rows = (int)(yhi - ylo);
     if (px <= 0) return;
     tm_cost += (uint64_t)rows * T_TRI_ROW;
-    uint64_t lines = 0;
-    if (pa->textured) {
-        int umin = v0->u, umax = v0->u, vmin = v0->v, vmax = v0->v, xmin = v0->x, xmax = v0->x;
-        const Vtx *o[2] = { v1, v2 };
-        for (int k = 0; k < 2; k++) {
-            if (o[k]->u < umin) umin = o[k]->u;
-            if (o[k]->u > umax) umax = o[k]->u;
-            if (o[k]->v < vmin) vmin = o[k]->v;
-            if (o[k]->v > vmax) vmax = o[k]->v;
-            if (o[k]->x < xmin) xmin = o[k]->x;
-            if (o[k]->x > xmax) xmax = o[k]->x;
-        }
-        lines = tm_tex_lines(pa->depth, px, rows, umax - umin + 1, vmax - vmin + 1, xmax - xmin + 1);
-    }
-    tm_pixels(px, pa->textured, pa->semi, lines);
+    tm_pixels(px, pa->textured, pa->semi, pa->textured ? tm_tex_tri(*v0, *v1, *v2, pa) : 0);
 }
 
 static void cmd_polygon(void) {
@@ -1285,7 +1357,7 @@ static void cmd_rect(void) {
         int rows;
         int64_t px = tm_clip_rect(x0, y0, w, h, &rows);
         tm_cost += (uint64_t)rows * T_RECT_ROW;
-        tm_pixels(px, textured, semi, textured ? tm_tex_lines(depth, px, rows, w, rows, w) : 0);
+        tm_pixels(px, textured, semi, textured ? tm_tex_rect(x0, y0, w, h, u0, v0, depth, rect_flip_x, rect_flip_y) : 0);
     }
     if (g_gpu_hw) {
         /* texel of pixel (x, y), as the software path below (integer planes) */
@@ -1547,6 +1619,7 @@ void gpu_gp0(uint32_t v) {
             gpu_clk_pending = 0;
             uint64_t start = tm_account(nospace ? 0 : cmd_need);
             if (op >= 0xC0 && op < 0xE0) tm_rd_ready = start;
+            if (op >= 0xA0 && op < 0xC0) tm_xfer_start = start;
             if (op == 0x1F) {
                 if (start > g_cpu.cyc) sched_set(EV_GPU, start, tm_irq_event);
                 else tm_irq_event(start);
@@ -1628,6 +1701,29 @@ uint32_t gpu_read(void) {
         gpuread_latch = v;
     }
     return gpuread_latch;
+}
+
+/* DMA pacing (mem.c, [timing] dma and gpu both on): the cycle from which
+ * the GPU asks for the next block of a CPU-to-GPU transfer (GPUSTAT bit 25,
+ * see gpu_stat), or 0 if it asks now. Direction 2: once the GPU is ready
+ * for a block (bit 28): idle, or running a CPU-to-VRAM copy that waits for
+ * its data. Direction 1: once the FIFO is not full. */
+uint64_t gpu_dma_request_at(void) {
+    if (!g_timing_gpu) return 0;
+    tm_prune();
+    if (dma_dir == 2) {
+        uint64_t t = xfer_active ? tm_xfer_start : tm_end;
+        return t > g_cpu.cyc ? t : 0;
+    }
+    if (dma_dir == 1) {   /* the commands waiting leave room when they start */
+        int w = tm_qwords;
+        for (int j = 0; j < tm_qn && w >= T_FIFO_WORDS; j++) {
+            int k = (tm_qh + j) % TM_QN;
+            w -= tm_q[k].words;
+            if (w < T_FIFO_WORDS) return tm_q[k].start;
+        }
+    }
+    return 0;
 }
 
 uint32_t gpu_stat(void) {

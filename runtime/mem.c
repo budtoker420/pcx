@@ -179,19 +179,23 @@ static uint16_t dma_walk;
  * matching transfer mode. A program reading MADR, BCR or CHCR, or the
  * target memory, in between sees the transfer part done.
  *
- * The GPU's DMA request does not hold GPU blocks or list nodes back. On the
- * console the GPU asks for data only while its 16-word FIFO has room, so a
- * list lasts about as long as its drawing. But both renderers draw a GP0
- * command into VRAM the moment it arrives, so holding nodes back moves the
- * pixels later by the drawing model's time, and that model is not exact
- * enough for it: Tekken 3 draws its fights into the displayed buffer
- * (GP1(05h) start 0 every frame) from about a quarter of the frame on, and
- * the model puts the end of that list after the next vertical blank, so the
- * nodes left at the blank (the front-most ordering-table entries: the
- * fighters' limbs) were drawn after the picture was taken and covered by the
- * next frame's background. Nodes therefore move at the DMA's own pace (bus
- * time and gap); the channel still completes when the GPU's FIFO takes the
- * last word (g_gpu_busy_until), as without this model.
+ * GPU blocks and list nodes wait for the GPU's DMA request when the GPU
+ * timing model is on too ([timing] gpu): the GPU asks for data only while
+ * its 16-word FIFO has room (psx-spx "GPUSTAT" bits 25 and 28), so a list
+ * lasts about as long as its drawing. A list node moves once the FIFO has
+ * taken the node before (g_gpu_busy_until); a sync-mode-1 block once
+ * gpu_dma_request_at() says the GPU asks (idle, or running the CPU-to-VRAM
+ * copy the data is for). Both renderers draw a GP0 command into VRAM the
+ * moment it arrives, so the pixels land when the model says the GPU draws
+ * them. That needs the drawing model to be close: Tekken 3 draws its fights
+ * into the displayed buffer (GP1(05h) start 0 every frame), starting about
+ * a quarter of the frame after the vertical blank. With the earlier model
+ * (texture cache lines estimated, about twice too many) the list ran past
+ * the next blank and the last nodes (the front-most ordering-table entries:
+ * the fighters' limbs) were drawn after the picture was taken, so nodes then
+ * moved at the DMA's own pace. With the cache lines followed (gpu.c) the
+ * list ends about 100000 cycles before the blank. The channel completes
+ * when the GPU's FIFO takes the last word.
  *
  * DPCR priorities (psx-spx): each channel has a 3-bit priority, 0 the
  * highest; channels with the same priority are ranked by number, DMA6
@@ -214,6 +218,7 @@ static struct {
     uint64_t next;       /* cycle the next unit may start */
 } dg[7];
 static int dg_pumping;
+extern int g_timing_gpu;
 
 static int dg_any(void) {
     for (int ch = 0; ch < 7; ch++) if (dg[ch].on) return 1;
@@ -283,8 +288,8 @@ static void dg_node(int ch) {
         dg[ch].addr = hdr & 0x1FFFFC;
         dma_madr[ch] = hdr & 0xFFFFFF;
         dg[ch].next = t + DMA_BLOCK_GAP;
-        /* not held back by the GPU's FIFO (see above) */
-        if (cnt) return;
+        /* the next node moves once the GPU's FIFO has taken this one (see above) */
+        if (cnt) { if (g_timing_gpu && g_gpu_busy_until > dg[ch].next) dg[ch].next = g_gpu_busy_until; return; }
         if (run + 1 >= DMA_NODE_RUN || (ram_rd(dg[ch].addr) >> 24)) return;
     }
 }
@@ -309,6 +314,10 @@ static void dg_step(int ch) {
             if (t > g_cpu.cyc) { dg[ch].next = t; return; }
         }
         dg[ch].dev = 0;
+    }
+    if (ch == 2 && sync == 1 && from_ram && g_timing_gpu) {   /* the GPU's DMA request (see above) */
+        uint64_t r = gpu_dma_request_at();
+        if (r > g_cpu.cyc) { dg[ch].next = r; return; }
     }
     if (ch == 4 && sync == 1 && !spu_dma_request(from_ram)) {   /* the SPU left the DMA mode */
         dg[ch].wait = 1; spu_pending = 1;

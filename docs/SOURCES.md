@@ -54,7 +54,12 @@ check the runtime against the documented behaviour of the hardware.
   `tools/ps1tests.py`, and the results are in `docs/hardware-tests.md`. No
   file of the suite is in this repository. The source of gpu/clut-cache was
   read to learn what each of its rows draws (the CLUT cache rules in
-  `runtime/gpu.c` come from its console image).
+  `runtime/gpu.c` come from its console image). The sources of gpu/bandwidth and
+  gpu/benchmark were read to learn what they draw and how they time it:
+  the GPU drawing-time model in `runtime/gpu.c` is fitted to gpu/bandwidth's
+  console log and checked against gpu/benchmark's console screenshot (100
+  flat triangles, 10.52 ms). psx-spx gives no drawing rates ("GPU polygon
+  rendering time is unknown", `dmachannels.md`).
 
 ## Data tables taken from public documentation
 
