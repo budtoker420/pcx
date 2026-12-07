@@ -544,14 +544,13 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-/* the console that runs a platform's games (GameInfo.platform; the numbers
- * are library.c's PLATFORM_* values) */
+/* the console that runs a platform's games (GameInfo.platform) */
 int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n);   /* library.c */
 
 static const Core *core_for_platform(int platform) {
     switch (platform) {
-    case 1: return &ps1_core;
-    case 2: return &ps2_core;
+    case PLATFORM_PS1: return &ps1_core;
+    case PLATFORM_PS2: return &ps2_core;
     }
     return NULL;
 }
