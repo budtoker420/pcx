@@ -199,3 +199,20 @@ psx-spx.
   against recorded hardware output. No emulator source (GPL or otherwise)
   was read or copied.
 - **ps2sdk / gsKit headers** (ps2dev): register numbers and PSM values only.
+
+### PS2 disc image, CDVD drive and boot (`ps2_disc.c`, `cdvd.c`, `ps2_core.c`, `ee_kernel.c`)
+
+- **ECMA-119 / ISO 9660**: volume descriptors, directory records, the
+  `;1` version suffix. Raw CD sector layout (sync, header, mode 2 subheader,
+  user data, EDC/ECC) from the public CD-ROM format description.
+- **ps2tek** (psi-rockin), CDVD section: register map, N and S command lists,
+  interrupt reasons, drive status values, the DVD sector format. Unverified
+  parts are marked in `docs/ps2-hardware.md`.
+- **ps2sdk / libcdvd headers** (ps2dev): the register offsets, command
+  numbers, disc-type and drive-status values, error codes, and the EE kernel
+  syscall numbers (SetSyscall, Get/SetOsdConfigParam, GetRomName, ExecPS2,
+  LoadExecPS2, SetAlarm, Deci2Call, the TLB calls) with the `osd_config` bit
+  fields. Where a number was not in the headers (the OSD
+  configuration and ROM name calls), it was identified from how a program
+  uses the call, never from emulator source.
+- No emulator source (GPL or otherwise) was read or copied.

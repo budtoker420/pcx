@@ -142,19 +142,72 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| ELF loading (PT_LOAD), start at the entry point | implemented | `--ps2-elf` |
+| ELF loading (PT_LOAD), start at the entry point | implemented | `--ps2-elf`, or the BOOT2 program of a disc (read through `ps2_disc_find`, argv[0] = the BOOT2 path, handed over by SetupThread) |
 | SetupThread, SetupHeap, EndOfHeap, FlushCache, GetMemorySize, MachineType | implemented | |
 | Threads: Create/Delete/Start/Exit/ExitDelete/Terminate, ChangePriority, Rotate, ReleaseWait, Sleep/Wakeup/CancelWakeup, Suspend/Resume, ReferThreadStatus, Enable/DisableDispatch | implemented | priority scheduling, FIFO within a priority; the i-forms share the code |
 | Semaphores: Create/Delete/Signal/Wait/Poll/ReferSemaStatus | implemented | |
 | INTC handlers: AddIntcHandler(2), RemoveIntcHandler, EnableIntc, DisableIntc | implemented | ordering (front, back, relative) and "a negative result ends the chain" per the tests; only VBLANK (causes 2, 3) ever fires |
 | DMAC handlers: AddDmacHandler, RemoveDmacHandler, EnableDmac/DisableDmac (and the i-forms) | implemented | ordering and the negative-result rule per the tests; the status bit is cleared after the handlers run |
-| Alarms, SBUS handlers, VTLB/V-common handlers | missing | accepted and ignored (logged once) |
+| Alarms: SetAlarm, ReleaseAlarm (and the i-forms) | implemented | a tick is one horizontal line (18743 EE cycles); the handler runs once, from `ee_kernel_run`, between slices |
+| SBUS handlers, VTLB/V-common handlers (0x0A-0x0F) | missing | accepted and ignored (logged once) |
+| SetSyscall | implemented | a number set to guest code runs that code (kernel-style call: only v0 comes back, COP0 changes stay); how commercial start-up code patches the kernel (0x5A copies code into kernel RAM, 0x5B looks up handlers there) |
+| ExecPS2, LoadExecPS2 | implemented | LoadExecPS2 reads `cdrom0:` files from the disc; the kernel forgets threads, semaphores, handlers, alarms and SetSyscall patches, then starts the new program on a fresh main thread with the given arguments |
+| GetOsdConfigParam, SetOsdConfigParam, GetRomName (0x4B, 0x4A, 0x4C) | implemented | the OSD word is a retail North American console's default (English, version 1); the ROM name is `rom0:ROMVER` |
+| Deci2Call (0x7C) | stub | Open fails (no DECI2 host, programs then skip their DECI2 output), KPuts prints to the console, the rest returns 0 |
+| TLB calls (PutTLBEntry, SetTLBEntry, GetTLBEntry, ProbeTLBEntry and the i-forms, RFU060: 0x5C-0x63), PSMode, ExecOSD | stubs | the TLB is not modelled (addresses map straight through); ExecOSD ends the run |
 | SetGsCrt, GsGetIMR/GsPutIMR | implemented | SetGsCrt sets SMODE2 (interlace, frame read), PMODE.CRTMD and the video mode; GsPutIMR returns the old IMR |
-| SetVSyncFlag, SetSyscall | stubs | |
+| SetVSyncFlag | implemented | at each VBLANK start the flag word is set to 1 and the second word gets the GS field bit |
 | GS interrupt (INTC cause 0) | implemented | raised when a CSR flag is set and unmasked in IMR; its handlers run at the next VBLANK edge, not instantly |
 | Console: syscall 0x75 (string), SIO TX register, and printf through the SIF FILEIO stand-in | implemented | to `--tty` and the log |
 | Exit | implemented | ends the run |
 | Everything else | missing | each unimplemented syscall is logged once with its number and returns 0 |
+
+## Disc and CDVD (R5)
+
+**Disc image** (`ps2_disc.c`). `.iso` files (2048-byte sectors), and `.bin`
+files, alone or through a `.cue` sheet (its first FILE line), with raw
+2352-byte sectors in mode 1 or mode 2 form 1: the sector size and the offset of
+the user data are found from where `CD001` sits in sector 16. The rest of the
+emulator sees 2048-byte user-data sectors only. The file stays open and is read
+with 64-bit offsets. A raw image is a CD; an `.iso` of more than 360000
+sectors (the 80-minute CD size) is a DVD, a smaller one is taken for a CD
+(a small DVD image is therefore reported as a CD; reads work either way). A
+dual-layer image holds both layers in one file: the primary volume
+descriptor's size V is layer 0, and layer 1 (starting at LSN V) must carry a
+descriptor of its own at V + 16; if it does, V is the layer-1 start. No dual-layer image was available to test
+this. File lookup walks ISO 9660 directories (case-insensitive, `;1` optional,
+`cdrom0:` prefix and either slash accepted).
+
+**rom0 files** (`ps2_rom0_file`): ROMVER and EXTINFO only. Values are those of
+a late retail North American model (ROM version 2.20, region A, type C, date
+2005-06-20; EXTINFO carries the same date and version in BCD). Only the layout
+of ROMVER is documented publicly; the contents are plausible, not from a dump.
+
+**CDVD drive** (`cdvd.c`), registers at IOP 0x1F402000 as in libcdvd:
+
+| Part | Status | Notes |
+| --- | --- | --- |
+| N commands 0x00-0x04 (nop, standby, pause, stop, seek) | implemented | standby from a stopped drive takes 500 ms (spin-up) |
+| N commands 0x06 (CD read) and 0x08 (DVD read) | implemented | 11 parameters (LSN, count, retries, spindle byte, sector-size byte). CD sectors come as 2048, 2328 or 2340 bytes; DVD sectors as 2064 bytes (ID, IED, CPR_MAI, data, EDC; the PSN is LSN + 0x30000). An out-of-range read fails with error 0x30 |
+| N command 0x09 (get TOC) | implemented | CD: lead-in points A0, A1, A2 and track 1 (1024 bytes); DVD: 2064-byte descriptor with the layer count and last PSN of each layer. The byte layout is from memory of the public notes and unverified |
+| N commands 0x05, 0x07, 0x0C, 0x0E (CDDA, read key) | stubs | complete at once without data |
+| Break (register 07) | implemented | ends the command with a "complete" interrupt |
+| S commands | partial | version (3.6.2), tray request (no change), read clock (host time), NVM read/write (volatile, zeros), media mode, power off, i.Link ID, model name, config block (zeros); every other number is logged once and answered with one status byte of 0 |
+| Registers: ready (05), error (06), interrupt reason (08, write 1 to clear), drive status (0A), disc type (0F: 0x01 for the first 100 ms, then 0x12 CD / 0x14 DVD), S status (17) | implemented | the key registers 38-3A only store what is written |
+| IOP INTC bit 2 | implemented | raised for every new reason bit: data ready (1) per sector, complete (2), error (0x10) |
+| Data to the IOP | implemented | a 128 KB FIFO, drained by `cdvd_dma_read` (IOP DMA channel 3); reading pauses while it is full |
+| Timing | approximate | seek 6 ms + up to 80 ms by distance (DVD), 10 + 110 ms (CD), +30 ms across the layer break; sectors every 1/2028 s (DVD) or 1/1200 s (CD) at full speed, slower for the spindle byte settings 1x, 2x, 4x, 12x |
+| Not modelled | missing | CDDA audio, subchannel data, disc swap and tray, DVD copy-protection (key registers), media-mode switching, read retries |
+
+**Booting a disc** (`ps2_core.c`). `ps2_boot` opens the image, reads
+SYSTEM.CNF (`BOOT2`, `VER`, `VMODE`), loads the BOOT2 program into EE RAM the
+way `--ps2-elf` files are loaded, passes its path as argv[0], and sets the
+video mode (VMODE PAL: mode 3 and 50 Hz frames, anything else NTSC) before the
+program starts. Library entries for PS2 discs now start the PS2 core.
+
+Test disc status: the program loads and runs, answers its own kernel
+patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, and then
+waits for the IOP to come back up after the program's IOP reboot request.
 
 ## IOP stand-in (temporary)
 
