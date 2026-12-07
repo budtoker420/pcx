@@ -208,8 +208,11 @@ program starts. Library entries for PS2 discs now start the PS2 core.
 Test disc status: the program loads and runs, answers its own kernel
 patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, requests the
 IOP reboot with the disc's module image (the IOP section below), binds the
-modules' RPC servers after it and then ends itself with Exit; what the
-CDVD servers answer to its first calls is not yet checked.
+modules' RPC servers, initialises LOADFILE (see below), loads its IOP modules
+(sound, pad, memory card, streaming) from the disc, reads its files through
+CDVD and shows the first boot screen (the publisher text on black). Beyond
+that it reads EE addresses above the 32 MB of RAM in a long loop; not yet
+investigated.
 
 ## IOP (R5: runtime/ps2/iop*.c)
 
@@ -266,6 +269,15 @@ SIFMAN, SIFCMD, IOMAN, FILEIO, TIMEMANI, CDVDMAN, CDVDFSV and EESYNC; the
 image's kernel modules (THREADMAN, MODLOAD, LOADFILE, ROMDRV) are ignored
 because their real versions need the ROM's private kernel structures. Library
 functions that are imported but not implemented are logged once and return 0.
+
+LOADFILE function 255 (init) answers the 4-byte tag "2210", which the EE-side
+library compares before it loads any module. SPU2: each core's STATX (0x344,
+0x744) always reads 0x80 (ready, not busy), other registers are storage, so the
+sound library's reset polling ends at once.
+
+Thread switches save the branch target (a thread cut off in a delay slot goes on
+to it) and complete a load that is still in its delay slot; without that a thread
+ran into zeroed memory.
 
 Known gaps: SPU2, SIO2, pads and memory cards are R6; `sceSifGetOtherData`
 copies from EE memory at once instead of through the EE; the reply to
