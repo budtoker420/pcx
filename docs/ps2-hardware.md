@@ -95,7 +95,7 @@ not included in this repository).
 | 32 MB RAM; kseg0/kseg1; 0x20000000 uncached and 0x30000000 uncached-accelerated views | implemented | |
 | 16 KB scratchpad at 0x70000000 | implemented | |
 | I/O window 0x10000000: INTC (STAT, MASK), SIO TX (0x1000F180 to the console), DMAC and timer registers | partial | see the DMAC and timers tables; any other register is logged once and reads 0 |
-| SIF registers (0x1000F2xx and the kernel SifSetReg/SifGetReg) | partial | the IOP side is always "up"; see the IOP stand-in below |
+| SIF registers (0x1000F2xx and the kernel SifSetReg/SifGetReg) | implemented | shared with the IOP's 0x1D000000 block; see the IOP section |
 | VU memories (0x11000000), GS registers (0x12000000), IOP RAM window, BIOS ROM window | partial | plain storage, zeros or log-once; no function |
 | RAM above 32 MB, mirrors | missing | |
 
@@ -206,17 +206,74 @@ video mode (VMODE PAL: mode 3 and 50 Hz frames, anything else NTSC) before the
 program starts. Library entries for PS2 discs now start the PS2 core.
 
 Test disc status: the program loads and runs, answers its own kernel
-patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, and then
-waits for the IOP to come back up after the program's IOP reboot request.
+patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, requests the
+IOP reboot with the disc's module image (the IOP section below), binds the
+modules' RPC servers after it and then ends itself with Exit; what the
+CDVD servers answer to its first calls is not yet checked.
 
-## IOP stand-in (temporary)
+## IOP (R5: runtime/ps2/iop*.c)
 
-Programs built with the ps2sdk C library print through a SIF RPC to the IOP's
-FILEIO server. Until the IOP exists (R5), `ee_sif.c` plays the server for
-`write` to file descriptors 1 and 2 only, and completes bind and call requests
-the way the IOP's replies would (marks the request packet free, runs the
-client's end function, signals its semaphore). Everything else it is asked
-returns 0 and is logged.
+The IOP is a MIPS R3000A at 36.864 MHz (one eighth of the EE clock) with 2 MB
+of RAM (also visible to the EE at 0x1C000000). `iop_cpu.c` is the interpreter
+(a separate copy of the idea in the PS1 core: no GTE, PRId 0x1F, one cycle per
+instruction, no instruction cache), `iop_mem.c` the register window and
+devices, `iop_sif.c` the SIF, `iop_hle*.c` and `iop_thread.c` the kernel.
+Written from ps2tek and the public ps2sdk headers (library function numbers,
+structure layouts, error codes, register addresses); no emulator source.
+
+There is no BIOS. At power-on `iop_reset` leaves the IOP as a console would
+be after start-up: the ROM modules are C functions that guest code reaches
+through one-word BREAK stubs (code >= 0x10000) inside genuine IRX export
+tables, so a module loaded from a disc links to them exactly as it links to
+another module. The disc's own `IOP reboot` (EE `SifIopReset("rom0:UDNL
+cdrom0:...IOPRP...IMG")`, received as the SIF RESET_CMD) reboots the IOP,
+reads the image (a ROM directory of modules) with `ps2_disc_find` and
+replaces the built-in modules of the same name by the image's, which then run
+for real on the emulated IOP.
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| R3000A: all MIPS I integer instructions, load delay slots, delay slots, overflow traps, LWL/LWR/SWL/SWR, isolated cache stores ignored | implemented | exceptions other than interrupts end the faulting thread (there is no ROM exception code) |
+| Interrupts | implemented | taken between instructions when SR.IEc is set; INTC I_STAT/I_MASK/I_CTRL (reading I_CTRL clears it, as in the PS1 documentation); the HLE INTRMAN acknowledges a source, then runs its handler (a guest function or C) nested with interrupts off |
+| DMA channels 0-13, DPCR/DICR, DPCR2/DICR2 | partial | channel 3 pulls from `cdvd_dma_read` and retries until all bytes came; 2, 9, 10 are the SIF channels; OTC (6) is real; the others (SPU2, SIO2, DEV9, MDEC, PIO) finish at once without moving data (R6). DICR2 has one slot per channel above 6 in a field: the SIF1 driver's enable bit is 18, so channels 8-13 use bits 0-5 and channel 7 bit 6 (inferred from the real SIFMAN's writes, not documented) |
+| Root counters 0-5 | implemented | 16 and 32 bit counters, target and overflow flags and interrupts, prescalers; the pixel clock and HBLANK sources run at fixed NTSC rates; gating (mode bits 0-2) is ignored |
+| VBLANK, EVBLANK | implemented | INTC bits 0 and 11 at the start and end of the blanking interval; the VBLANK module's waits and handlers |
+| CDVD registers (0x1F402000) | forwarded | to `cdvd_io_rd/wr` |
+| SPU2 (0x1F900000), SIO2 (0x1F808200), DEV9 (0x1F802000) | stand-ins | plain storage; any other unknown register is logged once |
+| SIF: MSCOM, SMCOM, MSFLG, SMFLG, CTRL, BD6 | implemented | MSFLG and SMFLG set bits from their own side and clear from the other; CTRL is stored |
+| SIF0 (IOP DMA 9 to EE DMAC channel 5) | implemented | the IOP's tag is four words (address, end/IRQ in bits 31/30, word count, then the EE's 64-bit DMAtag); the EE side reads the tag from the FIFO (destination chain) |
+| SIF1 (EE DMAC channel 6 to IOP DMA 10) | implemented | the EE's tag is sent with TTE; its upper 64 bits are the IOP's tag (address, IRQ and end flags, word count); the channel stops on the end flag, raises its DMA interrupt on the IRQ flag |
+| SIF2 | implemented | plain block either way, untested |
+| FIFOs | approximation | 32 quadwords each; a full FIFO stalls the sender |
+| EE kernel calls SifSetDma, SifDmaStat, SifSetDChain, SifSetReg, SifGetReg | implemented | SifSetDma builds a tag chain in EE RAM at 0x4000 and runs channel 6; transfers queue; SifDmaStat is -1 once complete |
+
+HLE ROM modules (C): SYSMEM (first-fit allocator), LOADCORE (RegisterLibraryEntries,
+Release, link, reboot-notify handlers, the IRX linker and loader: ELF type
+0xFF80, relocations R_MIPS_32/26/HI16/LO16, import tables patched to `j`
+stubs), INTRMAN, EXCEPMAN (stubs), DMACMAN, SSBUSC, SYSCLIB, HEAPLIB, STDIO
+(to the log), VBLANK, TIMRMAN, SECRMAN (stubs), THREADMAN (threads with a
+priority scheduler, semaphores, event flags, mailboxes, fixed pools, delays,
+alarms), SIFMAN, SIFCMD (commands, RPC server engine with the real
+structures), IOMAN (device list only), FILEIO (open, close, read, write,
+lseek on host:, cdrom0: and rom0:; stdout and stderr go to `--tty`),
+LOADFILE (load and start a module from rom0:, host: or cdrom0:, from a
+buffer, stop, unload, search by name, load an ELF into EE memory), the IOP
+heap server and the ROM CDVD servers (0x80000592-0x8000059A, answering
+zero until the disc's CDVDFSV replaces them). The `rom0:` and `tty` devices
+are registered with IOMAN as real iop_device_t structures. A module that
+the disc's image provides replaces the built-in one of the same name for
+SIFMAN, SIFCMD, IOMAN, FILEIO, TIMEMANI, CDVDMAN, CDVDFSV and EESYNC; the
+image's kernel modules (THREADMAN, MODLOAD, LOADFILE, ROMDRV) are ignored
+because their real versions need the ROM's private kernel structures. Library
+functions that are imported but not implemented are logged once and return 0.
+
+Known gaps: SPU2, SIO2, pads and memory cards are R6; `sceSifGetOtherData`
+copies from EE memory at once instead of through the EE; the reply to
+INIT_CMD with option 1 is a SET_SREG(0, 1) as the test programs need it, not
+checked against hardware; the thread scheduler has no time slicing and
+exceptions inside a thread end it; interrupt priority is by INTC bit number;
+timings are approximate (every instruction one cycle, DMA unmetered).
+
 ## GS local memory and drawing (`gs_mem.c`, `gs_draw.c`)
 
 The GS software rasteriser is the reference renderer. `tools/gs_selftest.c`

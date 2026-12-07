@@ -216,3 +216,24 @@ psx-spx.
   configuration and ROM name calls), it was identified from how a program
   uses the call, never from emulator source.
 - No emulator source (GPL or otherwise) was read or copied.
+
+### PS2 IOP, SIF and the IOP's ROM modules (`iop*.c`, `ee_sif.c`)
+
+- **ps2tek** (psi-rockin), IOP and SIF sections: the IOP memory map, interrupt
+  sources, DMA channel numbers and register layout, the root counters, the SIF
+  registers and the DMA tag formats. The one inferred item (the DICR2 slot per
+  channel) is marked in `docs/ps2-hardware.md`.
+- **ps2sdk headers** (ps2dev, public): the IOP library function numbers
+  (loadcore, sysmem, intrman, dmacman, thbase, thsemap, thevent, thmsgbx,
+  thfpool, sifman, sifcmd, ioman, timrman, vblank, sysclib, heaplib, stdio),
+  error codes, the IRX import/export table layouts (`irx.h`), the SIF command and
+  RPC packet and structure layouts (`sifcmd-common.h`, `sifrpc-common.h`),
+  the SIF register names and flag bits, and the FILEIO function numbers.
+  The layouts of the LOADFILE and IOP heap RPC arguments, the ROMDIR file
+  format of an IOPRP image and the EE's SIF command data were taken from
+  how real programs and modules use them (disassembly of programs and modules
+  run only inside PCX), not from emulator source.
+- **The IRX file format**: ELF type 0xFF80, the .iopmod section, SHT_REL
+  relocations, as publicly documented.
+- No emulator source (GPL or otherwise) was read or copied.
+
