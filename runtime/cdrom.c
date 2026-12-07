@@ -210,6 +210,14 @@ static int track_of(uint32_t lba) {
  * the disc and are not an error. */
 static int seek_out_of_disc(uint32_t lba) { return lba < 0x80000000u && lba >= disc_sectors; }
 
+/* Seek commands (SeekL/SeekP) are accepted into the lead-out up to 74:00:00
+ * even when the image ends earlier (the ps1-tests console seeks a 70:25 disc
+ * to 74:00:00 and fails at 74:30:00); ReadN/ReadS still fail at the lead-out. */
+#define SEEK_LIMIT_LBA (74u * 4500u - 150u)
+static int seek_cmd_out_of_disc(uint32_t lba) {
+    return seek_out_of_disc(lba) && lba > SEEK_LIMIT_LBA && lba > disc_sectors;
+}
+
 static int add_file(const char *path) {
     if (ndfiles >= MAX_TRACKS) return 0;
     FILE *f = fopen(path, "rb");
@@ -896,7 +904,7 @@ static void exec_command(uint8_t c) {
             stat = (stat & ~0xE4) | 0x40;
             if (seek_pending) {
                 seek_pending = 0;
-                if (seek_out_of_disc(seek_target)) {
+                if (seek_cmd_out_of_disc(seek_target)) {
                     seek_failed = 1;
                     seek = seek_time(cur_lba, disc_sectors);
                     LOGN(2, "CD seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
@@ -971,7 +979,11 @@ static void second_response(uint8_t c) {
     case 0x15: case 0x16:
         stat &= ~0x40;
         if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
-        if (c == 0x15) header_at(cur_lba);                              /* SeekL finds the data header */
+        if (c == 0x15) {                                                /* SeekL finds the data header */
+            /* outside the image (pregap, lead-out) the console reports the sector before the target */
+            int outside = cur_lba >= 0x80000000u || cur_lba >= disc_sectors;
+            header_at(outside ? cur_lba - 1 : cur_lba);
+        }
         park_ofs = c == 0x15 ? ((mode & 0x80) ? PARK_SEEKL_2X : PARK_SEEKL_1X)
                              : ((mode & 0x80) ? PARK_SEEKP_2X : PARK_SEEKP_1X);
         resp1(2, stat);
