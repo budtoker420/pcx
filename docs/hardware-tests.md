@@ -54,7 +54,7 @@ images are identical pixel for pixel.
 | cpu/access-time | fail | No assertions; the log lists cycles per load for 17 regions and 3 widths. 5 of 22 lines match with either setting (the fractions differ). By default (`[timing] memory = 0`) every load costs one cycle, so every region prints 1.0 (console 1-56). With `[timing] memory = 1` (`memtime.c`, see below) PCX prints RAM 5, BIOS ROM and expansion 1 7 / 13 / 25 (8 / 16 / 32 bits), expansion 3 6 / 6 / 10, CD-ROM 8 / 14 / 26, I/O ports 3, scratchpad and cache control 1, as on the console (within its 0.0-0.2 cycle noise). Still off by one: expansion 2 (12 / 27 / 57, console 11 / 26 / 56) and the SPU (18 / 18 / 40, console 18 / 18 / 39), from the recovery period after each access, which the test's loop does not quite cover in PCX. The fractions (hundredths of a cycle per load over 100 loads) come from instruction cache misses in the measuring code; with `[timing] cpu = 1` PCX's fractions move (0-27 hundredths), but they do not follow the console's, whose BIOS runs code of its own between measurements and evicts other lines. Still 5 of 22 lines. |
 | cpu/code-in-io | pass | Code in the scratchpad, the MDEC ports and the interrupt registers raises a bus error (IBE). Code in the DMA and SPU registers runs, as on the console. |
 | cpu/cop | pass | COP1-3 and LWC/SWC with the SR.CUn bit clear raise coprocessor unusable (LWC0/SWC0 need CU0 even in kernel mode). The invalid COP0 command `43E00000` does nothing on the console (no exception), and PCX does the same. Reserved instructions raise RI. The test's hook at kernel address 300h is called with the TCB holding EPC and Cause. |
-| cpu/io-access-bitwidth | fail | 51 of 64 lines match (was 40). Fixed: expansion 2 reads FFh, 16/32-bit CD-ROM stores become byte writes to the same port, the MDEC status after reset, SIO1 mode read-back. An 8/16-bit store to an I/O register now passes the CPU's whole register (`cpu.c`, `recomp.h`), so the DMA registers get the full value. JOY_MODE keeps only bits 0-5 and 8 (`sio.c`). Still wrong: no BIOS ROM to read (HLE BIOS), no open-bus upper halves (I_MASK, timers, SIO_CTRL) or expansion 3 pattern, GPUSTAT idle value (`gpu.c`). 32-bit stores to JOY_CTRL, SIO_CTRL and SPUCNT crash the console; PCX does not. |
+| cpu/io-access-bitwidth | fail | 53 of 64 lines match (was 40, then 51). Fixed: expansion 2 reads FFh, 16/32-bit CD-ROM stores become byte writes to the same port, the MDEC status after reset, SIO1 mode read-back. An 8/16-bit store to an I/O register now passes the CPU's whole register (`cpu.c`, `recomp.h`), so the DMA registers get the full value. JOY_MODE keeps only bits 0-5 and 8 (`sio.c`). Still wrong: no BIOS ROM to read (HLE BIOS), no open-bus upper halves (I_MASK, timers, SIO_CTRL) or expansion 3 pattern, GPUSTAT idle value (`gpu.c`). 32-bit stores to JOY_CTRL (1F80104Ah), SIO_CTRL (1F80105Ah) and SPUCNT (1F801DAAh) are misaligned: the console raises an address error (AdES), and so does PCX now (`cpu.c:mem_fault`). The test's A(40h) hook skips the store; the store sits in the delay slot of `jr ra`, so the hook's EPC+4 lands on the store again (without BD), which faults a second time (the same steps the console takes with this hook). The JOY_CTRL and SPUCNT "--CRASH--" lines now match; SIO_CTRL's line still differs in its 8/16-bit columns (open bus). The 32-bit reads in the test are `lwl`/`lwr` pairs (the compiler knew the addresses were misaligned) and raise nothing. |
 | dma/chain-looping | fail | 7 of 10 lines match (was 6). The empty, terminated list completes with its IRQ, and the looping lists stay busy, as on the console. The work loop (lw, nop, addu, addiu, sw, bne, nop on one volatile RAM word) took 11 cycles a pass in PCX and 16 on the console. The load reads the word the store before it left in the write queue, so it waits for the queue to empty (psx-spx) and then 3 cycles more (fitted; `memtime.c`): 16 cycles a pass. The first measurement also runs three cache lines for the first time; with the instruction cache (`[timing] cpu`) it prints 16040 ticks, as the console. The later ones print 16008 (console 16032-16040): on the console, code run between the measurements evicts some of those lines, while PCX's HLE BIOS runs no code. With a looping GPU list the loop takes 25512 ticks (console 25632-25640). |
 | dma/chopping | fail | Default: the sync-mode-1 lines take about 2080 cycles for every block size, and the program then waits for ever on the first sync-mode-0 transfer, which it starts without the trigger bit (1 of 132 lines). With `[timing] dma = 1` the program runs to the end (2 of 132 lines): a GPU transfer in sync mode 0 starts on the GPU's DMA request, and all 130 times are within about 2% of the console's (block size 1: 22673 cycles, console 22819; no chopping: 2201, console 2196; 1-word DMA and 4-cycle CPU windows: 22667, console 22834). Exact cycle counts rarely match. Since the transfers move block by block and burst by burst (see "DMA transfers over time" below) the times are on average within about 2% of the console's (at most 11%, for 2-word bursts with 1-cycle CPU windows: 9367, console 10520), with 4 of 132 lines matching as before. `mem.c:dg_step`. |
 | dma/dpcr | pass | A start with the channel's DPCR enable off now waits (fixed in `mem.c:dma_start`). |
@@ -724,3 +724,41 @@ later on, those shots differ the same way (at most 11 of 255 per channel). Frame
 the XA sectors decoded and skipped are the same in every game. Crash
 Bandicoot's shots and the Tekken 3 fight's shots after its intro FMV are
 identical.
+
+## CPU exceptions
+
+The interpreter raises the R3000A exceptions psx-spx lists for the PS1
+(`cpu.c:raise_exc`, `mem_fault`, `fetch_fault`; see hardware-coverage.md 1.5
+and 12). ps1-tests has no test aimed at them; cpu/io-access-bitwidth now
+matches two more lines (53 of 64), because its 32-bit stores to JOY_CTRL and
+SPUCNT are misaligned and raise AdES, as the console's "--CRASH--" shows.
+cpu/cop and cpu/code-in-io still pass; no other test changed.
+
+A small test program (run only inside PCX, not part of the repository)
+installed its own handler at 80000080h and 80000040h and recorded Cause,
+EPC, BadVaddr and TAR for each case: ADD, ADDI and SUB overflow (Cause 30h,
+EPC the instruction, rd unchanged; 80000000h + FFFFFFFFh and 80000000h - 1
+trap, ADDU does not); misaligned LW, LH, LHU (AdEL) and SH, SW (AdES) with
+BadVaddr the address and the target register unchanged, while a load in the
+instruction before still completes; a misaligned load in the delay slot of
+a taken branch (Cause C0000010h: BD and BT, EPC the branch, TAR its target)
+and an overflow in the delay slot of a branch not taken (BD only); a jump to
+a misaligned address (AdEL after the delay slot, EPC = BadVaddr = the
+target); data access to 20000000h and C0000000h (DBE, BadVaddr unchanged),
+a read of the cache control register at FFFE0130h (no exception), a jump to
+20000000h (IBE); a program counter breakpoint and a data write breakpoint
+(Cause 24h at 80000040h, EPC the instruction; the read of the same address
+does not stop, the store does not happen), and with DCIC.TR clear only the
+status bits (DCIC reads 2A800015h); in user mode a load and a store to KSEG0
+(AdEL, AdES), a jump to KSEG0 (AdEL at the target) and a load from KUSEG
+RAM (no exception).
+
+Games: the seven EU and two US discs (1800 frames) and the four gameplay
+runs (Tekken 3 fight, Crash Bandicoot into N. Sanity Beach, Silent Hill
+walk, Grand Theft Auto in the city) give screenshots and logs identical to
+the build before; none of them raises one of the new exceptions.
+Fast-forward speed: processor time per run, the two builds run side by side
+on separate cores, 1-2% more (the same as the spread between two copies of
+the old build). A program counter breakpoint is checked where the
+interpreter checks for hardware events, so it costs nothing until DCIC arms
+one.

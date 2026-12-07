@@ -23,6 +23,10 @@ check the runtime against the documented behaviour of the hardware.
     For the GPU's CLUT and texture caches, the "GPU Texture Caching",
     GP0(01h) "Clear Cache" and GP1(00h)/(01h) sections of
     `graphicsprocessingunitgpu.md` were read line by line.
+    For the CPU exceptions (overflow, address and bus errors, Cause BD/BT,
+    TAR, BadVaddr, the DCIC/BPC/BPCM/BDA/BDAM breakpoints and the debug
+    vector 80000040h), the COP0 sections of `cpuspecifications.md` and the
+    memory map's exception notes in `memorymap.md` were read.
     For the pad enable flag and the kernel functions that games find from
     B(5Bh)'s address, the "BIOS Joypad Functions" and "BIOS Patches"
     sections of `kernelbios.md` were read.
