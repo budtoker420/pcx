@@ -178,6 +178,52 @@ shows 447488 for that reason). Before these fixes, the hardware renderer's
 VRAM images were not read back from the graphics card. Its "before" counts
 come from the old renderer with that read-back added.
 
+## US (NTSC) discs
+
+Two US discs were run in PCX: Crash Bandicoot (USA) and Grand Theft Auto
+(USA). Until then almost all testing had used European (PAL) discs. Both
+come up as NTSC consoles in NTSC mode: 263 lines of 3413 clocks at
+53.693175 MHz, which is 59.817 Hz. GetID reports SCEA, read from the
+licence sector. These values were checked against psx-spx (GPU video
+timing, timers, CD-ROM GetID) and are unchanged.
+
+- Crash Bandicoot (USA): logos, title, map and the "Loading" screen for N.
+  Sanity Beach, then the first level, where Crash runs right through it
+  (`--fast --frames 4801`, start at frame 1900, cross at 2100 and 2300,
+  right held from 3000). The first level runs at 29.9 game frames per
+  second (30 at 59.8 Hz). The title screen runs at 17-20, as the European
+  disc does. Run in real time (no `--fast`), 2400 frames took about 40 s:
+  the window showed 60 Hz, with audio on and no drops.
+- Grand Theft Auto (USA) stopped right after boot. Its card and pad set-up
+  applies the BIOS patches that psx-spx lists under "BIOS Patches", among
+  them patch_pad_error_handling_and_get_pad_enable_functions. That patch
+  takes the addresses B(5Bh)+884h (SetPadEnableFlag) and B(5Bh)+894h
+  (ClearPadEnableFlag) and later calls the first one. The HLE BIOS has no
+  code there, so the CPU ran through empty kernel RAM into the delay code
+  that another patch had written at B(5Bh)+9C8h, and then into data
+  (reserved instruction at 0001095Ch). Calls to these two addresses now run
+  HLE functions. They set or clear the pad enable flag, which psx-spx
+  describes: while it is set, the pads are read into the InitPAD2 buffers
+  on VBlank. InitPAD2 sets the flag, and InitCARD2(pad_enable) sets or
+  clears it. With this fix the game plays the Take 2, VS and DMA logos and
+  FMVs (with XA audio), then shows the title menu and the player select. In
+  the city, the player walks (cross), gets into a car (square) and drives
+  (`--fast --frames 7801`, cross presses from frame 3700 to 4900 to start a
+  game).
+
+Regressions: the seven European test games, 1800 frames
+(`--fast --shot 300`), and a Tekken 3 fight (`--frames 3001 --shot 100
+--scale 4`) give screenshots byte-identical to the build before. So does
+Crash Bandicoot (USA). Four of the European games call InitCARD2(0) without
+calling InitPAD2 afterwards. Their pads still work, since they read the
+controllers through the SIO ports themselves, and the Tekken 3 fight
+responds to its inputs as before. The ps1-tests suite gives the same
+result lines before and after.
+
+Not changed: GP1(00h) sets the GPUSTAT video mode to NTSC but does not
+switch the line timing (only GP1(08h) does). It does not matter for NTSC
+discs. PAL games set the mode again with GP1(08h) right after the reset.
+
 ## CLUT cache
 
 The GPU keeps the palette of 4-bit and 8-bit textures in a CLUT cache

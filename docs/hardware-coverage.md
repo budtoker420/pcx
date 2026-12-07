@@ -152,7 +152,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(45h) | erase | implemented | bios.c:file_erase |
 | B(46h) | undelete | implemented (while all the file's blocks are still free) | bios.c:file_undelete |
 | B(47h)-B(49h) | AddDrv, DelDrv, PrintInstalledDevices | partial (stubs) | bios.c:bios_more |
-| B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (stubs) | bios.c:bios_hle |
+| B(4Ah)-B(4Ch) | InitCARD2 / StartCARD2 / StopCARD2 | partial (InitCARD2(pad_enable) sets or clears the pad enable flag; the rest are stubs) | bios.c:bios_hle |
 | B(4Dh) | _card_info_subfunc | implemented | bios.c:bios_hle |
 | B(4Eh)/B(4Fh) | _card_write / _card_read(port,sector,buf) | implemented (both slots; the sector moves when the request completes, with the event, a short time later) | bios.c:bios_hle, card_op_done |
 | B(50h) | _new_card | partial (returns 1) | bios.c:bios_hle |
@@ -163,6 +163,7 @@ Snapshot: written against the runtime as of December 2026.
 | B(58h) | _card_chan | partial (returns 0) | bios.c:bios_more |
 | B(59h) | testdevice | missing | - |
 | B(5Bh) | ChangeClearPAD(int) | implemented | bios.c:bios_hle |
+| B(5Bh)+884h / B(5Bh)+894h | SetPadEnableFlag / ClearPadEnableFlag (no table entry; games find them from B(5Bh)'s address, psx-spx "BIOS Patches") | implemented (calls to these two addresses run the HLE functions; while the flag is clear the pads are not read into the InitPAD2 buffers on VBlank; InitPAD2 sets it) | bios.c:stub_decode, bios_hle |
 | B(5Ch)/B(5Dh) | _card_status / _card_wait(slot) | implemented (02h/04h/08h busy while a read, write or info request is queued; then 01h ready or 11h timeout with no card; _card_wait lets time pass until the slot is not busy) | bios.c:bios_hle |
 | B(5Eh)-B(FFh) | N/A | missing (fatal) | - |
 
@@ -681,5 +682,6 @@ Lower priority: SIO1 link cable; mouse, GunCon and multitap; the BIOS device fun
 sub-functions A(90h)-A(93h) and A(96h)-A(99h) (the BIOS CD functions
 A(78h)-A(81h) and A(A4h)-A(A6h) are done); code
 patches that games write into BIOS functions (psx-spx "BIOS Patches") land in
-unused kernel RAM and have no effect; CPU overflow, address-error and data bus-error exceptions; COP0
+unused kernel RAM and have no effect (the SetPadEnableFlag /
+ClearPadEnableFlag functions one of them fetches are implemented); CPU overflow, address-error and data bus-error exceptions; COP0
 breakpoints; expansion port devices.

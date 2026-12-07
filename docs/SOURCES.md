@@ -23,6 +23,9 @@ check the runtime against the documented behaviour of the hardware.
     For the GPU's CLUT and texture caches, the "GPU Texture Caching",
     GP0(01h) "Clear Cache" and GP1(00h)/(01h) sections of
     `graphicsprocessingunitgpu.md` were read line by line.
+    For the pad enable flag and the kernel functions that games find from
+    B(5Bh)'s address, the "BIOS Joypad Functions" and "BIOS Patches"
+    sections of `kernelbios.md` were read.
   - The problemkaputt.de edition (extracted from no$psx v2.3) is newer for
     the GPU texel cache. Its pages "GPU Texture Caching"
     (<https://problemkaputt.de/psxspx-gpu-texture-caching.htm>: cache line

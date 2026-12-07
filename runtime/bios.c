@@ -48,6 +48,18 @@ static const uint32_t exc_vector[4] = {
 #define KSTUB_A 0x00001000u       /* NFN_A words */
 #define KSTUB_B 0x00001300u       /* NFN_B words */
 #define KSTUB_C 0x00001500u       /* NFN_C words, up to 1580h */
+/* Two kernel functions that have no table entry, at fixed offsets from
+ * B(5Bh) ChangeClearPad, which games find through B(57h) GetB0Table (psx-spx,
+ * BIOS Patches: patch_pad_error_handling_and_get_pad_enable_functions):
+ * B(5Bh)+884h SetPadEnableFlag and B(5Bh)+894h ClearPadEnableFlag. A call
+ * to these addresses runs them as B0h functions 100h and 101h. The same
+ * patch clears words at B(5Bh)+594h, and others write delay code at
+ * B(5Bh)+9C8h and near C(06h)+70h's address: kernel RAM that holds nothing
+ * here, so those writes change nothing. */
+#define KPAD_ENABLE_SET   (KSTUB_B + 0x5B * 4 + 0x884)
+#define KPAD_ENABLE_CLEAR (KSTUB_B + 0x5B * 4 + 0x894)
+#define FN_SET_PAD_ENABLE   0x100u
+#define FN_CLEAR_PAD_ENABLE 0x101u
 #define KRAM_EXIT_DEFAULT 0x00000E00u /* ResetEntryInt's exit structure (30h bytes) */
 #define KRAM_VERSION      0x00000E40u /* GetSystemInfo(2)'s version string */
 
@@ -212,6 +224,11 @@ void bios_irq(CPU *c) {
 /* --------------------------------------------------------------- pads */
 static uint32_t pad_buf[2], pad_siz[2], pad_old_dest, pad_old_value;
 static int pad_started;
+/* psx-spx: while the "pad_enable_flag" is set, the pad/card IRQ handler
+ * reads both pads on VBlank. B(12h) InitPAD sets it, B(4Ah)
+ * InitCARD(pad_enable) sets or clears it, and so do the two functions at
+ * KPAD_ENABLE_SET / KPAD_ENABLE_CLEAR. */
+static int pad_enable = 1;
 
 void bios_vblank_pads(void) {
     PadState ps;
@@ -228,7 +245,7 @@ void bios_vblank_pads(void) {
     uint32_t sw2 = have2 ? (((uint32_t)(p2.buttons & 0xFF) << 8) | (p2.buttons >> 8)) : 0xFFFF;
     pad_old_value = (~sw & 0xFFFF) | ((~sw2 & 0xFFFF) << 16);   /* 1 = pressed (B0:16's result) */
     if (pad_old_dest) mem_w32(pad_old_dest, sw | (sw2 << 16));
-    if (!pad_started) return;
+    if (!pad_started || !pad_enable) return;
     for (int n = 0; n < 2; n++) {
         const PadState *q = n ? &p2 : &ps;
         uint32_t b = pad_buf[n];
@@ -1582,7 +1599,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x0C: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStACTIVE; ev_store(i); } RET(1); return 1; }
         case 0x0D: { int i = A0 & 0xFFFF & (NEVENTS - 1); Event *e = &ev[i]; if (e->status != EvStFREE) { e->status = EvStDISABLED; ev_store(i); } RET(1); return 1; }
         case 0x12: LOG("BIOS InitPad(%08X, %u, %08X, %u)", A0, A1, A2, A3);
-                   pad_buf[0] = A0; pad_siz[0] = A1; pad_buf[1] = A2; pad_siz[1] = A3; RET(2); return 1;
+                   pad_buf[0] = A0; pad_siz[0] = A1; pad_buf[1] = A2; pad_siz[1] = A3; pad_enable = 1; RET(2); return 1;
         case 0x13: pad_started = 1; RET(1); return 1;
         case 0x14: pad_started = 0; RET(1); return 1;
         case 0x15: LOG("BIOS OutdatedPadInitAndStart(%u, %08X)", A0, A1); pad_old_dest = A1; RET(2); return 1;
@@ -1624,7 +1641,10 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x3D: tty_putc((int)A0); RET(A0); return 1;           /* std_out_putchar */
         case 0x3E: if (A0) mem_w8(A0, 0); RET(A0); return 1;       /* std_in_gets: empty line */
         case 0x3F: tty_puts(A0); RET(A0); return 1;                /* std_out_puts */
-        case 0x4A: case 0x4B: case 0x4C: RET(1); return 1;      /* InitCARD/StartCARD/StopCARD */
+        case 0x4A: LOGN(1, "InitCARD(%u)", A0); pad_enable = A0 != 0; RET(1); return 1;
+        case 0x4B: case 0x4C: RET(1); return 1;                  /* StartCARD/StopCARD */
+        case FN_SET_PAD_ENABLE: LOGN(1, "SetPadEnableFlag()"); pad_enable = 1; RET(1); return 1;
+        case FN_CLEAR_PAD_ENABLE: LOGN(1, "ClearPadEnableFlag()"); pad_enable = 0; RET(1); return 1;
         case 0x4D: {                                             /* _card_info(port) */
             uint32_t r = card_info(A0);
             card_queue_st((A0 >> 4) & 1, 0x08, r, r == 0x0004 ? 0x01 : 0x11);
@@ -1683,6 +1703,9 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
 static int stub_decode(uint32_t addr, uint32_t *vec, uint32_t *fn) {
     uint32_t p = addr & 0x1FFFFFFFu;
     if (p == KRAM_EXC_COPY) { *vec = 0xC0; *fn = 0x06; return 1; }
+    if (p == KPAD_ENABLE_SET || p == KPAD_ENABLE_CLEAR) {
+        *vec = 0xB0; *fn = p == KPAD_ENABLE_SET ? FN_SET_PAD_ENABLE : FN_CLEAR_PAD_ENABLE; return 1;
+    }
     if (p < KSTUB_A || p >= KSTUB_C + NFN_C * 4 || (p & 3)) return 0;
     if (p < KSTUB_B) { *vec = 0xA0; *fn = (p - KSTUB_A) / 4; }
     else if (p < KSTUB_C) { *vec = 0xB0; *fn = (p - KSTUB_B) / 4; }
