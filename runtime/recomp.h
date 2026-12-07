@@ -48,7 +48,7 @@ typedef struct Overlay {
 enum { PLATFORM_PS1 = 1, PLATFORM_PS2 = 2 };
 typedef struct GameInfo {
     int platform;
-    char serial[24];                   /* e.g. SCES-02104: saves, logs, --game */
+    char serial[24];                   /* e.g. SLES-12345: saves, logs, --game */
     char title[128], release[128];
     char profile_id[64];               /* matching profile, or empty */
     char boot[96];                     /* boot executable path on the disc */

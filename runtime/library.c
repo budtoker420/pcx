@@ -6,7 +6,7 @@
  * default: none) and <exe dir>\games, each with one level of
  * subfolders, plus discs remembered from earlier runs. A disc is identified by
  * its boot executable (path from SYSTEM.CNF, SHA-1 of the file); the serial
- * comes from the boot file name (SCES_021.04 -> SCES-02104). An optional
+ * comes from the boot file name (SLES_123.45 -> SLES-12345). An optional
  * profile (profiles\*.ini, matched by SHA-1) adds title and hints.
  * Identification results are cached per image path, size and modification
  * time.
@@ -205,7 +205,7 @@ static int data_file(const char *image, char *bin, int n) {
     return ok;
 }
 
-/* SCES_021.04 -> SCES-02104; anything else -> its name without dots */
+/* SLES_123.45 -> SLES-12345; anything else -> its name without dots */
 static void make_serial(const char *boot, const char *sha1, char *out, int n) {
     const char *b = strrchr(boot, '\\');
     b = b ? b + 1 : boot;
@@ -590,7 +590,7 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
         snprintf(msg, sizeof msg,
                  "No PlayStation disc image was found.\n\n"
                  "Put your disc images (.cue + .bin, and the .sbi for discs that need one) in\n  %s\\games\\ps1\\\n"
-                 "one folder per game, e.g. games\\ps1\\Tekken 3\\. Other folders can be added\n"
+                 "one folder per game, e.g. games\\ps1\\My Game\\. Other folders can be added\n"
                  "under [library] folders in pcx.ini.",
                  host_exe_dir());
         MessageBoxA(NULL, msg, "PCX", MB_ICONINFORMATION);
@@ -613,7 +613,7 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
 
 /* ---------------------------------------------------------- disc swap */
 /* The name without its "(Disc N)" / "(CD N)" part and extension, lower
- * case: "Resident Evil 2 (Europe) (Disc 2).cue" -> "resident evil 2 (europe)". */
+ * case: "My Game (Europe) (Disc 2).cue" -> "my game (europe)". */
 static void disc_set_name(const char *name, char *out, int n) {
     char b[MAX_PATH];
     snprintf(b, sizeof b, "%s", name);

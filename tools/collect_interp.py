@@ -1,7 +1,7 @@
 """Append main-executable addresses that fell back to the interpreter (from
 the runtime log) to extra_funcs.txt so the next build recompiles them.
 
-Usage: python collect_interp.py <spyro2.log> <extra_funcs.txt> <psx.exe>
+Usage: python collect_interp.py <game.log> <extra_funcs.txt> <psx.exe>
 """
 import re
 import struct

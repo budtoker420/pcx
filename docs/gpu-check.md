@@ -13,7 +13,7 @@ afterwards.
 ## What you need
 
 - PCX built (`build.bat`) or unpacked from a release, with your own disc image
-  of a game in `games\ps1\`. Tekken 3 or Crash Bandicoot are good choices.
+  of a game in `games\ps1\`. A 3D fighting game or a 3D platformer are good choices.
 - PowerShell 7 (`pwsh`).
 
 ## Steps
@@ -81,7 +81,7 @@ screenshot taken in the frame of the loss repeats the previous one.
 
 Results on the PCs checked so far (December 2026): an AMD graphics card
 and WARP (`-Adapter warp`) both matched the reference on 100% of shot pixels
-in all images, for Crash Bandicoot and Tekken 3 at 1x and 4x. The device loss
+in all images, for a 3D platformer and a 3D fighting game at 1x and 4x. The device loss
 check gave screenshots identical to a run without a loss in all seven games
 tried.
 

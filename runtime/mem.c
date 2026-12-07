@@ -187,7 +187,7 @@ static uint16_t dma_walk;
  * gpu_dma_request_at() says the GPU asks (idle, or running the CPU-to-VRAM
  * copy the data is for). Both renderers draw a GP0 command into VRAM the
  * moment it arrives, so the pixels land when the model says the GPU draws
- * them. That needs the drawing model to be close: Tekken 3 draws its fights
+ * them. That needs the drawing model to be close: a 3D fighting game draws its fights
  * into the displayed buffer (GP1(05h) start 0 every frame), starting about
  * a quarter of the frame after the vertical blank. With the earlier model
  * (texture cache lines estimated, about twice too many) the list ran past
@@ -422,7 +422,7 @@ static void dma_run(int ch) {
         /* Linked list (GPU). A list whose links form a cycle is not an error
          * on the console: the channel stays busy, walking the loop, until the
          * CPU stops it by writing CHCR with the start bit clear (no DMA error,
-         * no completion interrupt). Some games build such lists (Tekken 3 when
+         * no completion interrupt). Some games build such lists (a 3D fighting game when
          * the winner's pose takes over); the walk is done once here and the
          * channel is left busy. With the timing model the list is walked
          * node by node over time instead (dg_node). */

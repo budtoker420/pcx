@@ -138,7 +138,7 @@ static int wait_event(CPU *c, int i) {
  * that the table of tables at 100h points to (psx-spx "BIOS Memory Map"):
  * one 8-byte entry per priority whose first word is the chain's first
  * element. Some libraries add their handlers by linking them into a chain
- * there themselves instead of calling SysEnqIntRP (Spyro the Dragon's
+ * there themselves instead of calling SysEnqIntRP (a Japanese 3D platformer's
  * memory card driver does), so the chains are read from it each time. */
 #define int_head(prio) mem_r32(KRAM_EXCB + (uint32_t)(prio) * 8)
 #define int_set_head(prio, e) mem_w32(KRAM_EXCB + (uint32_t)(prio) * 8, (e))

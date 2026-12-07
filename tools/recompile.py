@@ -357,7 +357,7 @@ def branch_cond(w):
 # On the R3000 the instruction after a load (or a move from a coprocessor)
 # still sees the register's old value. Compiled code never depends on that,
 # but hand-written assembly does, e.g. a load in a loop branch's delay slot
-# whose register the loop head reads (Tekken 2's vertex loop). Such a case is
+# whose register the loop head reads (an earlier 3D fighting game's vertex loop). Such a case is
 # emitted specially: the first instruction at the branch target runs with the
 # old value, then the load is committed.
 

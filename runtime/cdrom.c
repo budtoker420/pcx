@@ -1158,7 +1158,7 @@ void cdrom_init(void) {
     stat = 0x02;
     mode = 0;
     /* The BIOS boots the game from the CD and leaves all CD interrupts
-     * enabled. Games rely on that: Spyro 2's first command (Getstat) waits
+     * enabled. Games rely on that: a PAL disc with LibCrypt protection's first command (Getstat) waits
      * for the interrupt and otherwise sits out a ~15 s library timeout. */
     ie = 0x1F;
     nparams = nresp = resp_pos = 0;

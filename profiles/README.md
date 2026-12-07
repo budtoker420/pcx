@@ -11,8 +11,8 @@ executable and analysis hints. It never holds game code or data.
 [game]
 id = mygame-pal              ; folder name
 title = My Game
-release = Europe, SCES-00000
-exe = SCES_000.00            ; boot executable named in SYSTEM.CNF
+release = Europe, SLES-12345
+exe = SLES_123.45            ; boot executable named in SYSTEM.CNF
 exe_sha1 = <SHA-1 of that executable, from your own disc>
 require_sbi = no             ; yes if the release needs the disc's LibCrypt .sbi
 

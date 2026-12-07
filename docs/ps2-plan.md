@@ -48,9 +48,9 @@ PS1 games: no game code in the program, no BIOS file to supply.
 | R2 | **Done.** EE interpreter (MIPS R5900 with 128-bit registers, MMI, COP0/COP1), the EE memory map, an HLE kernel (threads, semaphores, INTC handlers) and an ELF runner. 31 of 55 ps2autotests programs pass: all the EE CPU, MMI, FPU (all but one rsqrt row), thread, INTC and memory tests; the VU, DMA and GS ones wait for later rounds. |
 | R3 | DMAC, GIF and a basic GS software renderer (a homebrew triangle). |
 | R4 | VU0, VU1 and VIF. |
-| R5 | IOP, SIF, IRX loader, ROM-module HLE and CDVD: the Jak and Daxter (USA) boot logos. |
+| R5 | IOP, SIF, IRX loader, ROM-module HLE and CDVD: the first commercial PS2 test disc boot logos. |
 | R6 | SIO2 pads, memory cards and SPU2 sound. |
-| R7 | GS completeness: Jak and Daxter in game (slow). |
+| R7 | GS completeness: the test disc in game (slow). |
 | R8 | IPU (video decoding) and streaming. |
 | R9+ | EE and VU1 JIT; a Direct3D 11 GS renderer. |
 

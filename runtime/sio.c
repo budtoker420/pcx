@@ -228,7 +228,7 @@ static uint8_t card_xfer(uint8_t tx, int *ack) {
 }
 
 /* /ACK is a short low pulse from the device (a few microseconds), not a level:
- * some drivers (e.g. the multitap driver in Frogger) wait for it to end
+ * some drivers (e.g. the multitap driver in an arcade-style action game) wait for it to end
  * before sending the next byte. */
 #define ACK_PULSE 100   /* CPU cycles */
 static uint64_t ack_until;

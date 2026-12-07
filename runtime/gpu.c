@@ -105,7 +105,7 @@ static void gpu_account(void) {
  *
  * Earlier versions estimated a primitive's cache lines instead: each
  * pixel row was charged every line it crosses, and nothing was kept between
- * primitives. That doubled the lines of a Tekken 3 fight (about 26500 per
+ * primitives. That doubled the lines of a 3D fighting game fight (about 26500 per
  * frame for 218000 4-bit texels, against 13300 followed) and put the end of
  * its drawing past the next vertical blank.
  *
@@ -942,7 +942,7 @@ static void hw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
     hw_tris(q, 3, &p);
     /* the GPU only spends time on pixels inside the drawing area: big
      * polygons close to the camera are mostly off-screen (counting their
-     * whole area kept Tekken 3 waiting on a "busy" GPU for over a second) */
+     * whole area kept a 3D fighting game waiting on a "busy" GPU for over a second) */
     int64_t area = edge(&v0, &v1, v2.x, v2.y) / 2;
     if (area < 0) area = -area;
     int bx1 = v0.x, bx2 = v0.x, by1 = v0.y, by2 = v0.y;

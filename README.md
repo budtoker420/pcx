@@ -16,7 +16,7 @@ game's code into native x64 code on first launch is planned.
 
 - Your own disc images as `.cue` + `.bin` (raw 2352-byte sectors; cue sheets
   with one file per track are fine).
-- For discs with LibCrypt protection (e.g. Spyro 2 Europe): the disc's
+- For discs with LibCrypt protection (some PAL discs): the disc's
   **`.sbi`** file (subchannel data) dumped from your own disc, with the same
   name as the `.bin`, next to it. A `.bin` does not contain this data, and this
   project does not ship it.
@@ -60,13 +60,13 @@ zip. Your settings (`pcx.ini`), games, saves and logs stay where they are.
 
 `pcx.exe` looks for disc images (`.cue`, a `.bin` without a cue, or `.iso`) in
 `games\ps1\` and `games\ps2\` next to the exe, including subfolders (e.g.
-`games\ps1\Tekken 3\Tekken 3 (Europe, Australia).cue`). More folders can be
+`games\ps1\My Game\My Game.cue`). More folders can be
 added under `[library] folders` in `pcx.ini` (`;`-separated). Every
 PlayStation disc found is listed by title (from a profile if there is one,
 else the image name) and serial. With several games a picker opens (the last
 played one is preselected; Enter or double-click starts, Esc quits); a single
 game starts directly. `pcx.exe <disc.cue>` or
-`pcx.exe --game <serial>` (e.g. `--game SCES-02104`) skips the picker.
+`pcx.exe --game <serial>` (e.g. `--game SLES-12345`) skips the picker.
 `pcx.exe --game list` prints the library (serial, platform, title, image) and exits.
 
 The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
@@ -100,7 +100,7 @@ rumble. A second controller is player 2 (controller port 2).
   game's other discs; the chosen one goes in about a second later, as when
   you swap discs on the console. Discs are found next to the running one or
   in folders whose names differ only by "(Disc N)" (e.g.
-  `games\ps1\Resident Evil 2 (Disc 1)\` and `...(Disc 2)\`), or give one
+  `games\ps1\My Game (Disc 1)\` and `...(Disc 2)\`), or give one
   with `--disc2 <disc image>`. Saves stay with the first disc's serial.
 
 Settings live in `pcx.ini` next to the exe, section `[video]`:
@@ -151,7 +151,7 @@ but don't run yet.
 | R2 | Emotion Engine CPU (integer, 128-bit MMI, FPU) and a small built-in kernel | done |
 | R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
 | R4 | Vector units (VU0/VU1) and VIF | next |
-| R5 | I/O processor, disc drive, the game's own IOP modules | planned: Jak and Daxter boot logos |
+| R5 | I/O processor, disc drive, the game's own IOP modules | planned: the test disc boot logos |
 | R6-R8 | Controllers, memory cards, sound, video decoding | planned |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
 

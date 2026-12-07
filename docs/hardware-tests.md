@@ -58,7 +58,7 @@ images are identical pixel for pixel.
 | dma/chain-looping | fail | 7 of 10 lines match (was 6). The empty, terminated list completes with its IRQ, and the looping lists stay busy, as on the console. The work loop (lw, nop, addu, addiu, sw, bne, nop on one volatile RAM word) took 11 cycles a pass in PCX and 16 on the console. The load reads the word the store before it left in the write queue, so it waits for the queue to empty (psx-spx) and then 3 cycles more (fitted; `memtime.c`): 16 cycles a pass. The first measurement also runs three cache lines for the first time; with the instruction cache (`[timing] cpu`) it prints 16040 ticks, as the console. The later ones print 16008 (console 16032-16040): on the console, code run between the measurements evicts some of those lines, while PCX's HLE BIOS runs no code. With a looping GPU list the loop takes 25512 ticks (console 25632-25640). |
 | dma/chopping | fail | Default: the sync-mode-1 lines take about 2080 cycles for every block size, and the program then waits for ever on the first sync-mode-0 transfer, which it starts without the trigger bit (1 of 132 lines). With `[timing] dma = 1` the program runs to the end (2 of 132 lines): a GPU transfer in sync mode 0 starts on the GPU's DMA request, and all 130 times are within about 2% of the console's (block size 1: 22673 cycles, console 22819; no chopping: 2201, console 2196; 1-word DMA and 4-cycle CPU windows: 22667, console 22834). Exact cycle counts rarely match. Since the transfers move block by block and burst by burst (see "DMA transfers over time" below) the times are on average within about 2% of the console's (at most 11%, for 2-word bursts with 1-cycle CPU windows: 9367, console 10520), with 4 of 132 lines matching as before. `mem.c:dg_step`. |
 | dma/dpcr | pass | A start with the channel's DPCR enable off now waits (fixed in `mem.c:dma_start`). |
-| dma/otc-test | fail | 13 of 15 checks pass by default (the reference log is from an older build without two of them). Fixed: OTC needs the trigger bit and the DPCR enable. By default CHCR shows the busy bits right after the start, because completion is scheduled 16 + 1 cycle per word later (completing at once with a CPU stall for OTC alone shifted Tekken 2's and Breath of Fire IV's audio by 1-3 samples). With `[timing] dma = 1` the CPU waits for the transfer, as on the console, and all 15 checks pass. |
+| dma/otc-test | fail | 13 of 15 checks pass by default (the reference log is from an older build without two of them). Fixed: OTC needs the trigger bit and the DPCR enable. By default CHCR shows the busy bits right after the start, because completion is scheduled 16 + 1 cycle per word later (completing at once with a CPU stall for OTC alone shifted an earlier 3D fighting game's and a PAL RPG's audio by 1-3 samples). With `[timing] dma = 1` the CPU waits for the transfer, as on the console, and all 15 checks pass. |
 | gpu/animated-triangle | can't run | No reference. It runs and draws. |
 | gpu/bandwidth | fail | With the default settings, fills, copies and draws take almost no time (console: 23-779 MB/s); GPU drawing time is only estimated (`gpu.c:gpu_account`). With `[timing] gpu = 1` (the default) every one of the 14 measurements comes within 0.7% of the console (see "GPU drawing time" at the end), the same in both renderers. 2 of 16 lines match; the others print the time to the microsecond. |
 | gpu/benchmark | can't run | Performance screen. The reference is a screenshot of timings: 100 flat triangles of random size take 10.52 ms on the console; PCX draws the same triangles and shows 10.32 ms (2% faster) with `[timing] gpu = 1`. |
@@ -141,12 +141,12 @@ software renderer, and the GPU tests also with the hardware renderer.
     about 2080 (DMA time is not modelled, see dma/chopping above).
 
 The seven test games, 3000 frames each with the setting on, hardware
-renderer: none crashes or hangs, and no picture is broken. Crash Bandicoot
+renderer: none crashes or hangs, and no picture is broken. A 3D platformer
 (PAL) draws its title screen at 25 frames per second instead of 33, which is
-the PAL release's rate on a console. Tekken 3's screenshots are identical to
-those with the setting off. Breath of Fire IV, Resident Evil 2, Silent Hill
-and Tekken 2 keep their frame rates after loading (within 0.2 fps); their
-movies and loading screens run a few frames earlier or later. Frogger's
+the PAL release's rate on a console. A 3D fighting game's screenshots are identical to
+those with the setting off. A PAL RPG, a two-disc survival-horror game, a 3D survival-horror game
+and an earlier 3D fighting game keep their frame rates after loading (within 0.2 fps); their
+movies and loading screens run a few frames earlier or later. An arcade-style action game's
 language screen counts more frames with the setting on (23.5 and 41.6 per
 second in the last 500 frames, against 21.3 and 37.4); the picture is the
 same. No XA sectors are skipped in any game.
@@ -182,21 +182,20 @@ come from the old renderer with that read-back added.
 
 ## US (NTSC) discs
 
-Two US discs were run in PCX: Crash Bandicoot (USA) and Grand Theft Auto
+Two US discs were run in PCX: a 3D platformer and a US top-down driving game
 (USA). Until then almost all testing had used European (PAL) discs. Both
 come up as NTSC consoles in NTSC mode: 263 lines of 3413 clocks at
 53.693175 MHz, which is 59.817 Hz. GetID reports SCEA, read from the
 licence sector. These values were checked against psx-spx (GPU video
 timing, timers, CD-ROM GetID) and are unchanged.
 
-- Crash Bandicoot (USA): logos, title, map and the "Loading" screen for N.
-  Sanity Beach, then the first level, where Crash runs right through it
+- A 3D platformer (US): logos, title, map and the "Loading" screen for the first level, then where the character runs right through it
   (`--fast --frames 4801`, start at frame 1900, cross at 2100 and 2300,
   right held from 3000). The first level runs at 29.9 game frames per
   second (30 at 59.8 Hz). The title screen runs at 17-20, as the European
   disc does. Run in real time (no `--fast`), 2400 frames took about 40 s:
   the window showed 60 Hz, with audio on and no drops.
-- Grand Theft Auto (USA) stopped right after boot. Its card and pad set-up
+- A US top-down driving game stopped right after boot. Its card and pad set-up
   applies the BIOS patches that psx-spx lists under "BIOS Patches", among
   them patch_pad_error_handling_and_get_pad_enable_functions. That patch
   takes the addresses B(5Bh)+884h (SetPadEnableFlag) and B(5Bh)+894h
@@ -214,11 +213,11 @@ timing, timers, CD-ROM GetID) and are unchanged.
   game).
 
 Regressions: the seven European test games, 1800 frames
-(`--fast --shot 300`), and a Tekken 3 fight (`--frames 3001 --shot 100
+(`--fast --shot 300`), and a 3D fighting game fight (`--frames 3001 --shot 100
 --scale 4`) give screenshots byte-identical to the build before. So does
-Crash Bandicoot (USA). Four of the European games call InitCARD2(0) without
+A 3D platformer (US). Four of the European games call InitCARD2(0) without
 calling InitPAD2 afterwards. Their pads still work, since they read the
-controllers through the SIO ports themselves, and the Tekken 3 fight
+controllers through the SIO ports themselves, and the 3D fighting game fight
 responds to its inputs as before. The ps1-tests suite gives the same
 result lines before and after.
 
@@ -278,23 +277,19 @@ operations) and a 15-bit quad (no CLUT), so its figures do not move.
 Results (build before / after, both renderers): the whole suite gives the
 same output, every console log and VRAM image byte-identical, gpu/clut-cache
 still 0 pixels differ and gpu/bandwidth the same 14 times (all within 0.7%
-of the console). The nine test discs (seven EU, US Crash Bandicoot and Grand
-Theft Auto) ran 1800 frames (`--fast --shot 300`) at 1x, at 4x and with the
+of the console). The nine test discs (seven EU, the US 3D platformer and the US top-down driving game) ran 1800 frames (`--fast --shot 300`) at 1x, at 4x and with the
 software renderer: 9 of 324 images differ, in the same way in each setting:
-US Crash Bandicoot's title shows Crash in another pose at frame 1800 (its
-last game fps line 17.7 -> 17.2) and Frogger's back buffer at frame 600
+the US 3D platformer's title shows its character in another pose at frame 1800 (its
+last game fps line 17.7 -> 17.2) and an arcade-style action game's back buffer at frame 600
 holds 32 other pixels. Both come from the load time: a build with the two
-lines but without it gives the old images. Played through, Tekken 3's fight,
-Crash Bandicoot on N. Sanity Beach, Silent Hill's walk and Grand Theft
-Auto's city give the same game fps lines and the same kinds of log message
+lines but without it gives the old images. Played through, a 3D fighting game's fight,
+A 3D platformer on the first level, a 3D survival-horror game's walk and the US top-down driving game's city give the same game fps lines and the same kinds of log message
 as before, with every fighter, character and car drawn whole and in its
-colours. Grand Theft Auto gives identical images. The others differ by
-timing: in Tekken 3 the fight is against another opponent and in Silent
-Hill the snow falls elsewhere (both random; without the load time both give
-the old images), and on N. Sanity Beach Crash stands in another idle pose
-in 2 of 14 shots. Per 50 Hz frame, Tekken 3's fight loads the
-CLUT about 470 times (8400 entries: 1.2% of the frame's CPU cycles), Crash
-Bandicoot's level about 320 times (15400 entries, 2.3%). Fast forward
+colours. The US top-down driving game gives identical images. The others differ by
+timing: in the 3D fighting game the fight is against another opponent and in a 3D survival-horror game the snow falls elsewhere (both random; without the load time both give
+the old images), and on the character stands in another idle pose
+in 2 of 14 shots. Per 50 Hz frame, a 3D fighting game's fight loads the
+CLUT about 470 times (8400 entries: 1.2% of the frame's CPU cycles), a 3D platformer's level about 320 times (15400 entries, 2.3%). Fast forward
 shows no consistent change in either renderer (repeated runs of both builds
 vary by up to 15% either way on a busy machine).
 
@@ -327,10 +322,9 @@ renderer at 1x and 4x and the hardware renderer at 1x and 4x, showing the old
 texels where the rules say.
 
 None of the seven games tested ever draws over texels read since the cache
-was emptied (counted over their first 30 seconds and in Tekken 3, Crash
-Bandicoot and Silent Hill gameplay), so their screenshots and VRAM images
+was emptied (counted over their first 30 seconds and in a 3D fighting game, a 3D platformer and a 3D survival-horror game gameplay), so their screenshots and VRAM images
 are identical to the build before (both renderers, 1x and 4x, 2x software for
-Silent Hill), and the cost is a few comparisons per primitive.
+A 3D survival-horror game), and the cost is a few comparisons per primitive.
 
 ## Memory timing (`[timing] memory`)
 
@@ -365,8 +359,8 @@ both settings. Off: screenshots, VRAM, audio and logs are byte-identical to
 the build before. On: no crash, hang or broken picture, no XA sectors
 skipped. The CPU runs about 40% fewer instructions in the same game time,
 so loading and the intro movies reach each scene at a different frame.
-Crash Bandicoot's gameplay runs at a steady 25 fps (with it off it
-alternates between 25 and 33); the movies stay at 15 fps and Tekken 3 at
+A 3D platformer's gameplay runs at a steady 25 fps (with it off it
+alternates between 25 and 33); the movies stay at 15 fps and a 3D fighting game at
 20. The "VSync: timeout" message that every game's library prints at start
 with it off no longer appears.
 
@@ -399,10 +393,10 @@ Suite results, against the build before:
 
 The seven test games ran 3000 frames (`--fast --shot 300`) with the default
 settings: no crash, hang, broken picture or new log message, no XA sectors
-skipped, and the games' own frame rates are unchanged (Crash Bandicoot 25,
-Tekken 3 20, the movies 15). The CPU runs 5-25% fewer instructions in the
-same game time (Tekken 2 the most, Tekken 3 the least), so the intros reach
-each scene at slightly different frames. Tekken 3's
+skipped, and the games' own frame rates are unchanged (a 3D platformer 25,
+A 3D fighting game 20, the movies 15). The CPU runs 5-25% fewer instructions in the
+same game time (an earlier 3D fighting game the most, a 3D fighting game the least), so the intros reach
+each scene at slightly different frames. A 3D fighting game's
 character select still draws the empty player 2 silhouette with a rounded
 head. Fast-forward runs at 318-390 frames per second (the build before:
 271-389); a full valid line is checked inline, so the cache costs the
@@ -413,7 +407,7 @@ to the build before.
 ## All three timing settings together
 
 Run on the combined build (`gpu`, `dma` and `memory` merged), against the
-v0.3.0 build, with the cdrom tests reading the Crash Bandicoot disc:
+v0.3.0 build, with the cdrom tests reading the 3D platformer disc:
 
 | Settings | Suite result lines that differ from v0.3.0 |
 |---|---|
@@ -426,7 +420,7 @@ v0.3.0 build, with the cdrom tests reading the Crash Bandicoot disc:
 All seven games ran 3000 frames with each setting alone and with all three
 on: no crash, hang or error in the logs, and the pictures looked normal.
 Turning settings on moves each game's timing, so most screenshots land on
-other frames; Tekken 3's are unchanged with `gpu` alone. With all three on
+other frames; a 3D fighting game's are unchanged with `gpu` alone. With all three on
 the interpreter runs about half as many instructions per frame as with all
 off (fewer cycles are free for the CPU), and fast-forward is faster.
 
@@ -445,7 +439,7 @@ instructions before MFC2 7 (no wait), RTPS then MTC2 2 (no wait). With the
 setting off every sequence takes one cycle per instruction.
 
 The whole suite was run before the change, and after it with the setting on
-and off (cdrom tests reading the Crash Bandicoot disc):
+and off (cdrom tests reading the 3D platformer disc):
 
 | Run | Result lines that differ from before |
 |---|---|
@@ -460,13 +454,13 @@ The seven test games were run for 3000 frames (`--fast --shot 300`). With
 the setting off, the screenshots, VRAM images and logs are byte-identical to
 the build before. With it on: no crash, hang, broken picture or new log
 message, and no XA sectors skipped. The game frame rates the logs print
-every 250 frames are the same as before, except Silent Hill's intro (within
-0.2 fps): Breath of Fire IV, Resident Evil 2, Silent Hill and
-Tekken 2 at 15, Crash Bandicoot at 25, Tekken 3 at 20, Frogger's language
-screen at 12.5. Breath of Fire IV, Frogger, Resident Evil 2, Tekken 2 and
-Tekken 3 give the same screenshots as before. Crash Bandicoot's title
-screen and Silent Hill's intro movie are at other moments of their
-animations in some shots. Tekken 3's character select still draws the empty
+every 250 frames are the same as before, except a 3D survival-horror game's intro (within
+0.2 fps): a PAL RPG, a two-disc survival-horror game, a 3D survival-horror game and
+an earlier 3D fighting game at 15, a 3D platformer at 25, a 3D fighting game at 20, an arcade-style action game's language
+screen at 12.5. A PAL RPG, an arcade-style action game, a two-disc survival-horror game, an earlier 3D fighting game and
+A 3D fighting game give the same screenshots as before. A 3D platformer's title
+screen and a 3D survival-horror game's intro movie are at other moments of their
+animations in some shots. A 3D fighting game's character select still draws the empty
 player 2 silhouette with a rounded head. Fast-forward speed did not change
 measurably (the runs varied by about 10% on a busy machine).
 
@@ -483,10 +477,10 @@ completion and the CPU stall were spread out.
 
 A first version also held each GPU list node back until the GPU's FIFO had
 taken the one before, so a list lasted as long as its drawing. It was
-reverted: in Tekken 3's fights the fighters were drawn in floating pieces.
+reverted: in a 3D fighting game's fights the fighters were drawn in floating pieces.
 A trace showed the list's data never changed while it was sent and no other
 GPU write came in between; the cause is that PCX draws each command into
-VRAM the moment it arrives. Tekken 3 draws its fights into the displayed
+VRAM the moment it arrives. A 3D fighting game draws its fights into the displayed
 buffer (GP1(05h) start 0 every frame) with one list of about 1200 nodes
 started a quarter of the way into the frame, and the drawing-time model
 puts its end about 80000 cycles after the next vertical blank. With the
@@ -501,7 +495,7 @@ took the last word. The drawing model has since been corrected and GPU DMA
 waits for the GPU again (see "GPU drawing time" below).
 
 The whole suite was run before the change and after it, with the setting on
-and off (cdrom tests reading the Crash Bandicoot disc):
+and off (cdrom tests reading the 3D platformer disc):
 
 | Run | Result lines that differ from before |
 |---|---|
@@ -523,19 +517,19 @@ build before (apart from the wall-clock status lines). With it on: no
 crash, hang or new log message apart from the DMA model's own line, and
 every screenshot is the same as before. Some VRAM images differ by one or
 two 24-pixel columns of an FMV frame being decoded at the moment of the
-capture (Breath of Fire IV, Frogger, Tekken 2, Tekken 3).
+capture (a PAL RPG, an arcade-style action game, an earlier 3D fighting game, a 3D fighting game).
 
-Gameplay, compared with the build before: Tekken 3 fights
+Gameplay, compared with the build before: the 3D fighting game fights
 (`--frames 3001 --shot 100 --scale 4`, start presses to frame 1100, then
 cross at the character select; four variants of the presses gave four
 matchups) show whole fighters in every shot from frame 2200 on; the
-reverted version tore them in the same runs. A Tekken 2 fight gives the
-same screenshots as before. Crash Bandicoot reaches the first level and
+reverted version tore them in the same runs. An earlier 3D fighting game fight gives the
+same screenshots as before. A 3D platformer reaches the first level and
 runs right as before (a start press lands on another frame, so the pause
-screen shows at other moments). Silent Hill's walk through the foggy town
+screen shows at other moments). A 3D survival-horror game's walk through the foggy town
 from the first cutscene looks the same, a few frames ahead in places.
-Fast-forward speed is the same within the runs' spread (Tekken 3's fight
-about 1% slower, Crash Bandicoot the same, on a busy machine).
+Fast-forward speed is the same within the runs' spread (a 3D fighting game's fight
+about 1% slower, a 3D platformer the same, on a busy machine).
 
 ## CD-ROM controller
 
@@ -592,17 +586,17 @@ follows or that differ from psx-spx:
 - Init acknowledges after 75086 cycles on average (psx-spx 81102); PCX uses
   75086 (fitted).
 
-Commercial games (the 7 EU discs, 3000 frames each, and the Tekken 3 fight,
-Crash Bandicoot to N. Sanity Beach, Silent Hill walking and a Resident Evil 2
+Commercial games (the 7 EU discs, 3000 frames each, and the 3D fighting game fight,
+A 3D platformer to the first level, a 3D survival-horror game walking and a two-disc survival-horror game
 disc swap): the same CD command streams, no CD errors, XA decoded/skipped the
-same (Breath of Fire IV decodes 798 sectors in 3000 frames instead of 799;
-Tekken 3's fight still skips 656-657 per 250 frames). Screenshots match or
-differ only in random elements (Silent Hill's snow, Tekken 3's random
+same (a PAL RPG decodes 798 sectors in 3000 frames instead of 799;
+A 3D fighting game's fight still skips 656-657 per 250 frames). Screenshots match or
+differ only in random elements (a 3D survival-horror game's snow, a 3D fighting game's random
 opponent) and FMV frame phase.
 
 ## GPU drawing time (`[timing] gpu`) and GPU DMA pacing
 
-The drawing-time model (`gpu.c:tm_account`) was too slow for Tekken 3's
+The drawing-time model (`gpu.c:tm_account`) was too slow for a 3D fighting game's
 fights: one GPU list of about 1050 commands (1430 triangles, 218000 4-bit
 textured pixels) starts 169000 cycles after the vertical blank, and the
 model put the end of its drawing at 685000 cycles on average, past the next
@@ -657,11 +651,11 @@ With the drawing model this close, GPU DMA waits for the GPU again, with
 `[timing] dma` and `[timing] gpu` both on (`mem.c:dg_node`, `dg_step`): a
 list node moves once the GPU's 16-word FIFO has taken the node before, and
 a sync-mode-1 block once the GPU asks for one (GPUSTAT bit 25:
-`gpu.c:gpu_dma_request_at`). In Tekken 3's fights the list now ends 543000
+`gpu.c:gpu_dma_request_at`). In a 3D fighting game's fights the list now ends 543000
 cycles after the blank on average (at most 586000 over 900 fight frames,
 drawing done by 612000), about 95000 cycles before the next one.
 
-The whole suite (cdrom tests reading the Crash Bandicoot disc) was run with
+The whole suite (cdrom tests reading the 3D platformer disc) was run with
 the build before and after, with the defaults and with
 `PSX_TIMING_GPU=0`:
 
@@ -672,19 +666,18 @@ the build before and after, with the defaults and with
 
 The seven test games ran 1800 frames (`--fast --shot 300`) with both
 builds: no crash, hang or new log message, the same game frame rates
-(Crash Bandicoot's title and demo 20.9 / 17.5 against 21.1 / 17.1, the
+(a 3D platformer's title and demo 20.9 / 17.5 against 21.1 / 17.1, the
 others identical) and no XA sector skipped that was not skipped before;
-every screenshot is identical except two of Crash Bandicoot's (its demo
+every screenshot is identical except two of a 3D platformer's (its demo
 runs a few frames apart).
 
-Gameplay: Tekken 3 fights (`--frames 3001 --shot 100 --scale 4`, start
+Gameplay: the 3D fighting game fights (`--frames 3001 --shot 100 --scale 4`, start
 presses to frame 1100, cross at the character select on four pairs of
 frames: Xiaoyu against Eddy, Paul, Lei and Nina) show whole fighters in
-every shot from frame 2200 on; the game runs at 20 fps as before. A Tekken
-2 fight, Crash Bandicoot into N. Sanity Beach and Silent Hill's walk
+every shot from frame 2200 on; the game runs at 20 fps as before. An earlier 3D fighting game fight, a 3D platformer into the first level and a 3D survival-horror game's walk
 through the town look right and keep their frame rates (within 0.2 fps of
-the build before; Tekken 2 49.7, Silent Hill 24.9). Fast-forward speed is
-the same within the runs' spread (Tekken 3 fight, two runs each: 13.4 and
+the build before; an earlier 3D fighting game 49.7, a 3D survival-horror game 24.9). Fast-forward speed is
+the same within the runs' spread (a 3D fighting game fight, two runs each: 13.4 and
 12.4 s before, 14.1 and 12.6 s now, on a busy machine).
 
 ## MDEC arithmetic
@@ -725,20 +718,19 @@ before (scratch benchmark, same machine).
 
 The dequantisation and second IDCT fit were checked against the build
 before: the whole suite (only the mdec tests change; mdec/movie by 1 pixel,
-a timing snapshot), and Silent Hill, Tekken 3, Breath of Fire IV and
-Resident Evil 2 (Disc 1) for 3000 frames (`--fast --shot 300`). FMV frames
+a timing snapshot), and a 3D survival-horror game, a 3D fighting game, a PAL RPG and
+A two-disc survival-horror game (Disc 1) for 3000 frames (`--fast --shot 300`). FMV frames
 differ by at most 5 of 255 per channel and show no artefacts; frame rates
 and the XA sectors decoded and skipped are the same.
 
 The first fit (the colour conversion and the IDCT before it) was checked
 with the build before it: the whole suite (no other test
-changes), the seven EU test games and Grand Theft Auto (USA) for 3000
-frames (`--fast --shot 100`), the Tekken 3 fight and Crash Bandicoot into
-N. Sanity Beach. FMV frames differ only by these small amounts and look
-the same; where Frogger and Breath of Fire IV show MDEC pictures
+changes), the seven EU test games and a US top-down driving game for 3000
+frames (`--fast --shot 100`), the 3D fighting game fight and a 3D platformer into
+the first level. FMV frames differ only by these small amounts and look
+the same; where an arcade-style action game and a PAL RPG show MDEC pictures
 later on, those shots differ the same way (at most 11 of 255 per channel). Frame rates and
-the XA sectors decoded and skipped are the same in every game. Crash
-Bandicoot's shots and the Tekken 3 fight's shots after its intro FMV are
+the XA sectors decoded and skipped are the same in every game. A 3D platformer's shots and the 3D fighting game fight's shots after its intro FMV are
 identical.
 
 ## CPU exceptions
@@ -770,8 +762,8 @@ status bits (DCIC reads 2A800015h); in user mode a load and a store to KSEG0
 RAM (no exception).
 
 Games: the seven EU and two US discs (1800 frames) and the four gameplay
-runs (Tekken 3 fight, Crash Bandicoot into N. Sanity Beach, Silent Hill
-walk, Grand Theft Auto in the city) give screenshots and logs identical to
+runs (a 3D fighting game fight, a 3D platformer into the first level, a 3D survival-horror game
+walk, the US top-down driving game in the city) give screenshots and logs identical to
 the build before; none of them raises one of the new exceptions.
 Fast-forward speed: processor time per run, the two builds run side by side
 on separate cores, 1-2% more (the same as the spread between two copies of
@@ -781,4 +773,4 @@ one.
 
 ## Every scale from 1x to 8x
 
-The software renderer's high-resolution buffer and the D3D11 shader now take any scale from 1 to 8 (before, the software renderer fell back to 1x at 3x, 5x, 6x and 7x, and the shader wrapped scaled coordinates with a bit mask that is wrong when 1024 x scale is not a power of two). The ps1-tests gpu programs (400 frames, screenshot and VRAM image) gave byte-identical files in both renderers at 1x to 8x; Tekken 3 (fight, 3001 frames) did at 2x to 8x, and Crash Bandicoot (Sanity Beach) and Silent Hill (walking) at 3x, 5x and 6x. Before the change the hardware renderer at 3x differed from the 1x software picture in 11 of 14 programs, naturally, since the software renderer was not drawing at 3x. At 1x and 2x every screenshot and VRAM image is byte-identical to the build before, and the full ps1-tests run at 1x gives the same results in both renderers. Fast-forward speed (Crash Bandicoot, 2500 frames, hardware 1x and 4x, software 4x) is unchanged within the spread.
+The software renderer's high-resolution buffer and the D3D11 shader now take any scale from 1 to 8 (before, the software renderer fell back to 1x at 3x, 5x, 6x and 7x, and the shader wrapped scaled coordinates with a bit mask that is wrong when 1024 x scale is not a power of two). The ps1-tests gpu programs (400 frames, screenshot and VRAM image) gave byte-identical files in both renderers at 1x to 8x; a 3D fighting game (fight, 3001 frames) did at 2x to 8x, and a 3D platformer (the first level) and a 3D survival-horror game (walking) at 3x, 5x and 6x. Before the change the hardware renderer at 3x differed from the 1x software picture in 11 of 14 programs, naturally, since the software renderer was not drawing at 3x. At 1x and 2x every screenshot and VRAM image is byte-identical to the build before, and the full ps1-tests run at 1x gives the same results in both renderers. Fast-forward speed (a 3D platformer, 2500 frames, hardware 1x and 4x, software 4x) is unchanged within the spread.

@@ -8,7 +8,7 @@ whether its screenshots changed since the previous run.
 Usage: python compat.py [--exe obj\test\pcx.exe] [--frames 3000] [--every 500]
                         [--work obj\compat] [--only NAME-SUBSTRING]
 Per-game scripted input: tests\inputs.txt, lines "<serial> <script>" where the
-script uses pcx.exe's --input syntax, e.g. "SLES-00704 400:cross,600:start".
+script uses pcx.exe's --input syntax, e.g. "SLES-12345 400:cross,600:start".
 """
 import argparse
 import glob

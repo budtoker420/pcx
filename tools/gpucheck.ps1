@@ -2,7 +2,7 @@
 # software (reference) renderer. Runs one of your games twice without a
 # window, then compares the screenshots and VRAM images pixel by pixel.
 #
-#   tools\gpucheck.ps1 -Disc "games\ps1\Tekken 3\Tekken 3.cue"
+#   tools\gpucheck.ps1 -Disc "games\ps1\My Game\My Game.cue"
 #   tools\gpucheck.ps1 -Disc <cue> -Frames 3000 -Every 100 -Scale 1 -Adapter auto
 #
 # Prints the graphics card PCX used and how many pixels match. Nothing from
