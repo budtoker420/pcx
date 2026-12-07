@@ -21,10 +21,11 @@ not included in this repository).
 | cpu/ee_simd (MMI) | 6 | 6 | |
 | cpu/vu0_macro | 2 | 0 | VU0 macro mode not implemented (R4) |
 | kernel/ee/thread | 8 | 8 | |
-| kernel/ee/interrupt | 2 | 1 | INTC handler order passes; DMAC handlers need the DMAC (R3) |
+| kernel/ee/interrupt | 2 | 2 | INTC and DMAC handler order |
 | memory/ee | 1 | 1 | |
-| dma, gs, vu | 22 | 0 | need the DMAC, GIF, VIF, VU (R3, R4) |
-| **Total** | **55** | **31** | |
+| dma/dmac, dma/spr | 5 | 5 | CPCOND, tag interrupts, scratchpad normal/chain/interleave |
+| dma/vif, gs, vu | 17 | 0 | need VIF, GS, VU (R3, R4); the VIF tests finish without hanging |
+| **Total** | **55** | **36** | |
 
 ## CPU
 
@@ -41,10 +42,36 @@ not included in this repository).
 | COP0 performance counters (MFPS/MTPS/MFPC/MTPC) | implemented | counts processor cycles only |
 | TLB (TLBR/TLBWI/TLBWR/TLBP, mapped addresses) | missing | kuseg is identity-mapped to RAM; no TLB exceptions |
 | Exceptions (overflow, traps, address error, reserved instruction, break) | partial | raised, logged, and the program stops: there is no handler to run without a BIOS |
-| Interrupts (INTC, DMAC, timers) | partial | VBLANK start/end handlers registered through the kernel are run once per video frame; hardware interrupt lines are not modelled |
+| Interrupts (INTC, DMAC, timers) | partial | VBLANK, DMAC (D_STAT status and mask) and timer (INTC 9-12) interrupts run the handlers registered through the kernel, between instruction slices; COP0 does not take interrupts; BC0F/BC0T read the DMAC's CPCOND |
 | COP2 (VU0 macro mode), LQC2/SQC2, BC2 | missing | logged once, ignored |
 | CACHE, PREF, SYNC | implemented | no-ops (no cache model) |
 | Cycle timing | missing | one instruction = one cycle; no pipeline, no dual issue |
+
+## DMAC
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Channel registers CHCR, MADR, QWC, TADR, ASR0/1, SADR (channels 0-9) | implemented | SADR keeps bits 2.. (0x3FF0); the scratchpad channels drop bit 31 of MADR (as measured) |
+| D_CTRL, D_PCR, D_SQWC, D_RBSR, D_RBOR, D_STADR, D_ENABLER/D_ENABLEW | implemented | stored and read back; D_CTRL.DMAE=0 or D_ENABLEW bit 16 pauses all transfers; D_CTRL starts with DMAE set (no BIOS to do it) |
+| D_STAT (status: write 1 clears; mask: write 1 toggles), DMAC interrupt on INTC bit 1 | implemented | edge into INTC when status and mask overlap; SIS/MEIS/BEIS bits exist, only BEIS (unmapped address) is ever set |
+| CPCOND (D_PCR bits 0-9 against D_STAT bits 0-9) for BC0F/BC0T | implemented | matches the recorded behaviour |
+| Normal and interleave transfers, channels 8 (SPR_FROM) and 9 (SPR_TO) | implemented | real data movement, SADR wraps in 16 KB; interleave skips on the memory side, MADR advances by transfer+skip per block |
+| Source chain: refe, cnt, next, ref, refs, call, ret, end; ASP stack; TTE; TIE with the tag IRQ bit; CHCR tag field | implemented | refs does not stall; TTE sends the tag's data half to GIF as one quadword (approximate); TADR is not advanced by end |
+| Destination chain (channel 8: cnt, cnts, end) | implemented | the tag comes from the scratchpad stream |
+| GIF (channel 2) | partial | quadwords go to gif_path3_write while gif_path3_ready; GIF-side timing is the GIF's |
+| VIF0, VIF1, IPU, SIF0/1/2 channels | partial | transfers complete and consume memory but the data is dropped (logged once) until those units exist |
+| MFIFO, stall control, cycle stealing, channel priority | missing | registers stored only |
+| Timing | approximate | one quadword per bus cycle (147.456 MHz), bursts of 8 per channel in turn; tag read 1 cycle; real memory latency is not modelled |
+
+## Timers
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| COUNT, MODE, COMP, HOLD (timers 0 and 1) | implemented | COUNT follows executed cycles, so polling sees it move; HOLD is never loaded (no SBUS interrupt) |
+| Clock select: bus (147.456 MHz), bus/16, bus/256, HBLANK | implemented | NTSC: 262 lines of 9370 bus cycles; the line count restarts each frame |
+| Count enable, zero return, compare and overflow flags (write 1 clears), edge-triggered interrupts on INTC 9-12 | implemented | the handler runs at the end of the current slice |
+| Gate (HBLANK/VBLANK, modes 0-3) | partial | the HBLANK gate is a pulse per line (modes 1-3 reset each line, mode 0 counts always); the VBLANK level changes once per frame |
+| PAL timing | missing | NTSC numbers only |
 
 ## FPU (COP1)
 
@@ -64,7 +91,7 @@ not included in this repository).
 | --- | --- | --- |
 | 32 MB RAM; kseg0/kseg1; 0x20000000 uncached and 0x30000000 uncached-accelerated views | implemented | |
 | 16 KB scratchpad at 0x70000000 | implemented | |
-| I/O window 0x10000000: INTC (STAT, MASK), SIO TX (0x1000F180 to the console), DMAC and timer registers (read back what was written) | partial | no DMA transfers and no timer counting; any other register is logged once and reads 0 |
+| I/O window 0x10000000: INTC (STAT, MASK), SIO TX (0x1000F180 to the console), DMAC and timer registers | partial | see the DMAC and timers tables; any other register is logged once and reads 0 |
 | SIF registers (0x1000F2xx and the kernel SifSetReg/SifGetReg) | partial | the IOP side is always "up"; see the IOP stand-in below |
 | VU memories (0x11000000), GS registers (0x12000000), IOP RAM window, BIOS ROM window | partial | plain storage, zeros or log-once; no function |
 | RAM above 32 MB, mirrors | missing | |
@@ -78,7 +105,8 @@ not included in this repository).
 | Threads: Create/Delete/Start/Exit/ExitDelete/Terminate, ChangePriority, Rotate, ReleaseWait, Sleep/Wakeup/CancelWakeup, Suspend/Resume, ReferThreadStatus, Enable/DisableDispatch | implemented | priority scheduling, FIFO within a priority; the i-forms share the code |
 | Semaphores: Create/Delete/Signal/Wait/Poll/ReferSemaStatus | implemented | |
 | INTC handlers: AddIntcHandler(2), RemoveIntcHandler, EnableIntc, DisableIntc | implemented | ordering (front, back, relative) and "a negative result ends the chain" per the tests; only VBLANK (causes 2, 3) ever fires |
-| DMAC handlers, alarms, SBUS handlers, VTLB/V-common handlers | missing | accepted and ignored (logged once) |
+| DMAC handlers: AddDmacHandler, RemoveDmacHandler, EnableDmac/DisableDmac (and the i-forms) | implemented | ordering and the negative-result rule per the tests; the status bit is cleared after the handlers run |
+| Alarms, SBUS handlers, VTLB/V-common handlers | missing | accepted and ignored (logged once) |
 | GsGetIMR/GsPutIMR, SetVSyncFlag, SetSyscall | stubs | |
 | Console: syscall 0x75 (string), SIO TX register, and printf through the SIF FILEIO stand-in | implemented | to `--tty` and the log |
 | Exit | implemented | ends the run |

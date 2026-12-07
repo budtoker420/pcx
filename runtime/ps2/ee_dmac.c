@@ -1,11 +1,295 @@
-/* EE DMAC (stub for round R3: registers read back what was written; no
- * transfers yet). Owner: the DMAC agent. Source: ps2tek "DMAC" (public). */
+/* EE DMAC: the ten channels, D_CTRL/D_STAT/D_PCR/D_SQWC/D_RBSR/D_RBOR/D_STADR,
+ * D_ENABLER/D_ENABLEW, normal, chain and interleave transfers, the scratchpad
+ * channels with real data movement, GIF (channel 2) delivery, and the DMAC
+ * interrupt (INTC bit 1).
+ *
+ * Sources: ps2tek "DMAC" (registers, tag IDs, CPCOND, D_STAT semantics),
+ * ps2sdk public headers (register addresses, kernel call numbers), and the
+ * ps2autotests dma/ and kernel/ee/interrupt programs run on a real console
+ * (SADR masking, MADR bit 31 on the scratchpad channels, interleave skip on the
+ * memory side, TADR after END, CPCOND behaviour). No emulator code was used.
+ *
+ * Timing: one quadword per bus cycle (147.456 MHz = EE clock / 2), in bursts
+ * of 8 quadwords per channel in turn; a tag read costs one cycle. The real
+ * memory system is slower; this is a documented approximation.
+ *
+ * Not implemented: MFIFO (D_RBSR/D_RBOR are stored only), stall control
+ * (D_CTRL STS/STD, D_STADR stored only), cycle stealing/release period,
+ * channel priority (D_PCR), VIF/IPU/SIF channel targets (data is consumed and
+ * dropped, logged once), and the DMAC's bus-error conditions other than an
+ * unmapped address. */
 #include <string.h>
+#include "ee.h"
 #include "ps2_hw.h"
 
-static uint32_t g_dregs[0x8000 >> 2];   /* 0x8000-0xFFFF */
+typedef struct DCh {
+    uint32_t chcr, madr, qwc, tadr, asr[2], sadr;
+    int active, tag_end, blk;
+} DCh;
 
-void dmac_reset(void) { memset(g_dregs, 0, sizeof g_dregs); }
-uint32_t dmac_io_rd(uint32_t a) { return g_dregs[((a - 0x8000) & 0x7FFF) >> 2]; }
-void dmac_io_wr(uint32_t a, uint32_t v) { g_dregs[((a - 0x8000) & 0x7FFF) >> 2] = v; }
-void dmac_run(int ee_cycles) { (void)ee_cycles; }
+static DCh g_ch[10];
+static uint32_t g_ctrl, g_stat, g_mask;   /* g_stat: bits 0-9, 13-15; g_mask: bits 16-25, 29, 30 in place */
+static uint32_t g_pcr, g_sqwc, g_rbsr, g_rbor, g_stadr, g_enabler;
+static int g_irq_prev, g_irq_pending, g_rr;
+static uint32_t g_warned;
+
+#define CHCR_DIR 1u
+#define CHCR_TTE (1u << 6)
+#define CHCR_TIE (1u << 7)
+#define CHCR_STR (1u << 8)
+
+static const char *const CH_NAME[10] = { "VIF0", "VIF1", "GIF", "IPU_FROM", "IPU_TO", "SIF0", "SIF1", "SIF2", "SPR_FROM", "SPR_TO" };
+
+static int ch_of(uint32_t a) {
+    switch ((a >> 8) & 0xFF) {
+    case 0x80: return 0; case 0x90: return 1; case 0xA0: return 2; case 0xB0: return 3; case 0xB4: return 4;
+    case 0xC0: return 5; case 0xC4: return 6; case 0xC8: return 7; case 0xD0: return 8; case 0xD4: return 9;
+    }
+    return -1;
+}
+
+void dmac_reset(void) {
+    memset(g_ch, 0, sizeof g_ch);
+    g_ctrl = 1;            /* DMAE on: the state a program finds after the boot code (no BIOS here) */
+    g_stat = g_mask = 0;
+    g_pcr = g_sqwc = g_rbsr = g_rbor = g_stadr = 0;
+    g_enabler = 0x1201;    /* ps2tek: the value the BIOS expects at boot */
+    g_irq_prev = g_irq_pending = g_rr = 0;
+    g_warned = 0;
+}
+
+/* COP0 condition (BC0F/BC0T): every channel selected in D_PCR bits 0-9 has its D_STAT status bit set */
+int dmac_cpcond(void) { return (((~g_pcr) | g_stat) & 0x3FF) == 0x3FF; }
+
+static void update_irq(void) {
+    int now = (g_stat & (g_mask >> 16) & 0xE3FF) != 0;
+    if (now && !g_irq_prev) { ee_intc_raise(1u << 1); g_irq_pending = 1; }
+    g_irq_prev = now;
+}
+
+/* ---- register access */
+uint32_t dmac_io_rd(uint32_t a) {
+    a &= 0xFFFF;
+    if (a == 0xF520) return g_enabler;
+    int ch = ch_of(a);
+    if (ch >= 0 && a < 0xE000) {
+        DCh *c = &g_ch[ch];
+        switch (a & 0xFF) {
+        case 0x00: return c->chcr;
+        case 0x10: return c->madr;
+        case 0x20: return c->qwc;
+        case 0x30: return c->tadr;
+        case 0x40: return c->asr[0];
+        case 0x50: return c->asr[1];
+        case 0x80: return ch >= 8 ? c->sadr : 0;
+        }
+        return 0;
+    }
+    switch (a) {
+    case 0xE000: return g_ctrl;
+    case 0xE010: return g_stat | g_mask;
+    case 0xE020: return g_pcr;
+    case 0xE030: return g_sqwc;
+    case 0xE040: return g_rbsr;
+    case 0xE050: return g_rbor;
+    case 0xE060: return g_stadr;
+    }
+    return 0;
+}
+
+void dmac_io_wr(uint32_t a, uint32_t v) {
+    a &= 0xFFFF;
+    if (a == 0xF590) { g_enabler = v; return; }
+    int ch = ch_of(a);
+    if (ch >= 0 && a < 0xE000) {
+        DCh *c = &g_ch[ch];
+        switch (a & 0xFF) {
+        case 0x00: {
+            uint32_t old = c->chcr;
+            c->chcr = v & 0xFFFF01FDu;
+            if ((v & CHCR_STR) && !(old & CHCR_STR)) {   /* start */
+                c->active = 1; c->blk = 0;
+                int id = (int)((c->chcr >> 28) & 7);
+                c->tag_end = ((c->chcr >> 2) & 3) == 1 && c->qwc && (id == 0 || id == 7);   /* QWC pending: the tag in CHCR was the last read */
+            } else if (!(v & CHCR_STR)) c->active = 0;   /* clearing STR stops the transfer */
+            break;
+        }
+        case 0x10: c->madr = v & ((ch == 8 || ch == 9) ? 0x7FFFFFF0u : 0xFFFFFFF0u); break;   /* the scratchpad channels drop bit 31 (hardware tests) */
+        case 0x20: c->qwc = v & 0xFFFF; break;
+        case 0x30: c->tadr = v & 0xFFFFFFF0u; break;
+        case 0x40: c->asr[0] = v & 0xFFFFFFF0u; break;
+        case 0x50: c->asr[1] = v & 0xFFFFFFF0u; break;
+        case 0x80: if (ch >= 8) c->sadr = v & 0x3FF0; break;
+        }
+        return;
+    }
+    switch (a) {
+    case 0xE000: g_ctrl = v & 0x7FF; break;
+    case 0xE010:
+        g_stat &= ~(v & 0xE3FFu);          /* status bits: write 1 to clear */
+        g_mask ^= v & 0x63FF0000u;         /* mask bits: write 1 to toggle */
+        update_irq();
+        break;
+    case 0xE020: g_pcr = v & 0x83FF03FFu; break;
+    case 0xE030: g_sqwc = v & 0x00FF00FFu; break;
+    case 0xE040: g_rbsr = v & 0x7FFFFFF0u; break;
+    case 0xE050: g_rbor = v & 0x7FFFFFF0u; break;
+    case 0xE060: g_stadr = v & 0xFFFFFFF0u; break;
+    }
+}
+
+/* ---- transfers */
+static uint32_t add_addr(uint32_t a, uint32_t bytes) {   /* scratchpad addresses wrap inside 16 KB */
+    if (a & 0x80000000u) return (a & ~0x3FFFu) | ((a + bytes) & 0x3FFFu);
+    return a + bytes;
+}
+
+static uint8_t *mptr(uint32_t a, int ch, uint32_t len) {
+    if ((a & 0x80000000u) && ch != 8 && ch != 9) return g_ee_spr + (a & 0x3FF0u);
+    return ee_ptr(a & 0x1FFFFFF0u, len);
+}
+
+static int from_mem(int ch, uint32_t chcr) {
+    switch (ch) {
+    case 0: case 2: case 4: case 6: case 9: return 1;
+    case 1: case 7: return (int)(chcr & CHCR_DIR);
+    }
+    return 0;
+}
+
+static void warn_no_target(int ch) {
+    if (g_warned & (1u << ch)) return;
+    g_warned |= 1u << ch;
+    LOG("dmac: channel %d (%s) has no device behind it yet: data is dropped", ch, CH_NAME[ch]);
+}
+
+static void finish(int ch, int buserr) {
+    DCh *c = &g_ch[ch];
+    c->chcr &= ~CHCR_STR;
+    c->active = 0;
+    if (buserr) g_stat |= 1u << 15;
+    g_stat |= 1u << ch;
+    update_irq();
+}
+
+/* move up to nmax quadwords of the current packet; returns the number moved, 0 if blocked, -1 on a bus error */
+static int xfer(int ch, DCh *c, int nmax) {
+    int moved = 0, from = from_mem(ch, c->chcr), il = ((c->chcr >> 2) & 3) == 2;
+    uint32_t tq = (g_sqwc >> 16) & 0xFF, sk = g_sqwc & 0xFF;
+    if (il && !tq) {   /* hardware: nothing is skipped so it runs as a plain transfer; with a skip it never ends (the tests leave that out) */
+        if (sk) { LOG("dmac: interleave with a zero transfer count and a skip on channel %d: stopped", ch); c->qwc = 0; return 0; }
+        il = 0;
+    }
+    while (moved < nmax && c->qwc) {
+        int k = 1;
+        if (ch == 2 && from && !il) {
+            if (!gif_path3_ready()) break;
+            k = nmax - moved < 8 ? nmax - moved : 8;
+            if ((uint32_t)k > c->qwc) k = (int)c->qwc;
+            if (c->madr & 0x80000000u) { int room = (int)((0x4000 - (c->madr & 0x3FFF)) >> 4); if (k > room) k = room; }
+        }
+        uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16);
+        if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16); }
+        if (!p) return -1;
+        if (from) {
+            if (ch == 2) gif_path3_write((const uint64_t *)p, k);
+            else if (ch == 9) for (int i = 0; i < k; i++) memcpy(g_ee_spr + ((c->sadr + (uint32_t)i * 16) & 0x3FFF), p + i * 16, 16);
+            else warn_no_target(ch);
+        } else {
+            if (ch == 8) memcpy(p, g_ee_spr + (c->sadr & 0x3FFF), 16);
+            else warn_no_target(ch);
+        }
+        for (int i = 0; i < k; i++) {
+            c->madr = add_addr(c->madr, 16);
+            if (ch >= 8) c->sadr = (c->sadr + 16) & 0x3FFF;
+            c->qwc--;
+            if (il && ++c->blk == (int)tq) { c->blk = 0; c->madr = add_addr(c->madr, sk * 16); }
+        }
+        moved += k;
+    }
+    return moved;
+}
+
+/* read the next DMAtag; returns 0 on success, -1 on a bus error */
+static int chain_tag(int ch, DCh *c) {
+    int dest = !from_mem(ch, c->chcr);
+    uint64_t t[2];
+    if (dest) {                                   /* destination chain: the tag comes from the device */
+        if (ch != 8) { warn_no_target(ch); c->tag_end = 1; c->qwc = 0; return 0; }
+        memcpy(t, g_ee_spr + (c->sadr & 0x3FFF), 16);
+        c->sadr = (c->sadr + 16) & 0x3FFF;
+    } else {
+        uint8_t *p = mptr(c->tadr, ch, 16);
+        if (!p) return -1;
+        memcpy(t, p, 16);
+    }
+    uint32_t qwc = (uint32_t)(t[0] & 0xFFFF), id = (uint32_t)((t[0] >> 28) & 7), irq = (uint32_t)((t[0] >> 31) & 1);
+    uint32_t addr = (uint32_t)(t[0] >> 32) & 0xFFFFFFF0u;
+    c->chcr = (c->chcr & 0xFFFFu) | (uint32_t)(t[0] & 0xFFFF0000u);
+    c->qwc = qwc;
+    if (dest) {
+        c->madr = addr;
+        c->tag_end = id != 0 && id != 1;          /* cnt, cnts continue; end (and anything else) stops */
+    } else {
+        if ((c->chcr & CHCR_TTE) && ch == 2 && gif_path3_ready()) { uint64_t q[2] = { t[1], 0 }; gif_path3_write(q, 1); }   /* approximation: the tag's data half as one quadword */
+        uint32_t ta = c->tadr, asp = (c->chcr >> 4) & 3;
+        c->tag_end = 0;
+        switch (id) {
+        case 0: c->madr = addr; c->tadr = add_addr(ta, 16); c->tag_end = 1; break;                       /* refe */
+        case 1: c->madr = add_addr(ta, 16); c->tadr = add_addr(c->madr, qwc * 16); break;               /* cnt */
+        case 2: c->madr = add_addr(ta, 16); c->tadr = addr; break;                                       /* next */
+        case 3: case 4: c->madr = addr; c->tadr = add_addr(ta, 16); break;                               /* ref, refs (no stall control) */
+        case 5:                                                                                          /* call */
+            c->madr = add_addr(ta, 16);
+            if (asp < 2) c->asr[asp] = add_addr(c->madr, qwc * 16);
+            asp++;
+            c->tadr = addr;
+            break;
+        case 6:                                                                                          /* ret */
+            c->madr = add_addr(ta, 16);
+            if (asp == 0) { c->tag_end = 1; c->tadr = add_addr(c->madr, qwc * 16); }
+            else { asp--; c->tadr = c->asr[asp < 2 ? asp : 1]; }
+            break;
+        default: c->madr = add_addr(ta, 16); c->tag_end = 1; break;                                      /* end */
+        }
+        c->chcr = (c->chcr & ~(3u << 4)) | ((asp & 3) << 4);
+    }
+    if (irq && (c->chcr & CHCR_TIE)) c->tag_end = 1;
+    return 0;
+}
+
+static int step(int ch, int max) {
+    DCh *c = &g_ch[ch];
+    int cost = 0, mode = (int)((c->chcr >> 2) & 3);
+    while (cost < max && c->active) {
+        if (c->qwc == 0) {
+            if (mode != 1 || c->tag_end) { finish(ch, 0); return cost + 1; }
+            if (chain_tag(ch, c) < 0) { LOG("dmac: channel %d: tag at %08X is not in memory", ch, c->tadr); finish(ch, 1); return cost + 1; }
+            cost++;
+            continue;
+        }
+        int n = xfer(ch, c, max - cost);
+        if (n < 0) { LOG("dmac: channel %d: address %08X is not in memory", ch, c->madr); finish(ch, 1); return cost + 1; }
+        if (n == 0) break;
+        cost += n;
+    }
+    return cost;
+}
+
+void dmac_run(int ee_cycles) {
+    int budget = ee_cycles / 2;                   /* bus cycles */
+    if ((g_ctrl & 1) && !(g_enabler & 0x10000)) {
+        int progress = 1;
+        while (budget > 0 && progress) {
+            progress = 0;
+            for (int i = 0; i < 10 && budget > 0; i++) {
+                int ch = (g_rr + i) % 10;
+                if (!g_ch[ch].active) continue;
+                int n = step(ch, budget < 8 ? budget : 8);
+                if (n > 0) { progress = 1; budget -= n; }
+            }
+            g_rr = (g_rr + 1) % 10;
+        }
+    }
+    if (g_irq_pending) { g_irq_pending = 0; ee_kernel_dmac_irq(); }
+}

@@ -107,8 +107,11 @@ static IntcHandler g_ih[16][MAX_HANDLERS];
 static int g_ih_n[16];
 static uint32_t g_ih_enabled;     /* bit per cause (EnableIntc) */
 static int g_ih_next_id;
+static IntcHandler g_dh[16][MAX_HANDLERS];   /* DMAC handlers, per D_STAT bit (channel 0-9, 13-15) */
+static int g_dh_n[16];
 static int any_handler_enabled(void) {
     for (int c = 0; c < 16; c++) if (((g_ih_enabled >> c) & 1) && g_ih_n[c]) return 1;
+    for (int c = 0; c < 16; c++) if (g_dh_n[c]) return 1;
     return 0;
 }
 
@@ -200,6 +203,37 @@ void ee_kernel_vblank(void) {
     ee_intc_raise((1u << 2) | (1u << 3));
     intc_dispatch(2);
     intc_dispatch(3);
+    g_in_cb = 0;
+    resched();
+}
+
+/* the DMAC interrupt: each channel with D_STAT status and mask set runs its handlers, then the status bit is cleared */
+void ee_kernel_dmac_irq(void) {
+    if (g_ended || !((ee_io_rd(0x1000F010, 4) >> 1) & 1)) return;
+    uint32_t v = ee_io_rd(0x1000E010, 4), pend = v & (v >> 16) & 0xE3FFu;
+    int ran = 0;
+    for (int c = 0; c < 16; c++) {
+        if (!((pend >> c) & 1) || !g_dh_n[c]) continue;
+        IntcHandler list[MAX_HANDLERS];
+        int n = g_dh_n[c];
+        memcpy(list, g_dh[c], (size_t)n * sizeof list[0]);
+        for (int i = 0; i < n; i++) {
+            int32_t r = (int32_t)ee_call_guest(list[i].func, (uint32_t)c, list[i].arg, 0);
+            if (r < 0) break;
+        }
+        ee_io_wr(0x1000E010, 4, 1u << c);
+        ran = 1;
+    }
+    if (ran) { v = ee_io_rd(0x1000E010, 4); if (!(v & (v >> 16) & 0xE3FFu)) ee_io_wr(0x1000F000, 4, 1u << 1); }
+    g_in_cb = 0;
+    resched();
+}
+
+/* an INTC source other than VBLANK (the timers) fired */
+void ee_kernel_intc_irq(int cause) {
+    if (g_ended || cause < 0 || cause > 15 || !g_ih_n[cause] || !((g_ih_enabled >> cause) & 1)) return;
+    intc_dispatch(cause);
+    ee_io_wr(0x1000F000, 4, 1u << cause);
     g_in_cb = 0;
     resched();
 }
@@ -489,29 +523,39 @@ int ee_syscall(void) {
     case 0x7A: ret((int)ee_sif_reg_rd((int)a0 | 0x10000)); return 1;     /* SifGetReg */
     case 0x7E: ret(0); return 1;   /* MachineType */
     case 0x7F: ret(32 << 20); return 1;   /* GetMemorySize */
-    case 0x10: {   /* AddIntcHandler(cause, handler, next); the negative number is AddIntcHandler2(.., arg) */
-        int c = (int)(a0 & 15), pos = g_ih_n[c];
-        if (g_ih_n[c] >= MAX_HANDLERS) { ret(-1); return 1; }
+    case 0x10: case 0x12: {   /* AddIntcHandler / AddDmacHandler(cause, handler, next); the negative number is the ...2 form with an argument */
+        IntcHandler *tab = n == 0x10 ? g_ih[a0 & 15] : g_dh[a0 & 15];
+        int *cnt = n == 0x10 ? &g_ih_n[a0 & 15] : &g_dh_n[a0 & 15], pos = *cnt;
+        if (*cnt >= MAX_HANDLERS) { ret(-1); return 1; }
         if (a2 == 0) pos = 0;
-        else if ((int32_t)a2 > 0) for (int i = 0; i < g_ih_n[c]; i++) if (g_ih[c][i].id == (int)a2) { pos = i; break; }
-        memmove(&g_ih[c][pos + 1], &g_ih[c][pos], (size_t)(g_ih_n[c] - pos) * sizeof(IntcHandler));
-        g_ih[c][pos].id = ++g_ih_next_id; g_ih[c][pos].func = a1; g_ih[c][pos].arg = a3; g_ih[c][pos].v2 = neg;
-        g_ih_n[c]++;
-        ret(g_ih[c][pos].id);
+        else if ((int32_t)a2 > 0) for (int i = 0; i < *cnt; i++) if (tab[i].id == (int)a2) { pos = i; break; }
+        memmove(&tab[pos + 1], &tab[pos], (size_t)(*cnt - pos) * sizeof(IntcHandler));
+        tab[pos].id = ++g_ih_next_id; tab[pos].func = a1; tab[pos].arg = a3; tab[pos].v2 = neg;
+        (*cnt)++;
+        ret(tab[pos].id);
         return 1;
     }
-    case 0x11: {   /* RemoveIntcHandler(cause, id) */
-        int c = (int)(a0 & 15);
-        for (int i = 0; i < g_ih_n[c]; i++)
-            if (g_ih[c][i].id == (int)a1) { memmove(&g_ih[c][i], &g_ih[c][i + 1], (size_t)(g_ih_n[c] - i - 1) * sizeof(IntcHandler)); g_ih_n[c]--; break; }
+    case 0x11: case 0x13: {   /* RemoveIntcHandler / RemoveDmacHandler(cause, id) */
+        IntcHandler *tab = n == 0x11 ? g_ih[a0 & 15] : g_dh[a0 & 15];
+        int *cnt = n == 0x11 ? &g_ih_n[a0 & 15] : &g_dh_n[a0 & 15];
+        for (int i = 0; i < *cnt; i++)
+            if (tab[i].id == (int)a1) { memmove(&tab[i], &tab[i + 1], (size_t)(*cnt - i - 1) * sizeof(IntcHandler)); (*cnt)--; break; }
         ret(0);
+        return 1;
+    }
+    case 0x16: case 0x1C:   /* EnableDmac / iEnableDmac(cause): unmask the D_STAT bit and the INTC DMAC line */
+    case 0x17: case 0x1D: { /* DisableDmac / iDisableDmac */
+        uint32_t bit = 1u << (16 + (a0 & 15)), cur = ee_io_rd(0x1000E010, 4);
+        int en = n == 0x16 || n == 0x1C, change = en != !!(cur & bit);
+        if (change) ee_io_wr(0x1000E010, 4, bit);
+        if (en && !(ee_io_rd(0x1000F010, 4) & 2)) ee_io_wr(0x1000F010, 4, 2);
+        ret(change ? 1 : 0);
         return 1;
     }
     case 0x14: case 0x1A: g_ih_enabled |= 1u << (a0 & 15); ret(1); return 1;    /* EnableIntc */
     case 0x15: case 0x1B: g_ih_enabled &= ~(1u << (a0 & 15)); ret(1); return 1; /* DisableIntc */
     case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
-    case 0x12: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19:
-    case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+    case 0x18: case 0x19: case 0x1E: case 0x1F:
         if (!warned[n]) { warned[n] = 1; LOG("ee: syscall %#x (interrupt/alarm setup) ignored", n); }
         ret(0);
         return 1;
@@ -525,6 +569,7 @@ int ee_syscall(void) {
 void ee_kernel_init(void) {
     memset(g_th, 0, sizeof g_th);
     memset(g_sema, 0, sizeof g_sema);
+    memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
     g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0;
     g_heap_end = 0; g_stack_base = 0x01F00000u;
     /* ExitThread stub that thread entry functions return into: li v1,35; syscall */

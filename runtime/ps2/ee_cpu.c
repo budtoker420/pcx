@@ -344,8 +344,9 @@ static void cop0(uint32_t op) {
         default: e->cop0[rd] = (uint32_t)R(rt); break;
         }
         break;
-    case 8: {   /* BC0F/BC0T/BC0FL/BC0TL: no condition source yet: false */
-        int cond = (rt & 1) ? 0 : 1;
+    case 8: {   /* BC0F/BC0T/BC0FL/BC0TL: the condition is the DMAC's CPCOND */
+        int c = dmac_cpcond();
+        int cond = (rt & 1) ? c : !c;
         uint32_t tgt = g_ipc + 4 + ((uint32_t)(int32_t)(int16_t)op << 2);
         if (cond) { e->npc = tgt; e->branch_next = 1; }
         else if (rt & 2) { e->pc = e->npc; e->npc += 4; }

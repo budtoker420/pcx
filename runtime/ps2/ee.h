@@ -71,6 +71,11 @@ uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2);   
 void ee_kernel_vblank(void);                    /* one video frame passed: VBLANK interrupt handlers */
 int ee_kernel_signal_sema(int id);              /* what an interrupt handler's iSignalSema does */
 int ee_kernel_tick(void);                       /* called between slices */
+void ee_kernel_dmac_irq(void);                  /* the DMAC raised its interrupt: run DMAC handlers for D_STAT bits that are set and unmasked */
+void ee_kernel_intc_irq(int cause);             /* an INTC source (timers: 9-12) fired: run its INTC handlers */
+
+/* ee_dmac.c */
+int dmac_cpcond(void);                          /* COP0 condition for BC0F/BC0T */
 
 /* ee_sif.c: the EE side of the SIF with a minimal IOP-less FILEIO responder */
 void ee_sif_init(void);
