@@ -24,8 +24,9 @@ not included in this repository).
 | kernel/ee/interrupt | 2 | 2 | INTC and DMAC handler order |
 | memory/ee | 1 | 1 | |
 | dma/dmac, dma/spr | 5 | 5 | CPCOND, tag interrupts, scratchpad normal/chain/interleave |
-| dma/vif, gs, vu | 17 | 0 | need VIF, GS, VU (R3, R4); the VIF tests finish without hanging |
-| **Total** | **55** | **36** | |
+| dma/vif | 6 | 6 | VIF0/VIF1 stream, UNPACK, write cycles, modes, masks, i-bit stalls, MSKPATH3 (R4) |
+| gs, vu | 11 | 2 | gs/label and gs/signal pass; the vu tests need the VU (R4) |
+| **Total** | **55** | **45** | |
 
 ## CPU
 
@@ -56,10 +57,11 @@ not included in this repository).
 | D_STAT (status: write 1 clears; mask: write 1 toggles), DMAC interrupt on INTC bit 1 | implemented | edge into INTC when status and mask overlap; SIS/MEIS/BEIS bits exist, only BEIS (unmapped address) is ever set |
 | CPCOND (D_PCR bits 0-9 against D_STAT bits 0-9) for BC0F/BC0T | implemented | matches the recorded behaviour |
 | Normal and interleave transfers, channels 8 (SPR_FROM) and 9 (SPR_TO) | implemented | real data movement, SADR wraps in 16 KB; interleave skips on the memory side, MADR advances by transfer+skip per block |
-| Source chain: refe, cnt, next, ref, refs, call, ret, end; ASP stack; TTE; TIE with the tag IRQ bit; CHCR tag field | implemented | refs does not stall; TTE sends the tag's data half to GIF as one quadword (approximate); TADR is not advanced by end |
+| Source chain: refe, cnt, next, ref, refs, call, ret, end; ASP stack; TTE; TIE with the tag IRQ bit; CHCR tag field | implemented | refs does not stall; TTE sends the tag's data half to GIF as one quadword (approximate) and the two VIFcodes of the data half to VIF0/VIF1 (the tag is read again later when the VIF's queue is full); TADR is not advanced by end |
 | Destination chain (channel 8: cnt, cnts, end) | implemented | the tag comes from the scratchpad stream |
 | GIF (channel 2) | partial | quadwords go to gif_path3_write while gif_path3_ready; GIF-side timing is the GIF's |
-| VIF0, VIF1, IPU, SIF0/1/2 channels | partial | transfers complete and consume memory but the data is dropped (logged once) until those units exist |
+| VIF0, VIF1 (including VIF1 to memory, DIR 0) | implemented | R4: one quadword at a time to `vif_dma_write`, which returns 0 when the VIF's queue (4 quadwords VIF0, 8 VIF1) is full; the channel retries |
+| IPU, SIF0/1/2 channels | partial | transfers complete and consume memory but the data is dropped (logged once) until those units exist |
 | MFIFO, stall control, cycle stealing, channel priority | missing | registers stored only |
 | Timing | approximate | one quadword per bus cycle (147.456 MHz), bursts of 8 per channel in turn; tag read 1 cycle; real memory latency is not modelled |
 
@@ -105,11 +107,36 @@ not included in this repository).
 | REGLIST, IMAGE (to HWREG, two words per quadword) | implemented | an odd REGLIST count drops the last doubleword |
 | PATH3: DMA channel 2 and the GIF FIFO (0x10006000) into a queue; M3R mask, VIF1 mask hook (`gif_set_vif_path3_mask`), IMT | implemented | a mask only acts between packets (and in IMAGE data with IMT); this is an approximation |
 | GIF_CTRL (reset, temporary stop), GIF_MODE, GIF_STAT (masks, IMT, stop, PATH3 queued, output busy / active path, direction, FIFO count), GIF_TAG0-3, GIF_CNT | implemented | GIF_P3CNT/P3TAG read 0 (PATH3 is never interrupted mid-packet) |
-| PATH1/PATH2 (VIF), GIF_STAT queued bits for them | missing | R4 |
+| PATH1 (`gif_path1_kick`, VU1 XGKICK) and PATH2 (`gif_path2_write`, VIF1 DIRECT/DIRECTHL); path arbitration; GIF_STAT P1Q/P2Q/P3Q and APATH | implemented | R4. Each path has a queue; at a packet boundary PATH1 wins over PATH2 over PATH3, and a path keeps the GIF to its packet's EOP. With IMT a PATH3 IMAGE transfer pauses at a quadword boundary for PATH1/PATH2 data. XGKICK copies the packet out of VU1 memory at once (wrapping at 16 KB, cut off after 2048 quadwords without an EOP); the real transfer is gradual. PATH2 holds the VIF back when 64 quadwords are queued. Not hardware-checked: no recorded test uses PATH1/PATH2 |
 | Privileged registers: PMODE, SMODE1/2, SRFSH, SYNCH1/2, SYNCV, DISPFB1/2, DISPLAY1/2, EXTBUF/EXTDATA/EXTWRITE, BGCOLOR, SIGLBLID, BUSDIR | implemented | read back what was written; only the PCRTC uses the display ones |
 | CSR: SIGNAL/FINISH/VSINT flags (write 1 to clear), FIELD, FIFO (empty), revision 0x1B / ID 0x55, RESET; IMR (bits 8-14, 0x7F00 at reset) | implemented | revision/ID values are from memory of public emulator notes and not verified; HSINT, EDWINT, NFIELD never set |
 | SIGNAL (SIGID under IDMSK, sets CSR.SIGNAL; a second SIGNAL stalls the GIF until CSR.SIGNAL is cleared), FINISH, LABEL (LBLID under IDMSK) | implemented | checked against the recorded gs/signal and gs/label results |
 | PCRTC: two circuits from DISPFB/DISPLAY through the drawing side's `gs_read_pixel`, merge per PMODE (ALP, SLBG, MMOD; Cs*A/128 with A capped at 128) and BGCOLOR, interlace weave (field read) or line repeat (frame read) | implemented | picture size is (DW+1)/(MAGH+1) by (DH+1)/(MAGV+1), 4:3; no analogue scaling, no AMOD/EXT inputs |
+## VIF0 and VIF1 (R4: runtime/ps2/vif.c)
+
+Sources: ps2tek "VIF" (public), ps2sdk's vif_registers.h, and the recorded
+ps2autotests dma/vif programs. Both units run the same code; VIF1 adds
+OFFSET, BASE, MSKPATH3, FLUSH, FLUSHA, DIRECT, DIRECTHL, double buffering
+(TOPS, TOP, DBF) and the local-to-host path. VIF0 treats those codes as
+undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Word stream: DMA, the FIFO (0x10004000/0x10005000) and TTE tag VIFcodes feed one queue of 32-bit words per unit | implemented | VIFcodes and data may start anywhere in a quadword and span DMA packets; a full queue (VIF0 4, VIF1 8 quadwords for the DMA) makes `vif_dma_write` return 0 and the DMAC retry |
+| Registers: STAT (VPS, VEW, VGW, MRK, DBF, VSS, VFS, VIS, INT, ER0/ER1, FDR, FQC), FBRST, ERR, MARK, CYCLE, MODE, NUM, MASK, CODE, ITOPS, BASE, OFST, TOPS, ITOP, TOP, R0-R3, C0-C3 | implemented | STAT, NUM, CODE, ITOPS, BASE, OFST, TOPS, ITOP, TOP are read-only (STAT.FDR is writable on VIF1); FBRST RST clears the queue, stalls and errors; STC clears VSS, VFS, VIS, INT, ER0, ER1; FBK and STP stall at the next VIFcode; writing MARK clears STAT.MRK. Which registers real hardware lets software write is from memory of public notes and not checked |
+| NOP, STCYCL, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, STMASK, STROW, STCOL | implemented | MSKPATH3 calls `gif_set_vif_path3_mask`; NUM reads 256 for a count of 0 (VIF1; VIF0's register is 8 bits) |
+| FLUSHE, FLUSH, FLUSHA, MSCAL, MSCALF, MSCNT | implemented | they wait (STAT.VEW / VGW) for the VU to stop and, per code, for PATH1/PATH2 (FLUSH, MSCALF) or all paths (FLUSHA, PATH3 data held back by a mask does not count); MSCAL/MSCNT copy ITOPS to ITOP, and on VIF1 TOP = TOPS, DBF toggles, TOPS = BASE + (DBF ? OFST : 0). The VU is started with `vu_start` |
+| MPG | implemented | waits while the VU runs, then writes the micro memory (wraps at its size) |
+| DIRECT, DIRECTHL | implemented | quadwords go to PATH2 while `gif_path2_ready`; DIRECTHL first waits for PATH3 to be idle |
+| UNPACK: S/V2/V3/V4 at 32, 16 and 8 bits, V4-5-5-5-1, USN, FLG (adds TOPS on VIF1), addresses wrap at the VU data memory (256 or 1024 quadwords) | implemented | missing components: S repeats x, V2 gives x y x y, V3 gives w = 0 (recorded). Data is packed in a bit stream and the last word is padding |
+| Write cycles CL/WL: skipping (CL > WL), filling (CL < WL, the fill writes carry no data: zero), WL 0 (one unending cycle), CL 0 (as CL = WL) | implemented | NUM counts writes, not skipped slots. A vector whose four fields are all masked reads no data (recorded) |
+| MASK (row, column, write protect; column index capped at 3), MODE: normal, offset, difference | implemented | mode 3 writes the data and the row takes it (recorded); row/column fields do not change the row |
+| i bit | implemented | sets STAT.INT, raises INTC 4 (VIF0) / 5 (VIF1) and stalls before the next VIFcode (STAT.VIS, VPS 2) until FBRST.STC or RST; MARK with the i bit sets INT but does not stall (recorded); ERR.MII masks the i bit. FQC reads 0 behind that stall (recorded) |
+| Undefined VIFcode | approximate | sets ER1; unless ERR.ME1 is set it raises the interrupt and stalls like an i bit; MPG is code 0x4A (the test emitter's 0x46 is not used) |
+| VIF1 local-to-host (STAT.FDR, DMA channel 1 DIR 0, FIFO read) | approximate | a doubleword pair per quadword straight from `gs_read_hwreg`; FDR is not required, FQC does not count the data waiting in the GS |
+| DMAtag ER0 (mismatch), MFIFO, DMA stalling by STAT.FDR, double buffering checks against UNPACK overflow, VU data memory busy during an XGKICK | missing | |
+| Timing | approximate | commands take no time; they run when the data arrives or when the VU / GIF they wait for is done (`vif_run`, once per slice) |
+
 ## HLE kernel (no BIOS)
 
 | Feature | Status | Notes |

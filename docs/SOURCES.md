@@ -128,6 +128,14 @@ tables published in psx-spx; they are not code:
   PCRTC merge formula and PMODE/SMODE2 field meanings as published with the
   ps2sdk. The ps2autotests gs/signal and gs/label results settled the SIGNAL and
   LABEL behaviour. The CSR revision and ID values are not from a verified source.
+- **VIF0, VIF1 and GIF PATH1/PATH2** (runtime/ps2/vif.c, gif.c): ps2tek's VIF
+  section (registers, VIFcode list, UNPACK formats, write cycles, masks,
+  modes, double buffering) and GIF section (path priorities, GIF_STAT); the
+  ps2sdk header `vif_registers.h` (AFL 2.0) for the register numbers. The
+  recorded ps2autotests dma/vif results settled what the page leaves open:
+  the i-bit stall and STAT values, MARK with the i bit, V2/V3 component
+  fill, mode 3, column masks reading no data, filling and skipping writes,
+  NUM for a count of 0. No emulator code was used.
   The test programs in `tools/ps2test/` are original code (MIT), built with
   the ps2dev toolchain (ps2sdk, AFL 2.0); the built ELFs are not committed.
 - No Sony BIOS, SDK, documentation or leaked material, and no code from
