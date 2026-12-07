@@ -5,6 +5,8 @@
 #include <string.h>
 #include "ee.h"
 #include "ee_fpu.h"
+#include "ps2_hw.h"
+#include "vu.h"
 
 EE g_ee;
 static uint32_t g_ipc;      /* address of the instruction being executed */
@@ -511,7 +513,13 @@ static void exec(uint32_t op) {
     case 16: cop0(op); break;
     case 17: cop1(op); break;
     case 18:
-        { static int once; if (!once) { once = 1; LOG("ee: COP2 (VU0 macro mode) is not implemented (at %08X)", g_ipc); } }
+        if (rs == 8) {   /* BC2F, BC2T, BC2FL, BC2TL: the condition is "VU0 is running" */
+            int c = vu_running(0), cond = (rt & 1) ? c : !c;
+            uint32_t tgt = g_ipc + 4 + ((uint32_t)(int32_t)(int16_t)op << 2);
+            if (cond) { e->npc = tgt; e->branch_next = 1; }
+            else if (rt & 2) { e->pc = e->npc; e->npc += 4; }
+            else e->branch_next = 1;
+        } else vu0_cop2(op);
         break;
     case 20: BRL(R(rs) == R(rt)); break;
     case 21: BRL(R(rs) != R(rt)); break;
@@ -577,7 +585,8 @@ static void exec(uint32_t op) {
     case 47: break;   /* CACHE */
     case 49: { uint32_t a = ADDR(); if (rd_ok(a, 4, &v)) e->fpr[rt] = (uint32_t)v; break; }
     case 51: break;   /* PREF */
-    case 54: case 62: { static int once; if (!once) { once = 1; LOG("ee: LQC2/SQC2 (VU0) are not implemented (at %08X)", g_ipc); } break; }
+    case 54: vu0_lqc2(op); break;
+    case 62: vu0_sqc2(op); break;
     case 55: LD(8, v); break;
     case 57: wr_ok(ADDR(), 4, e->fpr[rt]); break;
     case 63: wr_ok(ADDR(), 8, R(rt)); break;
