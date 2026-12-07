@@ -1,19 +1,25 @@
-/* GIF: the PATH3 data path (DMA channel 2 and the GIF FIFO), GIFtag parsing
- * and the PACKED / REGLIST / IMAGE formats, the GIF registers at
- * 0x10003000-0x100037FF. The decoded register writes go to the GS drawing
- * side (gs_write_reg / gs_write_hwreg). PATH1 and PATH2 belong to the VIF
- * (round R4).
+/* GIF: the three data paths (PATH1 from VU1 XGKICK, PATH2 from VIF1 DIRECT,
+ * PATH3 from DMA channel 2 and the GIF FIFO), GIFtag parsing and the PACKED /
+ * REGLIST / IMAGE formats, the GIF registers at 0x10003000-0x100037FF. The
+ * decoded register writes go to the GS drawing side (gs_write_reg /
+ * gs_write_hwreg).
  *
  * Source: ps2tek "GIF" (psi-rockin.github.io/ps2tek, public) for the register
- * map, GIFtag and the PACKED layouts; ps2sdk's gif_registers.h / gs_gp.h
- * (AFL 2.0) for the register numbers. See docs/SOURCES.md.
+ * map, GIFtag, the PACKED layouts and the path priorities; ps2sdk's
+ * gif_registers.h / gs_gp.h (AFL 2.0) for the register numbers. See
+ * docs/SOURCES.md.
  *
- * Modelled: PATH3 data waits in a queue (the 16-quadword FIFO plus whatever the
- * DMAC has delivered); the queue is drained when PATH3 is not masked
- * (GIF_MODE.M3R or VIF1's MSKPATH3), GIF_CTRL has not stopped the GIF and the
- * GS is not stalled by a second SIGNAL. A mask only takes effect between
- * packets (after a tag with EOP), except that intermittent mode (IMT) lets an
- * IMAGE transfer pause at a quadword boundary. */
+ * Modelled: every path has a queue (PATH3: the 16-quadword FIFO plus whatever
+ * the DMAC has delivered); the decoder serves one path per GIF packet. At a
+ * packet boundary it takes PATH1 first, then PATH2, then PATH3 (lowest
+ * priority); a path keeps the GIF until its packet's EOP. PATH3 is only taken
+ * when it is not masked (GIF_MODE.M3R or VIF1's MSKPATH3); a mask only takes
+ * effect between packets, except that intermittent mode (IMT) lets a PATH3
+ * IMAGE transfer pause at a quadword boundary: it pauses for the mask, and
+ * for PATH1/PATH2 data, which run in between and then hand the GIF back. The
+ * queues are drained unless GIF_CTRL has stopped the GIF or the GS is stalled
+ * by a second SIGNAL. PATH1 is copied from VU1 memory when XGKICK runs (the
+ * real transfer is gradual); the VIF stalls PATH2 when its queue is full. */
 #include <stdlib.h>
 #include <string.h>
 #include "ps2_hw.h"
@@ -21,36 +27,43 @@
 
 enum { FLG_PACKED = 0, FLG_REGLIST = 1, FLG_IMAGE = 2 };
 
-static uint64_t *g_q;           /* queued quadwords, 2 x u64 each */
-static size_t g_qhead, g_qn, g_qcap;   /* head and count in quadwords, capacity in u64 */
+typedef struct Q { uint64_t *d; size_t head, n, cap; } Q;   /* quadwords, 2 x u64 each; head and n in quadwords, cap in u64 */
+static Q g_qs[3];               /* PATH1, PATH2, PATH3 */
+static int g_cur;               /* the path (1-3) whose packet is being decoded, 0 = none yet */
 static uint32_t g_mode;         /* GIF_MODE: bit 0 M3R, bit 2 IMT */
 static int g_vif_mask;          /* VIF1 MSKPATH3 */
 static int g_tstop;             /* GIF_CTRL.PSE */
 static int g_busdir;            /* transfer direction (BUSDIR) */
 
 /* the packet being decoded */
-static int g_act;               /* inside a tag's data */
-static int g_at_eop = 1;        /* the last tag ended its packet (or none yet) */
-static int g_flg, g_nreg, g_eop;
-static uint64_t g_tag_hi;       /* register descriptors */
-static uint32_t g_loops;        /* PACKED/IMAGE: loops (quadwords for IMAGE) left */
-static uint32_t g_dwleft;       /* REGLIST: doublewords left */
-static int g_idx;               /* register descriptor in progress */
-static int g_have_hi; static uint64_t g_hi;   /* REGLIST: the second half of a quadword, held back by a stall */
+typedef struct Pk {
+    int act;                    /* inside a tag's data */
+    int at_eop;                 /* the last tag ended its packet (or none yet) */
+    int flg, nreg, eop;
+    uint64_t tag_hi;            /* register descriptors */
+    uint32_t loops;             /* PACKED/IMAGE: loops (quadwords for IMAGE) left */
+    uint32_t dwleft;            /* REGLIST: doublewords left */
+    int idx;                    /* register descriptor in progress */
+    int have_hi; uint64_t hi;   /* REGLIST: the second half of a quadword, held back by a stall */
+} Pk;
+static Pk P = { .at_eop = 1 };
+static Pk g_p3save;             /* the PATH3 IMAGE packet paused for PATH1/PATH2 (IMT) */
+static int g_p3saved;
 static uint32_t g_tag_w[4];     /* GIF_TAG0-3 */
 static uint32_t g_q_bits = 0x3F800000u;   /* the Q of the last ST (1.0f after a tag) */
 static uint64_t g_rgbaq;        /* the last RGBAQ value sent to the GS */
 static int g_in_proc;
 
 static void packet_reset(void) {
-    g_qhead = g_qn = 0;
-    g_act = 0; g_at_eop = 1; g_have_hi = 0; g_idx = 0; g_loops = g_dwleft = 0;
+    for (int i = 0; i < 3; i++) g_qs[i].head = g_qs[i].n = 0;
+    memset(&P, 0, sizeof P); P.at_eop = 1;
+    g_cur = 0; g_p3saved = 0;
     g_q_bits = 0x3F800000u;
     memset(g_tag_w, 0, sizeof g_tag_w);
 }
 
 void gif_reset(void) {
-    free(g_q); g_q = NULL; g_qcap = 0;
+    for (int i = 0; i < 3; i++) { free(g_qs[i].d); memset(&g_qs[i], 0, sizeof g_qs[i]); }
     g_mode = 0; g_vif_mask = 0; g_tstop = 0; g_busdir = 0;
     g_rgbaq = 0; g_in_proc = 0;
     packet_reset();
@@ -97,26 +110,35 @@ static void packed_qw(int d, uint64_t lo, uint64_t hi) {
 
 /* REGLIST: one doubleword; the end of the data ends the packet */
 static void reglist_dw(uint64_t v) {
-    int d = (int)(g_tag_hi >> (4 * g_idx) & 0xF);
+    int d = (int)(P.tag_hi >> (4 * P.idx) & 0xF);
     if (d != 0xE && d != 0xF && d != 0xB) reg_write(d, v);
-    if (++g_idx >= g_nreg) g_idx = 0;
-    if (--g_dwleft == 0) { g_act = 0; g_at_eop = g_eop; }
+    if (++P.idx >= P.nreg) P.idx = 0;
+    if (--P.dwleft == 0) { P.act = 0; P.at_eop = P.eop; }
 }
 
 static void start_tag(uint64_t lo, uint64_t hi) {
     uint32_t nloop = (uint32_t)(lo & 0x7FFF);
-    g_eop = (int)(lo >> 15 & 1);
-    g_flg = (int)(lo >> 58 & 3);
-    if (g_flg == 3) g_flg = FLG_IMAGE;
-    g_nreg = (int)(lo >> 60 & 0xF); if (!g_nreg) g_nreg = 16;
-    g_tag_hi = hi;
+    P.eop = (int)(lo >> 15 & 1);
+    P.flg = (int)(lo >> 58 & 3);
+    if (P.flg == 3) P.flg = FLG_IMAGE;
+    P.nreg = (int)(lo >> 60 & 0xF); if (!P.nreg) P.nreg = 16;
+    P.tag_hi = hi;
     g_tag_w[0] = (uint32_t)lo; g_tag_w[1] = (uint32_t)(lo >> 32); g_tag_w[2] = (uint32_t)hi; g_tag_w[3] = (uint32_t)(hi >> 32);
     g_q_bits = 0x3F800000u;                                   /* Q is 1.0 after a tag is read */
-    g_idx = 0;
-    if (!nloop) { g_at_eop = g_eop; return; }                 /* only EOP means anything */
-    if ((lo >> 46 & 1) && g_flg == FLG_PACKED) reg_write(0x00, lo >> 47 & 0x7FF);   /* PRE: PRIM */
-    g_loops = nloop; g_dwleft = nloop * (uint32_t)g_nreg;
-    g_act = 1;
+    P.idx = 0;
+    if (!nloop) { P.at_eop = P.eop; return; }                 /* only EOP means anything */
+    if ((lo >> 46 & 1) && P.flg == FLG_PACKED) reg_write(0x00, lo >> 47 & 0x7FF);   /* PRE: PRIM */
+    P.loops = nloop; P.dwleft = nloop * (uint32_t)P.nreg;
+    P.act = 1;
+}
+
+/* the path to serve at a packet boundary: PATH1, PATH2, then PATH3 (a paused image, or a new packet when not masked); 0 = none */
+static int pick(void) {
+    if (g_qs[0].n) return 1;
+    if (g_qs[1].n) return 2;
+    if (g_p3saved) return 3;
+    if (g_qs[2].n && !path3_masked()) return 3;
+    return 0;
 }
 
 static void process(void) {
@@ -124,79 +146,130 @@ static void process(void) {
     g_in_proc = 1;
     for (;;) {
         if (blocked()) break;
-        if (g_have_hi) { g_have_hi = 0; reglist_dw(g_hi); continue; }
-        if (!g_qn) break;
-        const uint64_t *qw = g_q + g_qhead * 2;
-        if (!g_act) {
-            if (g_at_eop && path3_masked()) break;
-            uint64_t lo = qw[0], hi = qw[1];
-            g_qhead++; g_qn--;
-            start_tag(lo, hi);
+        if (P.have_hi) { P.have_hi = 0; reglist_dw(P.hi); continue; }
+        if (!P.act && P.at_eop) {                              /* between packets: choose the next path */
+            int c = pick();
+            if (!c) break;
+            if (c == 3 && g_p3saved) { P = g_p3save; g_p3saved = 0; }
+            g_cur = c;
+        } else if (g_cur == 3 && P.act && P.flg == FLG_IMAGE && (g_mode & 4) && (g_qs[0].n || g_qs[1].n)) {
+            g_p3save = P; g_p3saved = 1;                       /* IMT: PATH1/PATH2 go in between the quadwords of an image */
+            P.act = 0; P.at_eop = 1;
             continue;
         }
-        if (g_flg == FLG_IMAGE && (g_mode & 4) && path3_masked()) break;
+        Q *q = &g_qs[g_cur - 1];
+        if (!q->n) break;
+        if (P.act && g_cur == 3 && P.flg == FLG_IMAGE && (g_mode & 4) && path3_masked()) break;
+        const uint64_t *qw = q->d + q->head * 2;
         uint64_t lo = qw[0], hi = qw[1];
-        g_qhead++; g_qn--;
-        if (g_flg == FLG_PACKED) {
-            packed_qw((int)(g_tag_hi >> (4 * g_idx) & 0xF), lo, hi);
-            if (++g_idx >= g_nreg) {
-                g_idx = 0;
-                if (--g_loops == 0) { g_act = 0; g_at_eop = g_eop; }
+        q->head++; q->n--;
+        if (!P.act) { start_tag(lo, hi); continue; }
+        if (P.flg == FLG_PACKED) {
+            packed_qw((int)(P.tag_hi >> (4 * P.idx) & 0xF), lo, hi);
+            if (++P.idx >= P.nreg) {
+                P.idx = 0;
+                if (--P.loops == 0) { P.act = 0; P.at_eop = P.eop; }
             }
-        } else if (g_flg == FLG_IMAGE) {
+        } else if (P.flg == FLG_IMAGE) {
             gs_write_hwreg(lo); gs_write_hwreg(hi);
-            if (--g_loops == 0) { g_act = 0; g_at_eop = g_eop; }
+            if (--P.loops == 0) { P.act = 0; P.at_eop = P.eop; }
         } else {
             reglist_dw(lo);
-            if (g_act) {                                       /* else the odd doubleword out is dropped */
-                if (blocked()) { g_have_hi = 1; g_hi = hi; }
+            if (P.act) {                                       /* else the odd doubleword out is dropped */
+                if (blocked()) { P.have_hi = 1; P.hi = hi; }
                 else reglist_dw(hi);
             }
         }
     }
-    if (!g_qn) g_qhead = 0;
+    for (int i = 0; i < 3; i++) if (!g_qs[i].n) g_qs[i].head = 0;
     g_in_proc = 0;
 }
 
 void gif_resume(void) { process(); }
 void gif_set_vif_path3_mask(int masked) { g_vif_mask = masked != 0; if (!masked) process(); }
 
+static void qpush(Q *q, const uint64_t *qw, int n) {
+    if (n <= 0) return;
+    if (q->head && q->head * 2 >= q->cap / 2) {                /* compact */
+        memmove(q->d, q->d + q->head * 2, q->n * 16);
+        q->head = 0;
+    }
+    size_t need = (q->head + q->n + (size_t)n) * 2;
+    if (need > q->cap) {
+        size_t cap = q->cap ? q->cap : 512;
+        while (cap < need) cap *= 2;
+        uint64_t *p = realloc(q->d, cap * sizeof *p);
+        if (!p) return;
+        q->d = p; q->cap = cap;
+    }
+    memcpy(q->d + (q->head + q->n) * 2, qw, (size_t)n * 16);
+    q->n += (size_t)n;
+}
+
 int gif_path3_ready(void) {
     if (blocked()) return 0;
-    if (!g_act && g_at_eop && path3_masked()) return 0;
-    return g_qn < 4096;
+    if (!P.act && P.at_eop && path3_masked()) return 0;
+    return g_qs[2].n < 4096;
 }
 
 void gif_path3_write(const uint64_t *qw, int n) {
     if (n <= 0) return;
-    if (g_qhead && g_qhead * 2 >= g_qcap / 2) {                /* compact */
-        memmove(g_q, g_q + g_qhead * 2, g_qn * 16);
-        g_qhead = 0;
-    }
-    size_t need = (g_qhead + g_qn + (size_t)n) * 2;
-    if (need > g_qcap) {
-        size_t cap = g_qcap ? g_qcap : 512;
-        while (cap < need) cap *= 2;
-        uint64_t *p = realloc(g_q, cap * sizeof *p);
-        if (!p) return;
-        g_q = p; g_qcap = cap;
-    }
-    memcpy(g_q + (g_qhead + g_qn) * 2, qw, (size_t)n * 16);
-    g_qn += (size_t)n;
+    qpush(&g_qs[2], qw, n);
     process();
+}
+
+/* ---- PATH2 (VIF1 DIRECT/DIRECTHL): the VIF holds its data back while the queue is full */
+int gif_path2_ready(void) { return g_qs[1].n < 64; }
+void gif_path2_write(const uint64_t *qw, int n) {
+    qpush(&g_qs[1], qw, n);
+    process();
+}
+
+/* ---- PATH1 (VU1 XGKICK): the packets from VU1 data memory at addr (wrapping at 16 KB), up to and including the one with EOP */
+void gif_path1_kick(uint32_t addr) {
+    const uint8_t *mem = vu_data_mem(1);
+    uint32_t qi = (addr >> 4) & 0x3FF, total = 0;
+    uint64_t buf[2 * 64];
+    int nb = 0, more = 1;
+    while (more && total < 0x800) {                            /* a kick without an EOP is cut off after two memory sizes */
+        uint64_t tag; memcpy(&tag, mem + qi * 16, 8);
+        uint32_t nloop = (uint32_t)(tag & 0x7FFF), nreg = (uint32_t)(tag >> 60 & 0xF), flg = (uint32_t)(tag >> 58 & 3);
+        if (!nreg) nreg = 16;
+        uint32_t n = 1 + (flg == FLG_PACKED ? nloop * nreg : flg == FLG_REGLIST ? (nloop * nreg + 1) / 2 : nloop);
+        if (tag >> 15 & 1) more = 0;
+        for (uint32_t i = 0; i < n && total < 0x800; i++, total++) {
+            memcpy(buf + nb * 2, mem + ((qi + i) & 0x3FF) * 16, 16);
+            if (++nb == 64) { qpush(&g_qs[0], buf, nb); nb = 0; }
+        }
+        qi = (qi + n) & 0x3FF;
+    }
+    qpush(&g_qs[0], buf, nb);
+    process();
+}
+
+/* a path still has data in flight (mask bits: 1 PATH1, 2 PATH2, 4 PATH3); PATH3 data held back by a mask does not count */
+int gif_paths_busy(int mask) {
+    int owned = g_cur && (P.act || !P.at_eop);
+    if ((mask & 1) && (g_qs[0].n || (owned && g_cur == 1))) return 1;
+    if ((mask & 2) && (g_qs[1].n || (owned && g_cur == 2))) return 1;
+    if ((mask & 4) && (g_p3saved || (owned && g_cur == 3))) return 1;
+    return 0;
 }
 
 /* ---- registers */
 static uint32_t stat(void) {
     uint32_t s = 0;
+    int owned = P.act || !P.at_eop;
     if (g_mode & 1) s |= 1u << 0;
     if (g_vif_mask) s |= 1u << 1;
     if (g_mode & 4) s |= 1u << 2;
     if (g_tstop) s |= 1u << 3;
-    if (g_qn && !g_act && g_at_eop && path3_masked()) s |= 1u << 6;     /* PATH3 queued behind the mask */
-    if (g_act) s |= (1u << 9) | (3u << 10);                             /* output busy, PATH3 active */
+    if (g_qs[2].n && !(P.act && g_cur == 3) && ((!owned && path3_masked()) || (owned && g_cur != 3))) s |= 1u << 6;   /* P3Q: PATH3 queued behind the mask or another path */
+    if (g_qs[1].n && !(P.act && g_cur == 2)) s |= 1u << 7;                /* P2Q */
+    if (g_qs[0].n && !(P.act && g_cur == 1)) s |= 1u << 8;                /* P1Q */
+    if (P.act) s |= (1u << 9) | ((uint32_t)g_cur << 10);                  /* output busy, the active path */
     if (g_busdir) s |= 1u << 12;
-    s |= (uint32_t)(g_qn > 16 ? 16 : g_qn) << 24;
+    s |= (uint32_t)(g_qs[2].n > 16 ? 16 : g_qs[2].n) << 24;
     return s;
 }
 
@@ -212,8 +285,8 @@ uint32_t gif_io_rd(uint32_t a) {
     case 0x060: return g_tag_w[2];
     case 0x070: return g_tag_w[3];
     case 0x080: {                                           /* GIF_CNT: loops left, descriptor in progress */
-        uint32_t left = g_act ? (g_flg == FLG_REGLIST ? (g_nreg ? g_dwleft / (uint32_t)g_nreg : 0) : g_loops) : 0;
-        return (left & 0x7FFF) | ((uint32_t)g_idx << 16);
+        uint32_t left = P.act ? (P.flg == FLG_REGLIST ? (P.nreg ? P.dwleft / (uint32_t)P.nreg : 0) : P.loops) : 0;
+        return (left & 0x7FFF) | ((uint32_t)P.idx << 16);
     }
     default: return 0;                                      /* P3CNT, P3TAG: PATH3 is never interrupted mid-packet here */
     }
@@ -229,16 +302,4 @@ void gif_io_wr(uint32_t a, uint32_t v) {
     case 0x010: g_mode = v & 5; process(); break;
     default: break;
     }
-}
-
-/* ---- PATH1 (VU1 XGKICK) and PATH2 (VIF1 DIRECT): R4 stubs, the VIF agent owns them */
-void gif_path1_kick(uint32_t addr) {
-    static int once;
-    if (!once) { once = 1; LOG("gif: PATH1 (XGKICK at %X) is not implemented", addr); }
-}
-int gif_path2_ready(void) { return 1; }
-void gif_path2_write(const uint64_t *qw, int n) {
-    static int once;
-    (void)qw; (void)n;
-    if (!once) { once = 1; LOG("gif: PATH2 is not implemented"); }
 }

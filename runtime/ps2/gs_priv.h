@@ -12,6 +12,7 @@ void gif_resume(void);                      /* the stall ended: carry on with th
 
 /* VIF1 MSKPATH3 (R4 will call it): 1 = PATH3 masked by VIF1 */
 void gif_set_vif_path3_mask(int masked);
+int gif_paths_busy(int mask);              /* a GIF path still has data in flight: bits 1 PATH1, 2 PATH2, 4 PATH3 (VIF FLUSH, FLUSHA, MSCALF, DIRECTHL) */
 
 /* the kernel's SetGsCrt (syscall 0x02) */
 extern int g_gs_vmode;                     /* SetGsCrt video mode: 2 NTSC, 3 PAL, others (VESA/DTV) */
