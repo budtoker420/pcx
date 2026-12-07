@@ -284,6 +284,7 @@ static void cmd_packet(uint32_t pkt) {
     case CMD_SYS | 9: {   /* RPC bind: client at +0x1C, server id at +0x20 */
         uint32_t sd = find_server(RD32(pkt + 0x20));
         if (!sd) LOG("iop: SIF RPC bind to server %08X: there is none", RD32(pkt + 0x20));
+        LOGN(2, "iop: SIF RPC bind %08X -> %s", RD32(pkt + 0x20), sd ? "ok" : "none");
         send_end(pkt, CMD_SYS | 9, sd);
         break;
     }
@@ -292,6 +293,7 @@ static void cmd_packet(uint32_t pkt) {
         if (!sd || !RD32(sd + SD_BASE)) { LOG("iop: SIF RPC call to a server that does not exist (%08X)", sd); break; }
         WR32(sd + SD_CLIENT, RD32(pkt + 0x1C)); WR32(sd + SD_PKT, RD32(pkt + 0x14)); WR32(sd + SD_RPCNO, RD32(pkt + 0x20)); WR32(sd + SD_SIZE, RD32(pkt + 0x24));
         WR32(sd + SD_RECV, RD32(pkt + 0x28)); WR32(sd + SD_RSIZE, RD32(pkt + 0x2C)); WR32(sd + SD_RMODE, RD32(pkt + 0x30)); WR32(sd + SD_RID, RD32(pkt + 0x10)); WR32(sd + 0x18, RD32(pkt + 0x18));
+        LOGN(2, "iop: SIF RPC call %08X function %u (%u bytes)", RD32(sd + SD_SID), RD32(pkt + 0x20), RD32(pkt + 0x24));
         WR32(sd + SD_NEXT, 0);
         uint32_t qd = RD32(sd + SD_BASE);
         if (RD32(qd + QD_START)) WR32(RD32(qd + QD_END) + SD_NEXT, sd); else WR32(qd + QD_START, sd);
@@ -492,7 +494,7 @@ static uint32_t h_loadfile(void) {
     case 7: WR32(g_lf.res, (uint32_t)mod_stop_unload((int)RD32(buf))); break;
     case 8: WR32(g_lf.res, (uint32_t)mod_stop_unload((int)RD32(buf))); break;
     case 9: iop_cstr(buf + 8, path, sizeof path); WR32(g_lf.res, (uint32_t)mod_find(path)); break;
-    case 255: break;   /* initialisation */
+    case 255: WR32(g_lf.res, 0x30313232u); break;   /* initialisation: the reply is the version tag "2210" (the image's own LOADFILE answers so; the EE library refuses to load modules from any other) */
     default: LOG("iop: LOADFILE function %u is not implemented", fno); break;
     }
     return g_lf.res;
