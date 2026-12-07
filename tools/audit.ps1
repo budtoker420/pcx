@@ -15,7 +15,9 @@ $root = Split-Path -Parent $PSScriptRoot
 # Extensions that are never part of the source or a release.
 $forbiddenExt = @('.bin','.cue','.iso','.img','.chd','.pbp','.ecm','.sbi','.sub',
     '.mcd','.mcr','.gme','.srm','.sav','.map','.pdb','.ilk','.obj','.log','.bmp',
-    '.png','.jpg','.wav','.raw','.dmp')
+    '.png','.jpg','.wav','.raw','.dmp',
+    # PlayStation 2: executables and modules from a disc or BIOS, NVRAM, MEC
+    '.elf','.irx','.nvm','.mec')
 # Executables are allowed only in a release zip, and only pcx.exe.
 $maxBytes = 5MB
 
@@ -53,6 +55,7 @@ function Test-Entry([string]$name, [byte[]]$bytes, [bool]$inZip) {
     if ($name -match '(^|/)(crash_ram|ram|vram|spu)[^/]*\.(bin|dat)$') { Add-Problem $name 'memory dump' }
     if ($bytes.Length -gt $maxBytes) { Add-Problem $name ("{0:N0} bytes, over the 5 MB limit" -f $bytes.Length) }
     if ($bytes.Length -eq 512KB) { Add-Problem $name 'is exactly 512 KB, the size of a PlayStation BIOS image' }
+    if ($bytes.Length -eq 4MB) { Add-Problem $name 'is exactly 4 MB, the size of a PlayStation 2 BIOS image' }
     # Search as Latin-1 (byte-preserving) and as UTF-16LE (Windows strings in the exe).
     $latin = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
     $utf16 = [Text.Encoding]::Unicode.GetString($bytes)

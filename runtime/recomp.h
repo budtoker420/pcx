@@ -45,7 +45,7 @@ typedef struct Overlay {
  * runs in the interpreter. An optional profile (profiles\*.ini, matched by the
  * boot executable's SHA-1) adds a title and hints. The function and overlay
  * tables are for translated code (empty until the built-in translator). */
-enum { PLATFORM_PS1 = 1 };
+enum { PLATFORM_PS1 = 1, PLATFORM_PS2 = 2 };
 typedef struct GameInfo {
     int platform;
     char serial[24];                   /* e.g. SCES-02104: saves, logs, --game */

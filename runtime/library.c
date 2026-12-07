@@ -11,8 +11,14 @@
  * Identification results are cached per image path, size and modification
  * time.
  *
- * Identification goes through a per-platform hook (only PS1 so far), so other
- * platforms can share the library and the picker later. */
+ * The platform comes from SYSTEM.CNF, not the folder: a BOOT2 line is a
+ * PlayStation 2 disc, a BOOT line a PlayStation disc. Images: .cue/.bin (raw
+ * 2352-byte sectors), .iso (2048-byte sectors, e.g. PS2 DVDs). PS2 discs are
+ * listed but cannot be played yet; identifying one reads only SYSTEM.CNF and
+ * directory records, never the game's files.
+ *
+ * Identification goes through a per-platform hook, so platforms share the
+ * library and the picker. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
@@ -92,12 +98,36 @@ static void apply_profile(GameInfo *g, const char *image) {
     snprintf(g->release, sizeof g->release, "%s", g->serial);
 }
 
-/* ----------------------------------------------------- PS1 disc reading */
+/* ---------------------------------------------------------- disc reading */
+/* sector size of the image opened last: 2048 (.iso) or 2352 (raw CD) */
+static int g_secsize = 2352;
+
 static int read_user(FILE *f, uint32_t lba, uint8_t *out) {
     uint8_t raw[2352];
+    if (g_secsize == 2048)
+        return !_fseeki64(f, (int64_t)lba * 2048, SEEK_SET) && fread(out, 1, 2048, f) == 2048;
     if (_fseeki64(f, (int64_t)lba * 2352, SEEK_SET) || fread(raw, 1, 2352, f) != 2352) return 0;
     memcpy(out, raw + (raw[15] == 2 ? 24 : 16), 2048);
     return 1;
+}
+
+/* open an image and work out its sector size from the volume descriptor at
+ * sector 16 (the first descriptor is the primary one; a DVD9 dump may carry a
+ * second volume for layer 1, which is not needed and not read) */
+static FILE *open_disc(const char *path) {
+    FILE *f = fopen(path, "rb");
+    uint8_t b[8];
+    if (!f) return NULL;
+    static const struct { int secsize, off; } probe[] = { { 2048, 1 }, { 2352, 25 }, { 2352, 17 } };
+    for (int i = 0; i < 3; i++) {
+        if (!_fseeki64(f, (int64_t)16 * probe[i].secsize + probe[i].off, SEEK_SET) &&
+            fread(b, 1, 5, f) == 5 && !memcmp(b, "CD001", 5)) {
+            g_secsize = probe[i].secsize;
+            return f;
+        }
+    }
+    fclose(f);
+    return NULL;
 }
 
 /* find a file (path with \ separated folders) in the ISO9660 tree */
@@ -190,13 +220,14 @@ static void make_serial(const char *boot, const char *sha1, char *out, int n) {
     else snprintf(out, n, "PSX-%.8s", sha1);          /* PSX.EXE and other unnamed boot files */
 }
 
-/* PS1 identification: boot path, SHA-1, serial, stack */
-static int identify_ps1(const char *image, GameInfo *g) {
+/* Identification: platform from SYSTEM.CNF (BOOT2 = PS2, BOOT = PS1), boot
+ * path, serial. PS1 also gets the boot executable's SHA-1 and the stack. */
+static int identify_disc(const char *image, GameInfo *g) {
     char bin[MAX_PATH];
     memset(g, 0, sizeof *g);
     g->platform = PLATFORM_PS1;
     if (!data_file(image, bin, sizeof bin)) return 0;
-    FILE *f = fopen(bin, "rb");
+    FILE *f = open_disc(bin);
     if (!f) return 0;
     uint32_t lba, size;
     int ok = 0;
@@ -204,9 +235,11 @@ static int identify_ps1(const char *image, GameInfo *g) {
         uint8_t *cnf = iso_read(f, lba, size);
         if (cnf) {
             cnf[size] = 0;
-            char *b = strstr((char *)cnf, "BOOT");
+            char *b = strstr((char *)cnf, "BOOT2");
+            if (b) g->platform = PLATFORM_PS2;
+            else b = strstr((char *)cnf, "BOOT");
             if (b) {
-                char *p = strchr(b, ':');                    /* cdrom:\DIR\NAME.EXE;1 */
+                char *p = strchr(b, ':');                    /* cdrom:\DIR\NAME.EXE;1, cdrom0:\NAME;1 */
                 p = p ? p + 1 : b + 4;
                 while (*p == '\\' || *p == ' ' || *p == '=') p++;
                 int n = 0;
@@ -221,7 +254,16 @@ static int identify_ps1(const char *image, GameInfo *g) {
         strcpy(g->boot, "PSX.EXE");
     }
     uint32_t el, es;
-    if (g->boot[0] && iso_lookup(f, g->boot, &el, &es)) {
+    if (g->platform == PLATFORM_PS2) {
+        /* directory record only: the boot file must exist, its data is not read */
+        g->stack = 0;
+        if (g->boot[0] && iso_lookup(f, g->boot, &el, &es)) {
+            const char *b = strrchr(g->boot, '\\');
+            b = b ? b + 1 : g->boot;
+            make_serial(g->boot, "", g->serial, sizeof g->serial);
+            ok = strncmp(g->serial, "PSX-", 4) != 0 && _stricmp(b, "PSX.EXE") != 0;
+        }
+    } else if (g->boot[0] && iso_lookup(f, g->boot, &el, &es)) {
         uint8_t *exe = iso_read(f, el, es);
         if (exe) {
             if (es >= 0x800 && !memcmp(exe, "PS-X EXE", 8)) {
@@ -241,7 +283,7 @@ int library_read_boot(const char *image, uint8_t **out, uint32_t *size) {
     uint32_t lba;
     *out = NULL;
     if (!data_file(image, bin, sizeof bin)) return 0;
-    FILE *f = fopen(bin, "rb");
+    FILE *f = open_disc(bin);
     if (!f) return 0;
     if (iso_lookup(f, g_game->boot, &lba, size)) *out = iso_read(f, lba, *size);
     fclose(f);
@@ -300,12 +342,16 @@ static int identify_cached(const char *path, GameInfo *g) {
         char *s = cached + kl + 1;
         if (!strcmp(s, "-")) return 0;                  /* known: not a PlayStation disc */
         unsigned st = 0;
-        if (sscanf(s, "%23[^,],%x,%40[^,],%95[^\n]", g->serial, &st, g->sha1, g->boot) == 4) { g->stack = st; ok = 1; }
+        if (sscanf(s, "%23[^,],%x,%40[^,],%95[^\n]", g->serial, &st, g->sha1, g->boot) == 4) {
+            g->stack = st; ok = 1;
+            if (!strcmp(g->sha1, "ps2")) { g->platform = PLATFORM_PS2; g->sha1[0] = 0; }   /* PS2: no executable hash */
+        }
     }
     if (!ok) {
-        ok = identify_ps1(path, g);
+        ok = identify_disc(path, g);
         char val[512];
-        if (ok) snprintf(val, sizeof val, "%s,%s,%X,%s,%s", key, g->serial, g->stack, g->sha1, g->boot);
+        if (ok) snprintf(val, sizeof val, "%s,%s,%X,%s,%s", key, g->serial, g->stack,
+                         g->platform == PLATFORM_PS2 ? "ps2" : g->sha1, g->boot);
         else snprintf(val, sizeof val, "%s,-", key);
         WritePrivateProfileStringA("discs", path, val, host_ini_path());
     }
@@ -344,7 +390,7 @@ static void add_disc(const char *path) {
     for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].path, path)) return;
     Disc *d = &discs[ndiscs];
     snprintf(d->path, sizeof d->path, "%s", path);
-    if (identify_cached(path, &d->info)) ndiscs++;   /* PlayStation discs only */
+    if (identify_cached(path, &d->info)) ndiscs++;   /* PlayStation and PlayStation 2 discs only */
 }
 
 static void scan_dir(const char *dir, int depth) {
@@ -363,16 +409,18 @@ static void scan_dir(const char *dir, int depth) {
         }
         const char *ext = strrchr(fd.cFileName, '.');
         if (!ext) continue;
-        if (!_stricmp(ext, ".cue") || (!_stricmp(ext, ".bin") && !listed_by_cue(full))) add_disc(full);
+        if (!_stricmp(ext, ".cue") || !_stricmp(ext, ".iso") || (!_stricmp(ext, ".bin") && !listed_by_cue(full))) add_disc(full);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 }
 
 static void scan_library(void) {
     char folders[2048], gdir[MAX_PATH], sections[8192];
-    /* games\<platform>\ next to the exe; the folder decides the platform
-     * (games\ps1 for now, games\ps2 is reserved for later) */
+    /* games\ps1\ and games\ps2\ next to the exe (the platform is decided by
+     * the disc's SYSTEM.CNF, not by the folder) */
     snprintf(gdir, sizeof gdir, "%s\\games\\ps1", host_exe_dir());
+    scan_dir(gdir, 2);
+    snprintf(gdir, sizeof gdir, "%s\\games\\ps2", host_exe_dir());
     scan_dir(gdir, 2);
     /* optional extra folders, [library] folders = a;b;c */
     GetPrivateProfileStringA("library", "folders", "", folders, sizeof folders, host_ini_path());
@@ -453,7 +501,8 @@ static int picker_list(const int *idx, int count, int preselect, const char *cap
     for (int k = 0; k < count; k++) {
         const GameInfo *g = &discs[order[k]].info;
         char text[512];
-        if (g->release[0] && strcmp(g->release, g->serial)) snprintf(text, sizeof text, "%s  -  %s", g->title, g->release);
+        if (g->platform == PLATFORM_PS2) snprintf(text, sizeof text, "%s  -  %s  -  PS2 (not supported yet)", g->title, g->serial);
+        else if (g->release[0] && strcmp(g->release, g->serial)) snprintf(text, sizeof text, "%s  -  %s", g->title, g->release);
         else snprintf(text, sizeof text, "%s  -  %s", g->title, g->serial);
         SendMessageA(pick_list, LB_ADDSTRING, 0, (LPARAM)text);
         if (order[k] == preselect) sel = k;
@@ -483,23 +532,54 @@ static int use(int i, char *disc_out, int n) {
     return 1;
 }
 
+/* A PS2 disc was chosen: say so (log, stderr, and a message box when the
+ * user picked it interactively) instead of booting. */
+static void ps2_unsupported(int i, int show) {
+    const GameInfo *g = &discs[i].info;
+    char msg[512];
+    snprintf(msg, sizeof msg, "%s (%s) is a PlayStation 2 disc.\n\nPlayStation 2 games are recognized but cannot run yet.",
+             g->title, g->serial);
+    g_running = *g;
+    g_game = &g_running;
+    LOG("game: %s (%s): PlayStation 2 disc, not supported yet; not started", g->title, g->serial);
+    fprintf(stderr, "%s\n", msg);
+    if (show) MessageBoxA(NULL, msg, "PCX", MB_ICONINFORMATION);
+}
+
+/* --game list: print the library (serial, platform, title, image) and exit */
+static void print_library(void) {
+    for (int i = 0; i < ndiscs; i++) {
+        const GameInfo *g = &discs[i].info;
+        printf("%s\t%s\t%s\t%s\n", g->serial, g->platform == PLATFORM_PS2 ? "PS2 (not supported yet)" : "PS1",
+               g->title, discs[i].path);
+    }
+    fflush(stdout);
+}
+
 int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n) {
     load_profiles();
     if (disc_arg) {                                   /* a disc on the command line */
         char full[MAX_PATH];
         GetFullPathNameA(disc_arg, sizeof full, full, NULL);
         add_disc(full);
-        for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].path, full)) return use(i, disc_out, n);
+        for (int i = 0; i < ndiscs; i++)
+            if (!_stricmp(discs[i].path, full)) {
+                if (discs[i].info.platform == PLATFORM_PS2) { ps2_unsupported(i, 0); return 0; }
+                return use(i, disc_out, n);
+            }
         char msg[512];
-        snprintf(msg, sizeof msg, "%s\n\nis not a PlayStation disc image this program can read (.cue/.bin, raw 2352-byte sectors).", full);
+        snprintf(msg, sizeof msg, "%s\n\nis not a PlayStation or PlayStation 2 disc image this program can read (.cue/.bin with raw 2352-byte sectors, or .iso).", full);
         MessageBoxA(NULL, msg, "PCX", MB_ICONERROR);
         return 0;
     }
     scan_library();
+    if (game_arg && !_stricmp(game_arg, "list")) { print_library(); return 0; }
     if (game_arg) {                                   /* --game <serial or profile id> */
         for (int i = 0; i < ndiscs; i++)
-            if (!_stricmp(discs[i].info.serial, game_arg) || (discs[i].info.profile_id[0] && !_stricmp(discs[i].info.profile_id, game_arg)))
+            if (!_stricmp(discs[i].info.serial, game_arg) || (discs[i].info.profile_id[0] && !_stricmp(discs[i].info.profile_id, game_arg))) {
+                if (discs[i].info.platform == PLATFORM_PS2) { ps2_unsupported(i, 0); return 0; }
                 return use(i, disc_out, n);
+            }
         char msg[256];
         snprintf(msg, sizeof msg, "No disc image for \"%s\" was found in the library folders.", game_arg);
         MessageBoxA(NULL, msg, "PCX", MB_ICONERROR);
@@ -516,13 +596,19 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
         MessageBoxA(NULL, msg, "PCX", MB_ICONINFORMATION);
         return 0;
     }
-    if (ndiscs == 1) return use(0, disc_out, n);
     char last[64];
     int pre = 0;
     GetPrivateProfileStringA("library", "last", "", last, sizeof last, host_ini_path());
     for (int i = 0; i < ndiscs; i++) if (!_stricmp(discs[i].info.serial, last)) pre = i;
-    int i = picker(pre);
-    return i >= 0 ? use(i, disc_out, n) : 0;
+    for (;;) {
+        int i = pre;
+        if (ndiscs > 1) i = picker(pre);
+        if (i < 0) return 0;
+        if (discs[i].info.platform != PLATFORM_PS2) return use(i, disc_out, n);
+        ps2_unsupported(i, 1);
+        if (ndiscs == 1) return 0;
+        pre = i;                                       /* back to the picker */
+    }
 }
 
 /* ---------------------------------------------------------- disc swap */
@@ -582,10 +668,10 @@ int library_pick_disc(const char *current, const char *extra, int show, char *ou
         GetFullPathNameA(extra, sizeof full, full, NULL);
         add_disc(full);
         for (int i = 0; i < ndiscs; i++)
-            if (!_stricmp(discs[i].path, full) && _stricmp(full, current)) cand[nc++] = i;
+            if (!_stricmp(discs[i].path, full) && _stricmp(full, current) && discs[i].info.platform != PLATFORM_PS2) cand[nc++] = i;
     }
     for (int i = 0; i < ndiscs && nc < MAX_DISCS; i++) {
-        if (!_stricmp(discs[i].path, current) || (nc && cand[0] == i)) continue;
+        if (!_stricmp(discs[i].path, current) || (nc && cand[0] == i) || discs[i].info.platform == PLATFORM_PS2) continue;
         if (same_game(current, discs[i].path)) cand[nc++] = i;
     }
     if (!nc) {

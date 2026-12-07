@@ -46,7 +46,7 @@ build\
   pcx.exe          the program
   pcx.ini          settings and the identified-disc cache (created on first start)
   games\ps1\<Game>\      your PlayStation disc images, one folder per game
-  games\ps2\             reserved for PlayStation 2 support (planned)
+  games\ps2\<Game>\      PlayStation 2 disc images (listed, but they do not run yet)
   saves\<serial>\        memory cards, one per title (created when a game saves)
   logs\<serial>\         log and screenshots per title (created when a game runs)
 ```
@@ -58,8 +58,8 @@ zip. Your settings (`pcx.ini`), games, saves and logs stay where they are.
 
 ## Game library
 
-`pcx.exe` looks for disc images (`.cue`, or a `.bin` without a cue) in
-`games\ps1\` next to the exe, including subfolders (e.g.
+`pcx.exe` looks for disc images (`.cue`, a `.bin` without a cue, or `.iso`) in
+`games\ps1\` and `games\ps2\` next to the exe, including subfolders (e.g.
 `games\ps1\Tekken 3\Tekken 3 (Europe, Australia).cue`). More folders can be
 added under `[library] folders` in `pcx.ini` (`;`-separated). Every
 PlayStation disc found is listed by title (from a profile if there is one,
@@ -67,6 +67,14 @@ else the image name) and serial. With several games a picker opens (the last
 played one is preselected; Enter or double-click starts, Esc quits); a single
 game starts directly. `pcx.exe <disc.cue>` or
 `pcx.exe --game <serial>` (e.g. `--game SCES-02104`) skips the picker.
+`pcx.exe --game list` prints the library (serial, platform, title, image) and exits.
+
+The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
+disc, `BOOT` a PlayStation disc), not from the folder. PlayStation 2 discs
+(`.iso` with 2048-byte sectors, or a raw 2352-byte `.bin`/`.cue` CD) are
+listed with their serial and marked "PS2 (not supported yet)"; choosing one
+shows a message instead of starting. Identifying a disc reads only
+`SYSTEM.CNF` and the directory records.
 
 ## Play
 
