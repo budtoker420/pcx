@@ -1,6 +1,7 @@
 /* Internal runtime interfaces between the hardware replacement modules. */
 #pragma once
 #include "recomp.h"
+#include "host.h"   /* host_*, LOG, PadState */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -13,12 +14,7 @@
 
 #define MAGIC_RET 0xBFC0FFF0u              /* return address for host->guest calls */
 
-/* logging */
-extern int g_log_level;
-void log_msg(const char *fmt, ...);
 void fatal(const char *fmt, ...);
-#define LOG(...) do { if (g_log_level) log_msg(__VA_ARGS__); } while (0)
-#define LOGN(n, ...) do { if (g_log_level >= (n)) log_msg(__VA_ARGS__); } while (0)
 
 /* scheduler */
 enum { EV_VBLANK, EV_TIMER0, EV_TIMER1, EV_TIMER2, EV_CDROM, EV_CDREAD, EV_DMA, EV_SPU, EV_SIO, EV_CARD, EV_GPU, EV_COUNT };
@@ -129,19 +125,8 @@ void mt_icache_flush(void);
 uint32_t mdec_read(uint32_t reg);
 void mdec_write(uint32_t reg, uint32_t v);
 
-/* host platform (main.c) */
-typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; } PadState;
+/* host platform: host.h (host.c) */
 int sio_pad2_poll(PadState *p);           /* controller port 2 (XInput controller 2): 1 if connected */
-void host_poll(PadState *p0);
-void host_present(void);
-void host_audio_push(const int16_t *stereo, int frames);
-void host_frame_pace(void);
-int host_quit_requested(void);
-const char *host_data_path(const char *name);
-const char *host_data_file(const char *ext);   /* <exe dir>\<game id>\<game id><ext> */
-const char *host_save_path(const char *name);  /* <exe dir>\saves\<game id>\name */
-const char *host_ini_path(void);               /* <exe dir>\pcx.ini */
-const char *host_exe_dir(void);
 
 /* library.c: find the user's discs, identify them, let the user pick one */
 int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n);

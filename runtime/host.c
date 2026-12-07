@@ -1,11 +1,17 @@
-/* Windows host: window, presentation, input, audio, pacing and boot. */
+/* Windows host: window, presentation, input, audio, pacing, screenshots,
+ * profiler, crash filter and the entry point. Nothing here knows a console;
+ * the Core (host.h) of the running game's platform does that. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
 #include <xinput.h>
-#include "psx.h"
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include "recomp.h"      /* g_game: the identified game (GameInfo) */
+#include "host.h"
 #include "version.h"
-#include "gpu_hw.h"
+#include "gpu_hw.h"      /* d3d_*: window output through D3D11 */
 
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "user32.lib")
@@ -19,7 +25,6 @@
 __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
-extern int g_gte_widescreen;
 static int g_d3d;                 /* D3D11 window output active (else GDI) */
 static int g_want_hw = 1;         /* [video] renderer = hardware | software */
 static char g_adapter[128] = "auto";   /* [video] adapter = auto | warp | <index> | <name part> */
@@ -29,25 +34,13 @@ static int g_quit;
 static char g_exe_dir[MAX_PATH];
 static uint32_t *g_frame;   /* 1024x512 max */
 static int g_fw = 320, g_fh = 240;
+static double g_aspect = 4.0 / 3.0;   /* of the last frame the core presented */
+static const Core *g_core;            /* the running game's console */
 static int g_fullscreen;
 static WINDOWPLACEMENT g_wp = { sizeof g_wp };
 static int g_fast_forward, g_turbo;
 static int g_keys[256];
 
-/* disc swap (F7, --disc2): cdrom.c opens and closes the shell, library.c
- * finds the other discs of the game */
-int library_open_exe(const char *path, uint8_t **out, uint32_t *size);   /* library.c: bare PS-X EXE */
-void bios_set_tty(const char *path);                                      /* bios.c: --tty */
-void cdrom_open_shell(void);
-int cdrom_close_shell(const char *path);
-int cdrom_shell_is_open(void);
-int library_pick_disc(const char *current, const char *extra, int show, char *out, int n);
-static char g_disc_path[MAX_PATH];   /* image in the drive */
-static const char *g_disc2_arg;      /* --disc2 */
-static int g_swap_request;           /* F7 pressed: handled between frames */
-static char g_swap_to[MAX_PATH];     /* image to insert when the shell closes */
-static int g_swap_close_at;          /* frame at which the shell closes again */
-static void disc_swap_frame(void);
 static void toggle_fullscreen(void);
 
 const char *host_data_path(const char *name) {
@@ -101,8 +94,51 @@ const char *host_ini_path(void) {
 const char *host_exe_dir(void) { return g_exe_dir; }
 
 int host_quit_requested(void) { return g_quit; }
+int host_want_hw(void) { return g_want_hw; }
+int host_headless(void) { return g_turbo; }
+void host_clear_keys(void) { memset(g_keys, 0, sizeof g_keys); }
+void host_message_box(const char *msg) {
+    if (!g_turbo) MessageBoxA(g_hwnd, msg, g_game_title, MB_ICONWARNING);
+}
+void host_fatal(const char *msg) {
+    LOG("FATAL: %s", msg);
+    if (!g_turbo) MessageBoxA(NULL, msg, g_game ? g_game_title : "PCX", MB_ICONERROR);
+    else fprintf(stderr, "%s\n", msg);
+    exit(1);
+}
+
+/* ------------------------------------------------------------ logging */
+int g_log_level = 1;
+static FILE *g_logf;
+void log_msg(const char *fmt, ...) {
+    va_list ap;
+    if (!g_logf) {
+        g_logf = fopen(host_data_file(".log"), "w");
+        if (g_logf) fprintf(g_logf, "PCX v" PCX_VERSION "\n");
+    }
+    if (!g_logf) return;
+    va_start(ap, fmt);
+    vfprintf(g_logf, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_logf);
+    fflush(g_logf);
+}
+
+/* ---------------------------------------------------------------- ini */
+int host_ini_int(const char *section, const char *key, int def) {
+    return (int)GetPrivateProfileIntA(section, key, def, host_ini_path());
+}
+void host_ini_str(const char *section, const char *key, const char *def, char *out, int n) {
+    GetPrivateProfileStringA(section, key, def, out, n, host_ini_path());
+}
+void host_ini_set_int(const char *section, const char *key, int v) {
+    char b[16];
+    snprintf(b, sizeof b, "%d", v);
+    WritePrivateProfileStringA(section, key, b, host_ini_path());
+}
 
 /* ------------------------------------------------------------- window */
+void host_leave_fullscreen(void) { if (g_fullscreen) toggle_fullscreen(); }
 static void toggle_fullscreen(void) {
     DWORD style = GetWindowLong(g_hwnd, GWL_STYLE);
     if (!g_fullscreen) {
@@ -125,7 +161,7 @@ static void paint(HDC dc) {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
     int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
-    double aspect = g_gte_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    double aspect = g_aspect;
     int w = cw, h = (int)(cw / aspect);
     if (h > ch) { h = ch; w = (int)(ch * aspect); }
     int x = (cw - w) / 2, y = (ch - h) / 2;
@@ -145,42 +181,12 @@ static void paint(HDC dc) {
     StretchDIBits(dc, x, y, w, h, 0, 0, g_fw, g_fh, g_frame, &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-/* settings persisted in <game id>.ini next to the executable */
-static void save_settings(void) {
-    extern int g_gpu_scale;
-    char v[16];
-    snprintf(v, sizeof v, "%d", g_gpu_scale);
-    WritePrivateProfileStringA("video", "scale", v, host_ini_path());
-}
+/* [video] renderer and adapter; the consoles read their own settings */
 static void load_settings(void) {
-    extern int g_gpu_scale;
     char r[32];
-    g_gpu_scale = GetPrivateProfileIntA("video", "scale", 4, host_ini_path());
-    GetPrivateProfileStringA("video", "renderer", "hardware", r, sizeof r, host_ini_path());
+    host_ini_str("video", "renderer", "hardware", r, sizeof r);
     g_want_hw = _stricmp(r, "software") != 0;
-    GetPrivateProfileStringA("video", "adapter", "auto", g_adapter, sizeof g_adapter, host_ini_path());
-    {   /* [timing] dma: DMA transfer time and CPU stalls (mem.c); PSX_TIMING_DMA overrides */
-        extern int g_timing_dma;
-        const char *e = getenv("PSX_TIMING_DMA");
-        g_timing_dma = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "dma", 1, host_ini_path()) != 0;
-    }
-    {   /* GPU drawing-time model: [timing] gpu = 1, or PSX_TIMING_GPU=1 (gpu.c) */
-        extern int g_timing_gpu;
-        const char *e = getenv("PSX_TIMING_GPU");
-        g_timing_gpu = GetPrivateProfileIntA("timing", "gpu", 1, host_ini_path()) != 0;
-        if (e && *e) g_timing_gpu = atoi(e) != 0;
-    }
-    /* memory wait states (memtime.c): [timing] memory = 1, PSX_TIMING_MEMORY=1 or --timing-memory */
-    g_timing_mem = GetPrivateProfileIntA("timing", "memory", 1, host_ini_path()) != 0;
-    { const char *e = getenv("PSX_TIMING_MEMORY"); if (e && *e) g_timing_mem = *e == '1'; }
-    {   /* GTE and multiply/divide timing (coptime.c): [timing] cop, PSX_TIMING_COP overrides */
-        extern int g_timing_cop;
-        const char *e = getenv("PSX_TIMING_COP");
-        g_timing_cop = e && *e ? atoi(e) != 0 : GetPrivateProfileIntA("timing", "cop", 1, host_ini_path()) != 0;
-    }
-    /* instruction cache (memtime.c): [timing] cpu, PSX_TIMING_CPU or --timing-cpu */
-    g_timing_cpu = GetPrivateProfileIntA("timing", "cpu", 1, host_ini_path()) != 0;
-    { const char *e = getenv("PSX_TIMING_CPU"); if (e && *e) g_timing_cpu = *e == '1'; }
+    host_ini_str("video", "adapter", "auto", g_adapter, sizeof g_adapter);
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -190,16 +196,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (wp == VK_F11 || (wp == VK_RETURN && (lp & (1 << 29)))) { toggle_fullscreen(); return 0; }
         if (wp == VK_ESCAPE && g_fullscreen) { toggle_fullscreen(); return 0; }
-        if (wp == VK_F9) { g_gte_widescreen ^= 1; return 0; }
-        if (wp == VK_F7 && !(lp & (1 << 30))) { g_swap_request = 1; return 0; }
-        if (wp == VK_F8) {
-            extern int g_gpu_scale;
-            int top = g_gpu_hw ? 8 : 4;   /* 1x, 2x, 4x (, 8x) */
-            int ns = g_gpu_scale >= top ? 1 : g_gpu_scale * 2;
-            gpu_set_scale(ns);
-            save_settings();
-            return 0;
-        }
+        if (g_core && g_core->hotkey && g_core->hotkey((int)wp, (lp & (1 << 30)) != 0)) return 0;
         if (wp < 256) g_keys[wp] = 1;
         if (m == WM_SYSKEYDOWN && wp == VK_F4) break;
         return 0;
@@ -245,7 +242,7 @@ static void pump_messages(void) {
 static int g_exit_after, g_shot_every;
 int g_frame_no;   /* frames presented (debug logs use it) */
 
-static void write_bmp(const char *path, const uint32_t *px, int w, int h) {
+void host_write_bmp(const char *path, const uint32_t *px, int w, int h) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
     uint32_t sz = 54 + w * h * 4;
@@ -263,114 +260,30 @@ static void write_bmp(const char *path, const uint32_t *px, int w, int h) {
 static void dump_shots(void) {
     char p[64];
     snprintf(p, sizeof p, "shot_%05d.bmp", g_frame_no);
-    write_bmp(host_data_path(p), g_frame, g_fw, g_fh);
-    static uint32_t vr[1024 * 512];
-    for (int i = 0; i < 1024 * 512; i++) {
-        uint16_t c = g_vram[i];
-        vr[i] = ((c & 31) << 19) | (((c >> 5) & 31) << 11) | (((c >> 10) & 31) << 3);
-    }
-    snprintf(p, sizeof p, "vram_%05d.bmp", g_frame_no);
-    write_bmp(host_data_path(p), vr, 1024, 512);
+    host_write_bmp(host_data_path(p), g_frame, g_fw, g_fh);
+    if (g_core->shot) g_core->shot(g_frame_no);
 }
 
 void host_present(void) {
-    GpuDisplay d;
-    gpu_get_display(&d);
-    if (d.w > 1024) d.w = 1024;
-    if (d.h > 512) d.h = 512;
-    g_fw = d.w; g_fh = d.h;
-    double aspect = g_gte_widescreen ? 16.0 / 9.0 : 4.0 / 3.0;
+    HostFrame f;
+    f.px = g_frame; f.w = g_fw; f.h = g_fh; f.aspect = g_aspect; f.presented = 0; f.info[0] = 0;
     int shot_due = g_shot_every && (g_frame_no + 1) % g_shot_every == 0;
-    if (g_gpu_hw) {
-        hw_present(d.x, d.y, d.w, d.h, d.depth24, d.enabled, aspect);
-        if (shot_due) hw_capture(g_frame, &g_fw, &g_fh);
-        goto presented;
+    g_core->present(&f, shot_due);
+    g_fw = f.w; g_fh = f.h; g_aspect = f.aspect;
+    if (!f.presented) {
+        if (!g_d3d || !d3d_present_soft(g_frame, g_fw, g_fh, g_aspect)) { HDC dc = GetDC(g_hwnd); paint(dc); ReleaseDC(g_hwnd, dc); }
     }
-    if (!d.enabled) {
-        memset(g_frame, 0, (size_t)d.w * d.h * 4);
-    } else if (d.depth24) {
-        for (int y = 0; y < d.h; y++) {
-            const uint8_t *row = (const uint8_t *)&g_vram[((d.y + y) & 511) * 1024];
-            for (int x = 0; x < d.w; x++) {
-                int bx = (d.x * 2 + x * 3) & 2047;
-                uint8_t r = row[bx], g = row[(bx + 1) & 2047], b = row[(bx + 2) & 2047];
-                g_frame[y * d.w + x] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
-            }
-        }
-    } else {
-        /* 15-bit display: read the high-resolution buffer when upscaling */
-        int sc, stride;
-        const uint16_t *src = gpu_display_buffer(&sc, &stride);
-        int W = d.w * sc, H = d.h * sc, X0 = d.x * sc, Y0 = d.y * sc;
-        int wn = 1024 * sc, hn = 512 * sc;   /* not powers of two at 3x, 5x, 6x, 7x */
-        /* g_frame holds 4096 x 2048: a bigger picture (640 x 480 at 8x) is
-         * kept at half size, every other pixel, as hw_capture does */
-        int step = W > 4096 || H > 2048 ? 2 : 1;
-        W /= step; H /= step;
-        g_fw = W; g_fh = H;
-        for (int y = 0; y < H; y++) {
-            const uint16_t *row = &src[(size_t)((Y0 + y * step) % hn) * stride];
-            uint32_t *out = &g_frame[(size_t)y * W];
-            for (int x = 0; x < W; x++) {
-                uint16_t p = row[(X0 + x * step) % wn];
-                uint32_t r = (p & 31) << 3, g = ((p >> 5) & 31) << 3, b = ((p >> 10) & 31) << 3;
-                out[x] = (r << 16) | (g << 8) | b | (r >> 5 << 16) | (g >> 5 << 8) | (b >> 5);
-            }
-        }
-    }
-    if (!g_d3d || !d3d_present_soft(g_frame, g_fw, g_fh, aspect)) { HDC dc = GetDC(g_hwnd); paint(dc); ReleaseDC(g_hwnd, dc); }
-presented:
     pump_messages();
-    { void io_trace_frame(int); io_trace_frame(g_frame_no); }
+    if (g_core->post_present) g_core->post_present(g_frame_no);
     g_frame_no++;
     if (g_shot_every && g_frame_no % g_shot_every == 0) {
         dump_shots();
-        LOG("frame %d: display %dx%d at (%d,%d) %s%s", g_frame_no, d.w, d.h, d.x, d.y, d.enabled ? "on" : "off", d.depth24 ? " 24bit" : "");
+        LOG("frame %d: %s", g_frame_no, f.info);
     }
-    { extern int g_dbg_frame; g_dbg_frame = g_frame_no; }
-    { void cdrom_debug_frame(int); cdrom_debug_frame(g_frame_no); }
-    disc_swap_frame();
-    {   /* PSX_DUMP_RAM=N: write main RAM to ram_N.bin at frame N (debugging) */
-        static int dump_at = -1;
-        if (dump_at < 0) { const char *e = getenv("PSX_DUMP_RAM"); dump_at = e ? atoi(e) : 0; }
-        if (dump_at && g_frame_no == dump_at) {
-            char p[64]; snprintf(p, sizeof p, "ram_%05d.bin", g_frame_no);
-            FILE *f = fopen(host_data_path(p), "wb");
-            if (f) { fwrite(g_ram, 1, sizeof g_ram, f); fclose(f); }
-        }
-    }
-    if (g_exit_after && g_frame_no >= g_exit_after) exit(0);
-}
-
-/* ----------------------------------------------------------- disc swap */
-/* F7 offers the other discs of the game. The shell then stays open for
- * about a second of game time (games wait for stat bit 4) and closes with
- * the chosen disc. PSX_SWAP_TEST=frame does the same without a window
- * (testing): it inserts the --disc2 disc, or the first other disc found. */
-static void disc_swap_frame(void) {
-    static int test_at = -1;
-    if (test_at < 0) { const char *e = getenv("PSX_SWAP_TEST"); test_at = e ? atoi(e) : 0; }
-    int automatic = test_at && g_frame_no == test_at;
-    if ((g_swap_request || automatic) && !cdrom_shell_is_open()) {
-        char next[MAX_PATH];
-        if (g_fullscreen && !automatic) toggle_fullscreen();
-        memset(g_keys, 0, sizeof g_keys);
-        if (library_pick_disc(g_disc_path, g_disc2_arg, !automatic, next, sizeof next)) {
-            snprintf(g_swap_to, sizeof g_swap_to, "%s", next);
-            cdrom_open_shell();
-            g_swap_close_at = g_frame_no + 60;
-            LOG("disc swap: shell open, inserting %s", g_swap_to);
-        } else LOG("disc swap: no other disc chosen");
-    }
-    g_swap_request = 0;
-    if (g_swap_close_at && g_frame_no >= g_swap_close_at) {
-        g_swap_close_at = 0;
-        if (cdrom_close_shell(g_swap_to)) snprintf(g_disc_path, sizeof g_disc_path, "%s", g_swap_to);
-        else if (cdrom_close_shell(g_disc_path)) {
-            char msg[MAX_PATH + 64];
-            snprintf(msg, sizeof msg, "Could not open the disc image\n%s\n\nThe previous disc was put back.", g_swap_to);
-            if (!g_turbo) MessageBoxA(g_hwnd, msg, g_game_title, MB_ICONWARNING);
-        }
+    if (g_core->frame_done) g_core->frame_done(g_frame_no);
+    if (g_exit_after && g_frame_no >= g_exit_after) {
+        if (g_core->shutdown) g_core->shutdown();
+        exit(0);
     }
 }
 
@@ -389,7 +302,6 @@ void host_frame_pace(void) {
     QueryPerformanceCounter(&now);
     if (g_title_t.QuadPart == 0) g_title_t = now;
     if (now.QuadPart - g_title_t.QuadPart >= qpf.QuadPart) {
-        extern int g_flips;
         double secs = (double)(now.QuadPart - g_title_t.QuadPart) / qpf.QuadPart;
         char t[256];
         char ov[160];
@@ -397,14 +309,15 @@ void host_frame_pace(void) {
                  (g_fast_forward || g_turbo) ? " [FAST-FORWARD]" : "",
                  g_audio_ok ? "on" : "NO DEVICE", g_audio_peak, g_audio_drops ? " (drops)" : "");
         SetWindowTextA(g_hwnd, t);
-        overlay_stats(ov, sizeof ov);
+        ov[0] = 0;
+        if (g_core->stats) g_core->stats(ov, sizeof ov);
         LOG("status: %s | %s", t, ov);
         g_real_frames = 0; g_audio_peak = 0; g_audio_drops = 0;
         g_title_t = now;
     }
     QueryPerformanceCounter(&now);
     /* one video frame: 50 Hz (PAL) or about 59.8 Hz (NTSC) */
-    LONGLONG period = qpf.QuadPart * video_frame_cycles() / CPU_HZ;   /* PAL ~49.76 Hz, NTSC ~59.8 Hz */
+    LONGLONG period = qpf.QuadPart * g_core->frame_cycles() / g_core->clock_hz;   /* PS1: PAL ~49.76 Hz, NTSC ~59.8 Hz */
     if (g_fast_forward || g_turbo) { next_frame = now; return; }
     if (next_frame.QuadPart == 0 || now.QuadPart - next_frame.QuadPart > period * 5) next_frame = now;
     next_frame.QuadPart += period;
@@ -557,55 +470,6 @@ void host_audio_push(const int16_t *s, int frames) {
     }
 }
 
-/* --------------------------------------------------------------- disc */
-static int iso_find(const char *name, uint32_t *lba, uint32_t *size) {
-    uint8_t s[2352];
-    if (!cdrom_read_raw_sector(16, s)) return 0;
-    const uint8_t *pvd = s + 24;
-    if (memcmp(pvd + 1, "CD001", 5) != 0) return 0;
-    uint32_t rl, rs;
-    memcpy(&rl, pvd + 156 + 2, 4);
-    memcpy(&rs, pvd + 156 + 10, 4);
-    for (uint32_t sec = 0; sec * 2048 < rs; sec++) {
-        if (!cdrom_read_raw_sector(rl + sec, s)) return 0;
-        const uint8_t *d = s + 24;
-        for (int i = 0; i < 2048;) {
-            int len = d[i];
-            if (!len) break;
-            int nl = d[i + 32];
-            if (nl >= (int)strlen(name) && _strnicmp((const char *)d + i + 33, name, strlen(name)) == 0) {
-                memcpy(lba, d + i + 2, 4);
-                memcpy(size, d + i + 10, 4);
-                return 1;
-            }
-            i += len;
-        }
-    }
-    return 0;
-}
-
-static void msgbox_fatal(const char *msg) {
-    MessageBoxA(NULL, msg, g_game ? g_game_title : "PCX", MB_ICONERROR);
-    exit(1);
-}
-
-/* Older builds kept the memory card next to a per-game exe
- * (build\<id>\memcard1.mcd). Copy it to saves\<id>\ once; the old file stays. */
-static void migrate_saves(void) {
-    /* earlier layouts used the profile id: saves\<id>\ and build\<id>\ */
-    if (!g_game->profile_id[0]) return;
-    const char *dst = host_save_path("memcard1.mcd");
-    if (GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) return;
-    char old[2][MAX_PATH];
-    snprintf(old[0], MAX_PATH, "%s\\saves\\%s\\memcard1.mcd", g_exe_dir, g_game->profile_id);
-    snprintf(old[1], MAX_PATH, "%s\\%s\\memcard1.mcd", g_exe_dir, g_game->profile_id);
-    for (int i = 0; i < 2; i++)
-        if (GetFileAttributesA(old[i]) != INVALID_FILE_ATTRIBUTES && CopyFileA(old[i], dst, TRUE)) {
-            LOG("saves: copied %s to %s", old[i], dst);
-            return;
-        }
-}
-
 /* Native crashes (e.g. stack overflow in generated code): log where, then
  * exit. Offsets are relative to the exe; resolve them with the .map file the
  * build writes next to it. */
@@ -676,9 +540,23 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
             if (n < 62) break;
         }
     }
-    cpu_crash_report();
+    if (g_core && g_core->crash_report) g_core->crash_report();
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
+/* the console that runs a platform's games (GameInfo.platform; the numbers
+ * are library.c's PLATFORM_* values) */
+int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, int n);   /* library.c */
+
+static const Core *core_for_platform(int platform) {
+    switch (platform) {
+    case 1: return &ps1_core;
+    case 2: return &ps2_core;
+    }
+    return NULL;
+}
+static const Core *const g_cores[] = { &ps1_core, &ps2_core };
+#define N_CORES ((int)(sizeof g_cores / sizeof g_cores[0]))
 
 int main(int argc, char **argv) {
     ULONG guarantee = 64 * 1024;
@@ -690,84 +568,41 @@ int main(int argc, char **argv) {
     QueryPerformanceFrequency(&qpf);
     timeBeginPeriod(1);
 
-    const char *disc_arg = NULL, *game_arg = NULL, *tty_arg = NULL, *cd_arg = NULL;
+    const char *disc_arg = NULL, *game_arg = NULL;
     load_settings();
+    for (int c = 0; c < N_CORES; c++) if (g_cores[c]->settings) g_cores[c]->settings();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) g_exit_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_level = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fast")) g_turbo = 1;
-        else if (!strcmp(argv[i], "--timing-memory")) g_timing_mem = 1;
-        else if (!strcmp(argv[i], "--timing-cpu")) g_timing_cpu = 1;
-        else if (!strcmp(argv[i], "--scale") && i + 1 < argc) { extern int g_gpu_scale; g_gpu_scale = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "--cpi") && i + 1 < argc) g_cpi = (uint32_t)(atof(argv[++i]) * 256);
         else if (!strcmp(argv[i], "--input") && i + 1 < argc) parse_script(argv[++i]);
         else if (!strcmp(argv[i], "--renderer") && i + 1 < argc) g_want_hw = _stricmp(argv[++i], "software") != 0;
         else if (!strcmp(argv[i], "--adapter") && i + 1 < argc) snprintf(g_adapter, sizeof g_adapter, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--game") && i + 1 < argc) game_arg = argv[++i];
-        else if (!strcmp(argv[i], "--disc2") && i + 1 < argc) g_disc2_arg = argv[++i];
-        else if (!strcmp(argv[i], "--tty") && i + 1 < argc) tty_arg = argv[++i];
-        else if (!strcmp(argv[i], "--cd") && i + 1 < argc) cd_arg = argv[++i];
-        else if (!strcmp(argv[i], "--timing-dma")) { extern int g_timing_dma; g_timing_dma = 1; }
-        else if (!strcmp(argv[i], "--timing-gpu")) { extern int g_timing_gpu; g_timing_gpu = 1; }
-        else disc_arg = argv[i];
+        else {
+            int taken = 0;
+            for (int c = 0; c < N_CORES && !taken; c++)
+                if (g_cores[c]->option) taken = g_cores[c]->option(argc, argv, &i);
+            if (!taken) disc_arg = argv[i];
+        }
     }
-    extern int g_gpu_scale;
-    int want_scale = g_gpu_scale;
-    if (g_want_hw) g_gpu_scale = 1;   /* no software high-res buffer unless needed */
 
-    /* which game: a PS-X EXE or a disc on the command line, --game <id>, or
-     * the picker. A bare PS-X EXE runs with an empty drive. */
+    /* which game: a program file or a disc on the command line, --game <id>,
+     * or the picker. A bare PS-X EXE runs with an empty drive. */
     char disc_path[MAX_PATH];
-    uint8_t *exe = NULL;
-    uint32_t size = 0;
-    if (disc_arg && library_open_exe(disc_arg, &exe, &size)) {
-        prof_start();
-        LOG("game: %s (%s), %s", g_game_title, g_game->release, cd_arg ? cd_arg : "no disc");
-        /* --cd <image>: a disc in the drive for the program to read */
-        if (cd_arg && !cdrom_open(cd_arg)) msgbox_fatal("Could not open the disc image.");
-    } else {
+    disc_path[0] = 0;
+    if (disc_arg)
+        for (int c = 0; c < N_CORES && !g_core; c++)
+            if (g_cores[c]->open_file && g_cores[c]->open_file(disc_arg)) g_core = g_cores[c];
+    if (!g_core) {
         if (!library_choose(disc_arg, game_arg, disc_path, sizeof disc_path)) return 0;
-        prof_start();
-        migrate_saves();
-        LOG("game: %s (%s), disc %s", g_game_title, g_game->release, disc_path);
-        if (!cdrom_open(disc_path)) msgbox_fatal("Could not open the disc image.");
-        snprintf(g_disc_path, sizeof g_disc_path, "%s", disc_path);
+        g_core = core_for_platform(g_game->platform);
+        if (!g_core) host_fatal("This kind of game is not supported.");
     }
-    if (tty_arg) bios_set_tty(tty_arg);
-    if (g_timing_mem) LOG("timing: memory wait states on");
-    if (g_timing_cpu) LOG("timing: instruction cache on");
-
     g_frame = calloc((size_t)4096 * 2048, 4);
-    cpu_init();
-    sched_init();
-    gte_init();
-    gpu_init();
-    spu_init();
-    cdrom_init();
-    timers_init();
-    bios_init();
-
-    /* boot executable named in SYSTEM.CNF (PS-X EXE: 2 KB header + text) */
-    if (!exe && (!library_read_boot(disc_path, &exe, &size) || size < 0x800 || memcmp(exe, "PS-X EXE", 8)))
-        msgbox_fatal("The disc's boot executable could not be read.");
-    uint32_t pc, gp, taddr, tsize, baddr, bsize, saddr, ssize;
-    memcpy(&pc, exe + 0x10, 4);
-    memcpy(&gp, exe + 0x14, 4);
-    memcpy(&taddr, exe + 0x18, 4);
-    memcpy(&tsize, exe + 0x1C, 4);
-    memcpy(&baddr, exe + 0x28, 4);
-    memcpy(&bsize, exe + 0x2C, 4);
-    memcpy(&saddr, exe + 0x30, 4);
-    memcpy(&ssize, exe + 0x34, 4);
-    if (tsize > size - 0x800) tsize = size - 0x800;
-    if ((taddr & 0x1FFFFF) + tsize > 0x200000) tsize = 0x200000 - (taddr & 0x1FFFFF);
-    memcpy(g_ram + (taddr & 0x1FFFFF), exe + 0x800, tsize);
-    /* memfill (b_addr, b_size): zeroed before the program starts */
-    if (bsize && (baddr & 0x1FFFFF) + bsize <= 0x200000) memset(g_ram + (baddr & 0x1FFFFF), 0, bsize);
-    free(exe);
-    g_game->entry = pc; g_game->gp = gp;
-    g_game->text_lo = taddr; g_game->text_hi = taddr + tsize;
+    prof_start();
+    if (!g_core->boot(disc_path)) return 1;   /* the core has reported why */
 
     HMODULE xi = LoadLibraryA("xinput1_4.dll");
     if (!xi) xi = LoadLibraryA("xinput9_1_0.dll");
@@ -775,24 +610,11 @@ int main(int argc, char **argv) {
     create_window();
     d3d_set_adapter(g_adapter);
     g_d3d = d3d_init(g_hwnd);
-    if (g_d3d && g_want_hw && hw_start(want_scale)) {
-        g_gpu_scale = hw_scale();
-    } else {
-        if (g_want_hw) LOG("gpu: hardware renderer unavailable, using the software renderer");
-        gpu_set_scale(want_scale);
-    }
+    if (g_core->video_start) g_core->video_start(g_d3d);
     audio_init();
 
-    LOG("boot: entry=%08X gp=%08X text=%08X+%X", pc, gp, taddr, tsize);
-    CPU *c = &g_cpu;
-    /* initial stack: the exe header's, else SYSTEM.CNF STACK, else the default */
-    uint32_t sp = saddr ? saddr + ssize : (g_game->stack ? g_game->stack : 0x801FFFF0u);
-    c->r[29] = sp;
-    c->r[30] = sp;
-    c->r[28] = gp;
-    c->r[31] = MAGIC_RET;
-    call_addr(c, pc);
-    LOG("game returned from main");
+    g_core->run();
+    if (g_core->shutdown) g_core->shutdown();
     return 0;
 }
 

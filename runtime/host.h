@@ -1,0 +1,77 @@
+/* The host: what is the same whichever console runs (window, fullscreen,
+ * D3D11/GDI presentation, keyboard and XInput, audio output, frame pacing,
+ * --shot screenshots, profiler, crash filter, ini and data paths, logging),
+ * and the Core interface through which a console plugs into it.
+ *
+ * A core never touches the window or the devices. The host asks it for the
+ * picture (present), tells it when a frame is done, and the core calls back
+ * the host_* functions below (audio, pad, pacing, paths). Console code may
+ * include this header without any other runtime header. */
+#pragma once
+#include <stdint.h>
+#include <stdio.h>
+
+/* logging (host.c): <exe dir>\logs\<serial>\<serial>.log */
+extern int g_log_level;
+void log_msg(const char *fmt, ...);
+#define LOG(...) do { if (g_log_level) log_msg(__VA_ARGS__); } while (0)
+#define LOGN(n, ...) do { if (g_log_level >= (n)) log_msg(__VA_ARGS__); } while (0)
+
+/* pad: bit set = released, PS1 button order (host.c maps keyboard and XInput) */
+typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; } PadState;
+
+/* ---- services the host gives a core */
+void host_poll(PadState *p0);
+void host_present(void);                       /* the core's frame is ready: present it */
+void host_audio_push(const int16_t *stereo, int frames);   /* 44.1 kHz */
+void host_frame_pace(void);                    /* once per emulated video frame */
+int host_quit_requested(void);
+const char *host_data_path(const char *name);  /* <exe dir>\logs\<game id>\name */
+const char *host_data_file(const char *ext);   /* <exe dir>\logs\<game id>\<game id><ext> */
+const char *host_save_path(const char *name);  /* <exe dir>\saves\<game id>\name */
+const char *host_ini_path(void);               /* <exe dir>\pcx.ini */
+const char *host_exe_dir(void);
+int host_ini_int(const char *section, const char *key, int def);
+void host_ini_str(const char *section, const char *key, const char *def, char *out, int n);
+void host_ini_set_int(const char *section, const char *key, int v);
+int host_want_hw(void);                        /* [video] renderer = hardware (not --renderer software) */
+int host_headless(void);                       /* --fast: no window shown, no pacing, no dialogs */
+void host_fatal(const char *msg);              /* log, show it (not when headless), exit(1) */
+void host_write_bmp(const char *path, const uint32_t *px, int w, int h);   /* 0x00RRGGBB */
+void host_leave_fullscreen(void);
+void host_clear_keys(void);
+void host_message_box(const char *msg);        /* warning dialog (not when headless) */
+extern int g_frame_no;                         /* frames presented (debug logs use it) */
+
+/* What a core hands back from present(). */
+typedef struct HostFrame {
+    uint32_t *px;        /* host-owned buffer, room for 4096 x 2048 pixels, 0x00RRGGBB */
+    int w, h;            /* size of the picture */
+    double aspect;       /* display aspect ratio */
+    int presented;       /* the core showed the picture itself (e.g. a GPU path): skip the blit */
+    char info[96];       /* shown in the --shot log line */
+} HostFrame;
+
+/* ---- a console. Every hook but name and boot may be NULL. */
+typedef struct Core {
+    const char *name;
+    uint32_t clock_hz;                         /* frame_cycles() counts in this clock */
+    int  (*open_file)(const char *path);       /* command-line file that is not a disc (PS-X EXE): 1 if taken */
+    int  (*option)(int argc, char **argv, int *i);   /* command-line option at argv[*i]: 1 if consumed (advance *i past values) */
+    void (*settings)(void);                    /* read pcx.ini, before the command line */
+    int  (*boot)(const char *disc_path);       /* machine up, program loaded; 0 after reporting an error */
+    void (*video_start)(int d3d_ok);           /* the window and D3D11 exist: start the renderer */
+    void (*run)(void);                         /* run the program; returns when it ends */
+    void (*present)(HostFrame *f, int capture);   /* produce the frame; capture: a --shot frame is due */
+    void (*post_present)(int frame);           /* after the window was serviced, before the count moves on */
+    void (*frame_done)(int frame);             /* after the frame counter moved on and shots were taken */
+    void (*shot)(int frame);                   /* extra --shot files (host_data_path) */
+    int  (*hotkey)(int vk, int repeat);        /* key pressed: 1 if handled */
+    uint32_t (*frame_cycles)(void);            /* clocks in one video frame (pacing) */
+    void (*stats)(char *out, int n);           /* one line for the status log */
+    void (*crash_report)(void);                /* native crash: log the core's state */
+    void (*shutdown)(void);
+} Core;
+
+extern const Core ps1_core;   /* runtime/ps1_core.c */
+extern const Core ps2_core;   /* runtime/ps2/ps2_core.c: not implemented yet */

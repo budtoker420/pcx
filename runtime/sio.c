@@ -19,7 +19,7 @@ static int ack_level;
 
 /* ------------------------------------------------------------ XInput */
 /* Port 1's pad comes from the host (keyboard and XInput controller 1,
- * main.c:host_poll); port 2's pad is XInput controller 2, when connected.
+ * host.c:host_poll); port 2's pad is XInput controller 2, when connected.
  * DualShock rumble goes to the same controllers. */
 typedef DWORD(WINAPI *XGetFn)(DWORD, XINPUT_STATE *);
 typedef DWORD(WINAPI *XSetFn)(DWORD, XINPUT_VIBRATION *);

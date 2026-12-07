@@ -66,7 +66,7 @@ where fxc >nul 2>nul && (
   echo shaders: precompiled with fxc
 ) || echo note: fxc not found, shaders will be compiled at run time
 
-cl /nologo /c /Brepro /O2 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c obj\profiles.c || goto :err
+cl /nologo /c /Brepro /O2 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c runtime\ps2\*.c obj\profiles.c || goto :err
 if not defined PSX_EXE set "PSX_EXE=build\pcx.exe"
 rem the exe's file properties (version from runtimeersion.h)
 rc /nologo /Iruntime /fo obj\pcx.res runtime\pcx.rc || goto :err

@@ -20,7 +20,7 @@ line. VRAM is compared at 5 bits per channel. A VRAM test passes when every
 pixel the test draws matches. Pixels the test never writes hold leftover data
 on the console, and those are ignored.
 
-Snapshot: December 2026, runtime after the EXE loader (`main.c`,
+Snapshot: December 2026, runtime after the EXE loader (`ps1_core.c`,
 `library.c`) and `--tty` (`bios.c`), updated after the GTE and CPU
 exception fixes (`gte.c`, `cpu.c`), the DMA, I/O bus and MDEC fixes
 (`mem.c`, `mdec.c`) and the GPU fixes listed at the end. 48 test programs:

@@ -1280,7 +1280,7 @@ void hw_capture(uint32_t *out, int *w, int *h) {
     HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)out_staging, 0, D3D11_MAP_READ, 0, &m);
     if (FAILED(hr)) { check_hr(hr, "Map (capture)"); *w = *h = cap_w = cap_h = 0; return; }
     int bgra = fmt_vram == DXGI_FORMAT_B8G8R8A8_UNORM, ri = bgra ? 2 : 0, bi = bgra ? 0 : 2;
-    /* `out` holds at most 4096 x 2048 (main.c g_frame); at 8x a 640 x 480
+    /* `out` holds at most 4096 x 2048 (host.c g_frame); at 8x a 640 x 480
      * picture is 5120 x 3840, so it is saved at half size (every other pixel) */
     int step = last_w > 4096 || last_h > 2048 ? 2 : 1, ow = last_w / step, oh = last_h / step;
     for (int j = 0; j < oh; j++) {

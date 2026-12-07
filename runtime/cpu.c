@@ -20,23 +20,7 @@ uint32_t g_cpi = 256;   /* 1 cycle per instruction: the R3000A runs one instruct
                             by memtime.c. It was 384 with a comment saying 1.5, but the interpreter
                             charges one instruction at a time and (1 * 384) >> 8 is 1, so the
                             interpreter has always charged 1 cycle; nothing runs translated code. */
-int g_log_level = 1;
-
-/* ---------------------------------------------------------------- logging */
-static FILE *g_logf;
-void log_msg(const char *fmt, ...) {
-    va_list ap;
-    if (!g_logf) {
-        g_logf = fopen(host_data_file(".log"), "w");
-        if (g_logf) fprintf(g_logf, "PCX v" PCX_VERSION "\n");
-    }
-    if (!g_logf) return;
-    va_start(ap, fmt);
-    vfprintf(g_logf, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_logf);
-    fflush(g_logf);
-}
+/* log_msg and g_log_level live in host.c */
 #define TR_N 64
 static struct { char kind; uint32_t from, to, ra, sp; } g_tr[TR_N];
 static unsigned g_tr_i;
