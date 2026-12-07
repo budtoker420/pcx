@@ -16,8 +16,9 @@ game's code into native x64 code on first launch is planned.
 
 PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
-details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs are listed
-but don't run yet.
+details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
+boot, but games are not playable yet: the first test disc reaches its boot
+screen, with no controllers or sound.
 
 | Round | Part | Status |
 |---|---|---|
@@ -25,8 +26,9 @@ but don't run yet.
 | R2 | Emotion Engine CPU (integer, 128-bit MMI, FPU) and a small built-in kernel | done |
 | R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
-| R5 | I/O processor, disc drive, the game's own IOP modules | next: the test disc boot logos |
-| R6-R8 | Controllers, memory cards, sound, video decoding | planned |
+| R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
+| R6 | Controllers, memory cards, sound | next |
+| R7-R8 | GS completeness, video decoding | planned |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
 
 ps2autotests (real-console results): 53 of 55 programs match. The other two
@@ -136,7 +138,7 @@ build\
   pcx.exe          the program
   pcx.ini          settings and the identified-disc cache (created on first start)
   games\ps1\<Game>\      your PlayStation disc images, one folder per game
-  games\ps2\<Game>\      PlayStation 2 disc images (listed, but they do not run yet)
+  games\ps2\<Game>\      PlayStation 2 disc images (they boot, not playable yet)
   saves\<serial>\        memory cards, one per title (created when a game saves)
   logs\<serial>\         log and screenshots per title (created when a game runs)
 ```
@@ -157,8 +159,8 @@ game starts directly. `pcx.exe <disc.cue>` or
 The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
 disc, `BOOT` a PlayStation disc), not from the folder. PlayStation 2 discs
 (`.iso` with 2048-byte sectors, or a raw 2352-byte `.bin`/`.cue` CD) are
-listed with their serial and marked "PS2 (not supported yet)"; choosing one
-shows a message instead of starting. Identifying a disc reads only
+listed with their serial and marked "PS2"; choosing one boots it (not
+playable yet, see PlayStation 2 progress). Identifying a disc reads only
 `SYSTEM.CNF` and the directory records.
 
 ## Profiles (optional)
