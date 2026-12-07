@@ -66,10 +66,13 @@ void ee_kernel_init(void);
 int ee_syscall(void);                           /* the SYSCALL instruction: HLE kernel call (1 = handled) */
 void ee_kernel_exit(int code);
 uint32_t ee_kernel_load_elf(const char *path);  /* 0 on failure, else the entry point */
+uint32_t ee_kernel_load_elf_mem(const uint8_t *d, uint32_t size);   /* the same from an image in memory (a program read from a disc) */
+void ee_kernel_set_args(const char *arg0);      /* argv[0] of the program (argc 1), handed over by SetupThread */
 int ee_kernel_ended(void);
 uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2);   /* run a guest callback to completion, returns v0 */
 void ee_kernel_vblank(void);                    /* one video frame passed: VBLANK interrupt handlers */
 int ee_kernel_signal_sema(int id);              /* what an interrupt handler's iSignalSema does */
+void ee_kernel_run(int cycles);                 /* this much EE time has passed: alarms expire */
 int ee_kernel_tick(void);                       /* called between slices */
 void ee_kernel_dmac_irq(void);                  /* the DMAC raised its interrupt: run DMAC handlers for D_STAT bits that are set and unmasked */
 void ee_kernel_intc_irq(int cause);             /* an INTC source (timers: 9-12) fired: run its INTC handlers */

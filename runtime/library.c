@@ -13,9 +13,9 @@
  *
  * The platform comes from SYSTEM.CNF, not the folder: a BOOT2 line is a
  * PlayStation 2 disc, a BOOT line a PlayStation disc. Images: .cue/.bin (raw
- * 2352-byte sectors), .iso (2048-byte sectors, e.g. PS2 DVDs). PS2 discs are
- * listed but cannot be played yet; identifying one reads only SYSTEM.CNF and
- * directory records, never the game's files.
+ * 2352-byte sectors), .iso (2048-byte sectors, e.g. PS2 DVDs). Identifying a
+ * PS2 disc reads only SYSTEM.CNF and directory records, never the game's
+ * files; the PS2 core boots the disc itself.
  *
  * Identification goes through a per-platform hook, so platforms share the
  * library and the picker. */
@@ -501,7 +501,7 @@ static int picker_list(const int *idx, int count, int preselect, const char *cap
     for (int k = 0; k < count; k++) {
         const GameInfo *g = &discs[order[k]].info;
         char text[512];
-        if (g->platform == PLATFORM_PS2) snprintf(text, sizeof text, "%s  -  %s  -  PS2 (not supported yet)", g->title, g->serial);
+        if (g->platform == PLATFORM_PS2) snprintf(text, sizeof text, "%s  -  %s  -  PS2", g->title, g->serial);
         else if (g->release[0] && strcmp(g->release, g->serial)) snprintf(text, sizeof text, "%s  -  %s", g->title, g->release);
         else snprintf(text, sizeof text, "%s  -  %s", g->title, g->serial);
         SendMessageA(pick_list, LB_ADDSTRING, 0, (LPARAM)text);
@@ -532,25 +532,11 @@ static int use(int i, char *disc_out, int n) {
     return 1;
 }
 
-/* A PS2 disc was chosen: say so (log, stderr, and a message box when the
- * user picked it interactively) instead of booting. */
-static void ps2_unsupported(int i, int show) {
-    const GameInfo *g = &discs[i].info;
-    char msg[512];
-    snprintf(msg, sizeof msg, "%s (%s) is a PlayStation 2 disc.\n\nPlayStation 2 games are recognized but cannot run yet.",
-             g->title, g->serial);
-    g_running = *g;
-    g_game = &g_running;
-    LOG("game: %s (%s): PlayStation 2 disc, not supported yet; not started", g->title, g->serial);
-    fprintf(stderr, "%s\n", msg);
-    if (show) MessageBoxA(NULL, msg, "PCX", MB_ICONINFORMATION);
-}
-
 /* --game list: print the library (serial, platform, title, image) and exit */
 static void print_library(void) {
     for (int i = 0; i < ndiscs; i++) {
         const GameInfo *g = &discs[i].info;
-        printf("%s\t%s\t%s\t%s\n", g->serial, g->platform == PLATFORM_PS2 ? "PS2 (not supported yet)" : "PS1",
+        printf("%s\t%s\t%s\t%s\n", g->serial, g->platform == PLATFORM_PS2 ? "PS2" : "PS1",
                g->title, discs[i].path);
     }
     fflush(stdout);
@@ -564,7 +550,6 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
         add_disc(full);
         for (int i = 0; i < ndiscs; i++)
             if (!_stricmp(discs[i].path, full)) {
-                if (discs[i].info.platform == PLATFORM_PS2) { ps2_unsupported(i, 0); return 0; }
                 return use(i, disc_out, n);
             }
         char msg[512];
@@ -577,7 +562,6 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
     if (game_arg) {                                   /* --game <serial or profile id> */
         for (int i = 0; i < ndiscs; i++)
             if (!_stricmp(discs[i].info.serial, game_arg) || (discs[i].info.profile_id[0] && !_stricmp(discs[i].info.profile_id, game_arg))) {
-                if (discs[i].info.platform == PLATFORM_PS2) { ps2_unsupported(i, 0); return 0; }
                 return use(i, disc_out, n);
             }
         char msg[256];
@@ -604,10 +588,7 @@ int library_choose(const char *disc_arg, const char *game_arg, char *disc_out, i
         int i = pre;
         if (ndiscs > 1) i = picker(pre);
         if (i < 0) return 0;
-        if (discs[i].info.platform != PLATFORM_PS2) return use(i, disc_out, n);
-        ps2_unsupported(i, 1);
-        if (ndiscs == 1) return 0;
-        pre = i;                                       /* back to the picker */
+        return use(i, disc_out, n);
     }
 }
 

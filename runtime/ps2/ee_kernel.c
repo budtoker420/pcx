@@ -38,9 +38,16 @@ static uint32_t g_heap_start, g_heap_end, g_stack_base;
 static uint32_t g_root_stub;    /* address of the ExitThread stub (thread return address) */
 static uint32_t g_main_gp;
 static int g_dispatch_off;
+#define MAX_ARGS 16
+static char g_args[MAX_ARGS][256];   /* argv of the program (from the disc's SYSTEM.CNF, or ExecPS2/LoadExecPS2) */
+static int g_argc;
+static uint32_t g_usys[512];    /* SetSyscall: guest code that handles a syscall number (0: the kernel's own) */
+static uint32_t g_osd = 0x00012000u;   /* OSD configuration word: version 1, language English, everything else default */
+static uint32_t g_vsync_f1, g_vsync_f2;   /* SetVSyncFlag: addresses of the flag and the field/time word */
 
 #define STUB_ADDR 0x80001000u
 
+void ee_kernel_set_args(const char *arg0) { snprintf(g_args[0], sizeof g_args[0], "%s", arg0); g_argc = 1; }
 int ee_kernel_ended(void) { return g_ended; }
 void ee_kernel_exit(int code) { g_ended = 1; g_exit_code = code; g_ee.halted = 1; }
 int ee_kernel_tick(void) { return g_ended; }
@@ -56,17 +63,24 @@ uint32_t ee_kernel_load_elf(const char *path) {
     uint8_t *d = malloc((size_t)size);
     if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) { fclose(f); free(d); return 0; }
     fclose(f);
+    uint32_t entry = ee_kernel_load_elf_mem(d, (uint32_t)size);
+    free(d);
+    return entry;
+}
+
+uint32_t ee_kernel_load_elf_mem(const uint8_t *d, uint32_t size) {
     uint32_t entry = 0;
     uint16_t machine, phnum, phentsize;
+    if (size < 52) return 0;
     uint32_t phoff;
     memcpy(&machine, d + 18, 2); memcpy(&entry, d + 24, 4); memcpy(&phoff, d + 28, 4);
     memcpy(&phentsize, d + 42, 2); memcpy(&phnum, d + 44, 2);
     if (memcmp(d, "\x7F" "ELF", 4) || d[4] != 1 || d[5] != 1 || machine != 8) {
-        LOG("ee: not a 32-bit little-endian MIPS ELF"); free(d); return 0;
+        LOG("ee: not a 32-bit little-endian MIPS ELF"); return 0;
     }
     g_heap_start = 0;
     for (int i = 0; i < phnum; i++) {
-        uint8_t *ph = d + phoff + (size_t)i * phentsize;
+        const uint8_t *ph = d + phoff + (size_t)i * phentsize;
         if (phoff + (size_t)(i + 1) * phentsize > (size_t)size) break;
         uint32_t type, off, va, filesz, memsz;
         memcpy(&type, ph, 4); memcpy(&off, ph + 4, 4); memcpy(&va, ph + 8, 4);
@@ -79,7 +93,6 @@ uint32_t ee_kernel_load_elf(const char *path) {
         if (va + memsz > g_heap_start) g_heap_start = va + memsz;
         LOG("ee: segment %08X, %X bytes (%X in file)", va, memsz, filesz);
     }
-    free(d);
     return entry;
 }
 
@@ -188,6 +201,81 @@ uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2) {
     return result;
 }
 
+/* Run guest code that stands in for a kernel routine (SetSyscall): like a function call, but what it does to COP0
+ * stays, and only v0 comes back. */
+static uint32_t kernel_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    EE saved = g_ee;
+    g_ee.idle = 0;
+    g_ee.r[4].d[0] = (uint64_t)(int64_t)(int32_t)a0; g_ee.r[5].d[0] = (uint64_t)(int64_t)(int32_t)a1;
+    g_ee.r[6].d[0] = (uint64_t)(int64_t)(int32_t)a2; g_ee.r[7].d[0] = (uint64_t)(int64_t)(int32_t)a3;
+    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)((uint32_t)g_ee.r[29].d[0] - 0x100u);
+    g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
+    ee_set_pc(addr);
+    g_in_cb++;
+    for (int i = 0; i < 1000000 && g_ee.pc != STUB_ADDR + 8 && !g_ee.halted && !g_ended; i++) ee_run_slice(1);
+    g_in_cb--;
+    uint32_t result = (uint32_t)g_ee.r[2].d[0];
+    uint32_t cop0[32];
+    memcpy(cop0, g_ee.cop0, sizeof cop0);
+    uint64_t cycles = g_ee.cycles;
+    int halted = g_ee.halted;
+    g_ee = saved;
+    memcpy(g_ee.cop0, cop0, sizeof cop0);
+    g_ee.cycles = cycles; g_ee.halted = halted;
+    return result;
+}
+
+/* ---- alarms: SetAlarm(ticks, handler, common); a tick is one horizontal line (about 15.7 kHz) */
+#define MAX_ALARMS 64
+#define ALARM_TICK 18743
+typedef struct Alarm { int used; int64_t left; uint32_t func, common, ticks; } Alarm;
+static Alarm g_alarm[MAX_ALARMS];
+
+void ee_kernel_run(int cycles) {
+    if (g_ended) return;
+    for (int i = 1; i < MAX_ALARMS; i++) {
+        Alarm *a = &g_alarm[i];
+        if (!a->used) continue;
+        a->left -= cycles;
+        if (a->left > 0) continue;
+        a->used = 0;
+        ee_call_guest(a->func, (uint32_t)i, a->ticks, a->common);
+        g_in_cb = 0;
+        resched();
+    }
+}
+
+/* ---- starting a new program in place (ExecPS2, LoadExecPS2): the kernel forgets threads, semaphores, handlers and alarms */
+static void kernel_exec(uint32_t entry, uint32_t gp) {
+    memset(g_th, 0, sizeof g_th);
+    memset(g_sema, 0, sizeof g_sema);
+    memset(g_ih, 0, sizeof g_ih); memset(g_ih_n, 0, sizeof g_ih_n); g_ih_enabled = 0;
+    memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
+    memset(g_alarm, 0, sizeof g_alarm); memset(g_usys, 0, sizeof g_usys);
+    g_dispatch_off = 0; g_in_cb = 0; g_cur = 1; g_seq = 0; g_vsync_f1 = g_vsync_f2 = 0;
+    g_th[1].used = 1; g_th[1].status = TS_RUN; g_th[1].prio = g_th[1].init_prio = 0;
+    g_heap_end = 0; g_stack_base = 0x01F00000u;
+    memset(g_ee.r, 0, sizeof g_ee.r);
+    g_ee.r[28].d[0] = (uint64_t)(int64_t)(int32_t)gp;
+    g_ee.r[29].d[0] = 0x01FFFF00u;
+    g_ee.r[4].d[0] = (uint64_t)g_argc;
+    g_ee.idle = 0;
+    ee_set_pc(entry);
+    LOG("ee: starting the program at %08X (%d argument(s))", entry, g_argc);
+}
+
+/* the guest's argv (count in argc, pointer array at argv) into the kernel's copy, before the memory is overwritten */
+static void take_args(uint32_t argc, uint32_t argv) {
+    g_argc = 0;
+    for (uint32_t i = 0; i < argc && i < MAX_ARGS && argv; i++) {
+        uint32_t p = (uint32_t)ee_rd(argv + 4 * i, 4);
+        int n = 0;
+        while (p && n < 255) { int c = (int)ee_rd(p + n, 1); if (!c) break; g_args[g_argc][n++] = (char)c; }
+        g_args[g_argc][n] = 0;
+        g_argc++;
+    }
+}
+
 static void intc_dispatch(int cause) {
     if (!((g_ih_enabled >> cause) & 1)) return;
     IntcHandler list[MAX_HANDLERS];
@@ -203,6 +291,8 @@ static void intc_dispatch(int cause) {
 void ee_kernel_vblank(void) {
     if (g_ended) return;
     ee_intc_raise((1u << 2) | (1u << 3));
+    if (g_vsync_f1) ee_wr(g_vsync_f1, 4, 1);
+    if (g_vsync_f2) ee_wr(g_vsync_f2, 8, gs_priv_rd(0x12001000u) & 0x2000);
     intc_dispatch(2);
     intc_dispatch(3);
     g_in_cb = 0;
@@ -272,7 +362,28 @@ int ee_syscall(void) {
     if (cur->status == TS_SUSPEND && n != 0x30 && n != 0x31 && n != 0x2F) cur->status = TS_RUN;
     LOGN(2, "ee: syscall %#x (%X %X %X) in thread %d, ra %08X", n, a0, a1, a2, g_cur, (uint32_t)g_ee.r[31].d[0]);
 
+    if (n < 512 && g_usys[n]) { ret(kernel_call(g_usys[n], a0, a1, a2, a3)); return 1; }
+
     switch (n) {
+    case 0x06: case 0x07: {   /* LoadExecPS2(file, argc, argv) / ExecPS2(entry, gp, argc, argv) */
+        if (n == 0x07) { take_args(a2, a3); kernel_exec(a0, a1); return 1; }
+        char name[256];
+        uint32_t lsn, size;
+        int k = 0;
+        while (k < 255) { int c = (int)ee_rd(a0 + k, 1); if (!c) break; name[k++] = (char)c; }
+        name[k] = 0;
+        take_args(a1, a2);
+        if (!g_argc) { snprintf(g_args[0], sizeof g_args[0], "%s", name); g_argc = 1; }
+        if (!ps2_disc_find(name, &lsn, &size) || size < 52 || size > (32u << 20)) { LOG("ee: LoadExecPS2 %s: not on the disc", name); ret(-1); return 1; }
+        uint8_t *elf = malloc((size + 2047) / 2048 * 2048);
+        uint32_t entry = 0;
+        if (elf && ps2_disc_read(lsn, (int)((size + 2047) / 2048), elf)) entry = ee_kernel_load_elf_mem(elf, size);
+        free(elf);
+        if (!entry) { ret(-1); return 1; }
+        LOG("ee: LoadExecPS2 %s", name);
+        kernel_exec(entry, 0);
+        return 1;
+    }
     case 0x02: gs_set_crt((int)(a0 & 1), (int)a1, (int)(a2 & 1)); ret(0); return 1;   /* SetGsCrt(interlaced, mode, frame) */
     case 0x04: LOG("ee: Exit(%d)", (int)a0); ee_kernel_exit((int)a0); return 1;
     case 0x3C: {   /* SetupThread(gp, stack, stack_size, args, root) */
@@ -287,6 +398,18 @@ int ee_syscall(void) {
         uint32_t stack = a1, size = a2;
         if (stack == 0xFFFFFFFFu) { stack = 0x02000000u - 0x20000u; size = 0x1F000u; }   /* default: top of RAM */
         g_stack_base = stack;
+        /* the argument block the program's start-up code gave: argc, argv[16], then the strings (the kernel fills it in) */
+        if (a3 && ee_ptr(a3, 0x144)) {
+            uint32_t at = a3 + 0x44;
+            ee_wr(a3, 4, (uint32_t)g_argc);
+            for (int k = 0; k < g_argc; k++) {
+                int len = (int)strlen(g_args[k]) + 1;
+                if (at + len > a3 + 0x144) { ee_wr(a3, 4, (uint32_t)k); break; }
+                ee_wr(a3 + 4 + 4 * k, 4, at);
+                for (int i = 0; i < len; i++) ee_wr(at + i, 1, (uint8_t)g_args[k][i]);
+                at += len;
+            }
+        }
         cur->gp = a0; cur->stack = stack; cur->stack_size = size;
         ret(stack + size - 0x10);
         return 1;
@@ -512,8 +635,54 @@ int ee_syscall(void) {
     }
     case 0x70: ret((uint32_t)gs_priv_rd(0x12001010u)); return 1;   /* GsGetIMR */
     case 0x71: { uint32_t old = (uint32_t)gs_priv_rd(0x12001010u); gs_priv_wr(0x12001010u, a0); ret(old); return 1; }   /* GsPutIMR */
-    case 0x73: ret(0); return 1;   /* SetVSyncFlag */
-    case 0x74: ret(0); return 1;   /* SetSyscall */
+    case 0x73: g_vsync_f1 = a0; g_vsync_f2 = a1; ret(0); return 1;   /* SetVSyncFlag(flag, field/time word) */
+    case 0x74: {   /* SetSyscall(number, handler): guest code that answers that syscall from now on (0: back to the kernel's own) */
+        uint32_t old = a0 < 512 ? g_usys[a0] : 0;
+        if (a0 < 512) g_usys[a0] = a1;
+        ret((int)old);
+        return 1;
+    }
+    case 0x4A: case 0x4B: {   /* SetOsdConfigParam(&param) / GetOsdConfigParam(&param) */
+        if (!ee_ptr(a0, 4)) { ret(-1); return 1; }
+        if (n == 0x4B) ee_wr(a0, 4, g_osd); else g_osd = (uint32_t)ee_rd(a0, 4);
+        ret(0);
+        return 1;
+    }
+    case 0x4C: {   /* GetRomName(buffer): the ROM version string, as in rom0:ROMVER */
+        uint32_t sz;
+        const uint8_t *v = ps2_rom0_file("ROMVER", &sz);
+        if (!v || !ee_ptr(a0, 16)) { ret(-1); return 1; }
+        for (uint32_t i = 0; i < sz; i++) ee_wr(a0 + i, 1, v[i]);
+        ret(0);
+        return 1;
+    }
+    case 0x18: case 0x1E: {   /* SetAlarm / iSetAlarm(ticks, handler, common) */
+        int id = -1;
+        for (int i = 1; i < MAX_ALARMS; i++) if (!g_alarm[i].used) { id = i; break; }
+        if (id < 0 || !a0 || !a1) { ret(-1); return 1; }
+        g_alarm[id] = (Alarm){ 1, (int64_t)(a0 & 0xFFFF) * ALARM_TICK, a1, a2, a0 & 0xFFFF };
+        ret(id);
+        return 1;
+    }
+    case 0x19: case 0x1F: {   /* ReleaseAlarm / iReleaseAlarm(id) */
+        if ((int)a0 <= 0 || (int)a0 >= MAX_ALARMS || !g_alarm[a0].used) { ret(-1); return 1; }
+        g_alarm[a0].used = 0;
+        ret((int)a0);
+        return 1;
+    }
+    case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0x60: case 0x61: case 0x62: case 0x63:
+        /* PutTLBEntry, iPutTLBEntry, SetTLBEntry, iSetTLBEntry, GetTLBEntry, iGetTLBEntry, ProbeTLBEntry, iProbeTLBEntry
+         * (and RFU060 on kernels that call it that): the TLB is not modelled, addresses map straight through */
+        ret(0);
+        return 1;
+    case 0x7B: LOG("ee: ExecOSD: the program asked for the console's browser; ending"); ee_kernel_exit(0); return 1;
+    case 0x7C: {   /* Deci2Call(function, parameter): no DECI2 host; Open fails, KPuts (0x10) prints, the rest does nothing */
+        if (a0 == 1) ret(-1);
+        else if (a0 == 0x10) { for (uint32_t p = a1, i = 0; i < 4096; i++, p++) { int c = (int)ee_rd(p, 1); if (!c) break; ee_tty_putc(c); } ret(1); }
+        else ret(0);
+        return 1;
+    }
+    case 0x7D: ret(0); return 1;   /* PSMode */
     case 0x75: {   /* console output of a string (a0 = pointer) */
         for (uint32_t p = a0, i = 0; i < 4096; i++, p++) { int c = (int)ee_rd(p, 1); if (!c) break; ee_tty_putc(c); }
         ret(0);
@@ -558,8 +727,7 @@ int ee_syscall(void) {
     case 0x14: case 0x1A: g_ih_enabled |= 1u << (a0 & 15); ret(1); return 1;    /* EnableIntc */
     case 0x15: case 0x1B: g_ih_enabled &= ~(1u << (a0 & 15)); ret(1); return 1; /* DisableIntc */
     case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
-    case 0x18: case 0x19: case 0x1E: case 0x1F:
-        if (!warned[n]) { warned[n] = 1; LOG("ee: syscall %#x (interrupt/alarm setup) ignored", n); }
+        if (!warned[n]) { warned[n] = 1; LOG("ee: syscall %#x (interrupt/exception handler setup) ignored", n); }
         ret(0);
         return 1;
     default:
@@ -573,6 +741,8 @@ void ee_kernel_init(void) {
     memset(g_th, 0, sizeof g_th);
     memset(g_sema, 0, sizeof g_sema);
     memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
+    memset(g_alarm, 0, sizeof g_alarm); memset(g_usys, 0, sizeof g_usys);
+    g_vsync_f1 = g_vsync_f2 = 0; g_argc = 0; g_osd = 0x00012000u;
     g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0;
     g_heap_end = 0; g_stack_base = 0x01F00000u;
     /* ExitThread stub that thread entry functions return into: li v1,35; syscall */
