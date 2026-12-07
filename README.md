@@ -51,6 +51,11 @@ build\
   logs\<serial>\         log and screenshots per title (created when a game runs)
 ```
 
+## Updating
+
+To update to a new release, just replace `pcx.exe` with the one from the new
+zip. Your settings (`pcx.ini`), games, saves and logs stay where they are.
+
 ## Game library
 
 `pcx.exe` looks for disc images (`.cue`, or a `.bin` without a cue) in
