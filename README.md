@@ -12,6 +12,29 @@ disc when you play. Games currently run in the built-in MIPS interpreter
 (many times faster than real time); a built-in translator that turns each
 game's code into native x64 code on first launch is planned.
 
+## PlayStation 2 progress
+
+PlayStation 2 support is being built in rounds, BIOS-free like the
+PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
+details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs are listed
+but don't run yet.
+
+| Round | Part | Status |
+|---|---|---|
+| R0-R1 | Host/core split; PS2 discs found and identified | done |
+| R2 | Emotion Engine CPU (integer, 128-bit MMI, FPU) and a small built-in kernel | done |
+| R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
+| R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
+| R5 | I/O processor, disc drive, the game's own IOP modules | next: the test disc boot logos |
+| R6-R8 | Controllers, memory cards, sound, video decoding | planned |
+| R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
+
+ps2autotests (real-console results): 53 of 55 programs match. The other two
+differ only in the last bit of a few results (one FPU square-root row and some
+of the vector unit's elementary functions).
+
+---
+
 ## What you need
 
 - Your own disc images as `.cue` + `.bin` (raw 2352-byte sectors; cue sheets
@@ -22,59 +45,10 @@ game's code into native x64 code on first launch is planned.
   project does not ship it.
 - To build: **Build Tools for Visual Studio** with *Desktop development with C++*.
 
-## Build
-
-```
-build.bat
-```
-
-builds `build\pcx.exe` (game profiles are compiled in; compiler output
-goes to `obj\`). No disc is needed to build. The Direct3D shaders
-(`runtime\gpu_d3d11.hlsl`) are precompiled with `fxc` from the Windows SDK
-when it is installed; otherwise the program compiles them when it starts.
-
-`build.bat debug` builds the same exe with debug symbols (`obj\pcx.pdb`)
-and the Direct3D debug layer turned on at start-up: its warnings and errors
-go to the log, and errors break into an attached debugger. The debug layer
-needs the Windows optional feature *Graphics Tools*; without it the program
-says so in the log and runs normally.
-
-## Folder layout next to the exe
-
-```
-build\
-  pcx.exe          the program
-  pcx.ini          settings and the identified-disc cache (created on first start)
-  games\ps1\<Game>\      your PlayStation disc images, one folder per game
-  games\ps2\<Game>\      PlayStation 2 disc images (listed, but they do not run yet)
-  saves\<serial>\        memory cards, one per title (created when a game saves)
-  logs\<serial>\         log and screenshots per title (created when a game runs)
-```
-
 ## Updating
 
 To update to a new release, just replace `pcx.exe` with the one from the new
 zip. Your settings (`pcx.ini`), games, saves and logs stay where they are.
-
-## Game library
-
-`pcx.exe` looks for disc images (`.cue`, a `.bin` without a cue, or `.iso`) in
-`games\ps1\` and `games\ps2\` next to the exe, including subfolders (e.g.
-`games\ps1\My Game\My Game.cue`). More folders can be
-added under `[library] folders` in `pcx.ini` (`;`-separated). Every
-PlayStation disc found is listed by title (from a profile if there is one,
-else the image name) and serial. With several games a picker opens (the last
-played one is preselected; Enter or double-click starts, Esc quits); a single
-game starts directly. `pcx.exe <disc.cue>` or
-`pcx.exe --game <serial>` (e.g. `--game SLES-12345`) skips the picker.
-`pcx.exe --game list` prints the library (serial, platform, title, image) and exits.
-
-The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
-disc, `BOOT` a PlayStation disc), not from the folder. PlayStation 2 discs
-(`.iso` with 2048-byte sectors, or a raw 2352-byte `.bin`/`.cue` CD) are
-listed with their serial and marked "PS2 (not supported yet)"; choosing one
-shows a message instead of starting. Identifying a disc reads only
-`SYSTEM.CNF` and the directory records.
 
 ## Play
 
@@ -138,25 +112,54 @@ better without it):
 | `cop` | `1` (the default): GTE commands take their documented time (5-44 cycles), multiplies 6-13 cycles and divides 36, and the CPU waits when it reads a result (MFC2, CFC2, SWC2, MFHI, MFLO) or starts a GTE command before then. Results are the same either way. `0`: every operation finishes at once. `PSX_TIMING_COP=0` or `1` overrides it for one run. |
 | `cpu` | `1` (the default): the CPU's 4 KB instruction cache is modelled (256 lines of 4 words); a fetch that misses refills the line from RAM, 4 cycles for the first word and 3 for each further one (see `memtime.c`). `0`: cached code never misses. Every instruction costs one cycle either way. `PSX_TIMING_CPU=0` or `1` overrides it for one run. |
 
-## PlayStation 2 progress
+## Build
 
-PlayStation 2 support is being built in rounds, BIOS-free like the
-PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
-details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs are listed
-but don't run yet.
+```
+build.bat
+```
 
-| Round | Part | Status |
-|---|---|---|
-| R0-R1 | Host/core split; PS2 discs found and identified | done |
-| R2 | Emotion Engine CPU (integer, 128-bit MMI, FPU) and a small built-in kernel | done |
-| R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
-| R4 | Vector units (VU0/VU1) and VIF | next |
-| R5 | I/O processor, disc drive, the game's own IOP modules | planned: the test disc boot logos |
-| R6-R8 | Controllers, memory cards, sound, video decoding | planned |
-| R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
+builds `build\pcx.exe` (game profiles are compiled in; compiler output
+goes to `obj\`). No disc is needed to build. The Direct3D shaders
+(`runtime\gpu_d3d11.hlsl`) are precompiled with `fxc` from the Windows SDK
+when it is installed; otherwise the program compiles them when it starts.
 
-ps2autotests (real-console results): 39 of 55 programs match; most of the rest
-test the vector units (round R4).
+`build.bat debug` builds the same exe with debug symbols (`obj\pcx.pdb`)
+and the Direct3D debug layer turned on at start-up: its warnings and errors
+go to the log, and errors break into an attached debugger. The debug layer
+needs the Windows optional feature *Graphics Tools*; without it the program
+says so in the log and runs normally.
+
+## Folder layout next to the exe
+
+```
+build\
+  pcx.exe          the program
+  pcx.ini          settings and the identified-disc cache (created on first start)
+  games\ps1\<Game>\      your PlayStation disc images, one folder per game
+  games\ps2\<Game>\      PlayStation 2 disc images (listed, but they do not run yet)
+  saves\<serial>\        memory cards, one per title (created when a game saves)
+  logs\<serial>\         log and screenshots per title (created when a game runs)
+```
+
+## Game library
+
+`pcx.exe` looks for disc images (`.cue`, a `.bin` without a cue, or `.iso`) in
+`games\ps1\` and `games\ps2\` next to the exe, including subfolders (e.g.
+`games\ps1\My Game\My Game.cue`). More folders can be
+added under `[library] folders` in `pcx.ini` (`;`-separated). Every
+PlayStation disc found is listed by title (from a profile if there is one,
+else the image name) and serial. With several games a picker opens (the last
+played one is preselected; Enter or double-click starts, Esc quits); a single
+game starts directly. `pcx.exe <disc.cue>` or
+`pcx.exe --game <serial>` (e.g. `--game SLES-12345`) skips the picker.
+`pcx.exe --game list` prints the library (serial, platform, title, image) and exits.
+
+The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
+disc, `BOOT` a PlayStation disc), not from the folder. PlayStation 2 discs
+(`.iso` with 2048-byte sectors, or a raw 2352-byte `.bin`/`.cue` CD) are
+listed with their serial and marked "PS2 (not supported yet)"; choosing one
+shows a message instead of starting. Identifying a disc reads only
+`SYSTEM.CNF` and the directory records.
 
 ## Profiles (optional)
 
