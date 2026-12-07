@@ -105,7 +105,7 @@ static void gpu_account(void) {
  *
  * Earlier versions estimated a primitive's cache lines instead: each
  * pixel row was charged every line it crosses, and nothing was kept between
- * primitives. That doubled the lines of a 3D fighting game fight (about 26500 per
+ * primitives. That doubled the lines of a fight in a 3D fighting game (about 26500 per
  * frame for 218000 4-bit texels, against 13300 followed) and put the end of
  * its drawing past the next vertical blank.
  *

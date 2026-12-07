@@ -213,11 +213,11 @@ timing, timers, CD-ROM GetID) and are unchanged.
   game).
 
 Regressions: the seven European test games, 1800 frames
-(`--fast --shot 300`), and a 3D fighting game fight (`--frames 3001 --shot 100
+(`--fast --shot 300`), and a fight in a 3D fighting game (`--frames 3001 --shot 100
 --scale 4`) give screenshots byte-identical to the build before. So does
 A 3D platformer (US). Four of the European games call InitCARD2(0) without
 calling InitPAD2 afterwards. Their pads still work, since they read the
-controllers through the SIO ports themselves, and the 3D fighting game fight
+controllers through the SIO ports themselves, and the 3D fighting game's fight
 responds to its inputs as before. The ps1-tests suite gives the same
 result lines before and after.
 
@@ -322,7 +322,7 @@ renderer at 1x and 4x and the hardware renderer at 1x and 4x, showing the old
 texels where the rules say.
 
 None of the seven games tested ever draws over texels read since the cache
-was emptied (counted over their first 30 seconds and in a 3D fighting game, a 3D platformer and a 3D survival-horror game gameplay), so their screenshots and VRAM images
+was emptied (counted over their first 30 seconds and in a 3D fighting game, a 3D platformer and a 3D survival-horror game's gameplay), so their screenshots and VRAM images
 are identical to the build before (both renderers, 1x and 4x, 2x software for
 A 3D survival-horror game), and the cost is a few comparisons per primitive.
 
@@ -458,7 +458,7 @@ every 250 frames are the same as before, except a 3D survival-horror game's intr
 0.2 fps): a PAL RPG, a two-disc survival-horror game, a 3D survival-horror game and
 an earlier 3D fighting game at 15, a 3D platformer at 25, a 3D fighting game at 20, an arcade-style action game's language
 screen at 12.5. A PAL RPG, an arcade-style action game, a two-disc survival-horror game, an earlier 3D fighting game and
-A 3D fighting game give the same screenshots as before. A 3D platformer's title
+A 3D fighting game gives the same screenshots as before. A 3D platformer's title
 screen and a 3D survival-horror game's intro movie are at other moments of their
 animations in some shots. A 3D fighting game's character select still draws the empty
 player 2 silhouette with a rounded head. Fast-forward speed did not change
@@ -519,11 +519,11 @@ every screenshot is the same as before. Some VRAM images differ by one or
 two 24-pixel columns of an FMV frame being decoded at the moment of the
 capture (a PAL RPG, an arcade-style action game, an earlier 3D fighting game, a 3D fighting game).
 
-Gameplay, compared with the build before: the 3D fighting game fights
+Gameplay, compared with the build before: the 3D fighting game's fights
 (`--frames 3001 --shot 100 --scale 4`, start presses to frame 1100, then
 cross at the character select; four variants of the presses gave four
 matchups) show whole fighters in every shot from frame 2200 on; the
-reverted version tore them in the same runs. An earlier 3D fighting game fight gives the
+reverted version tore them in the same runs. An earlier fight in a 3D fighting game gives the
 same screenshots as before. A 3D platformer reaches the first level and
 runs right as before (a start press lands on another frame, so the pause
 screen shows at other moments). A 3D survival-horror game's walk through the foggy town
@@ -586,7 +586,7 @@ follows or that differ from psx-spx:
 - Init acknowledges after 75086 cycles on average (psx-spx 81102); PCX uses
   75086 (fitted).
 
-Commercial games (the 7 EU discs, 3000 frames each, and the 3D fighting game fight,
+Commercial games (the 7 EU discs, 3000 frames each, and the 3D fighting game's fight,
 A 3D platformer to the first level, a 3D survival-horror game walking and a two-disc survival-horror game
 disc swap): the same CD command streams, no CD errors, XA decoded/skipped the
 same (a PAL RPG decodes 798 sectors in 3000 frames instead of 799;
@@ -671,13 +671,13 @@ others identical) and no XA sector skipped that was not skipped before;
 every screenshot is identical except two of a 3D platformer's (its demo
 runs a few frames apart).
 
-Gameplay: the 3D fighting game fights (`--frames 3001 --shot 100 --scale 4`, start
+Gameplay: the 3D fighting game's fights (`--frames 3001 --shot 100 --scale 4`, start
 presses to frame 1100, cross at the character select on four pairs of
 frames: Xiaoyu against Eddy, Paul, Lei and Nina) show whole fighters in
-every shot from frame 2200 on; the game runs at 20 fps as before. An earlier 3D fighting game fight, a 3D platformer into the first level and a 3D survival-horror game's walk
+every shot from frame 2200 on; the game runs at 20 fps as before. An earlier fight in a 3D fighting game, a 3D platformer into the first level and a 3D survival-horror game's walk
 through the town look right and keep their frame rates (within 0.2 fps of
 the build before; an earlier 3D fighting game 49.7, a 3D survival-horror game 24.9). Fast-forward speed is
-the same within the runs' spread (a 3D fighting game fight, two runs each: 13.4 and
+the same within the runs' spread (a fight in a 3D fighting game, two runs each: 13.4 and
 12.4 s before, 14.1 and 12.6 s now, on a busy machine).
 
 ## MDEC arithmetic
@@ -726,11 +726,11 @@ and the XA sectors decoded and skipped are the same.
 The first fit (the colour conversion and the IDCT before it) was checked
 with the build before it: the whole suite (no other test
 changes), the seven EU test games and a US top-down driving game for 3000
-frames (`--fast --shot 100`), the 3D fighting game fight and a 3D platformer into
+frames (`--fast --shot 100`), the 3D fighting game's fight and a 3D platformer into
 the first level. FMV frames differ only by these small amounts and look
 the same; where an arcade-style action game and a PAL RPG show MDEC pictures
 later on, those shots differ the same way (at most 11 of 255 per channel). Frame rates and
-the XA sectors decoded and skipped are the same in every game. A 3D platformer's shots and the 3D fighting game fight's shots after its intro FMV are
+the XA sectors decoded and skipped are the same in every game. A 3D platformer's shots and the shots of the 3D fighting game's fight after its intro FMV are
 identical.
 
 ## CPU exceptions
@@ -762,7 +762,7 @@ status bits (DCIC reads 2A800015h); in user mode a load and a store to KSEG0
 RAM (no exception).
 
 Games: the seven EU and two US discs (1800 frames) and the four gameplay
-runs (a 3D fighting game fight, a 3D platformer into the first level, a 3D survival-horror game
+runs (a fight in a 3D fighting game, a 3D platformer into the first level, a 3D survival-horror game
 walk, the US top-down driving game in the city) give screenshots and logs identical to
 the build before; none of them raises one of the new exceptions.
 Fast-forward speed: processor time per run, the two builds run side by side
