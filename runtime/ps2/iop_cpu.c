@@ -242,7 +242,7 @@ uint32_t iop_call_guest(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint
     g_iop.stop = 0;
     g_nested++;
     for (int n = 0; n < 20000000 && !g_iop.stop; n++) iop_step();
-    if (!g_iop.stop) LOG("iop: guest call to %08X did not return", fn);
+    if (!g_iop.stop) LOG("iop: guest call to %08X did not return (pc %08X, ra %08X)", fn, g_iop.pc, g_iop.r[31]);
     g_nested--;
     uint32_t v0 = g_iop.r[2];
     uint64_t cyc = g_iop.cycles;

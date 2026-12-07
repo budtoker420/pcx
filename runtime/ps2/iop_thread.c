@@ -19,7 +19,7 @@ enum { TSW_SLEEP = 1, TSW_DELAY, TSW_SEMA, TSW_EVF, TSW_MBX, TSW_VPL, TSW_FPL, T
 typedef struct Thr {
     int used, state, wtype, wid, wakeups;
     uint32_t attr, option, entry, stack, ssize, iprio, prio, gp;
-    uint32_t r[32], hi, lo, pc, ie;
+    uint32_t r[32], hi, lo, pc, npc, ie;
     uint64_t seq, wseq, wake_at;
     uint32_t wa, wb, wc;                  /* what a wait needs (event flag pattern, mode, result pointer; mailbox pointer) */
     void (*on_exit)(int, uint32_t, void *);
@@ -37,12 +37,13 @@ int thr_state(int tid) { return tid > 0 && tid < MAXT && g_t[tid].used ? g_t[tid
 void thr_want_resched(void) { g_want = 1; }
 
 static void ctx_save(Thr *t) {
+    if (g_iop.ld_reg) { g_iop.r[g_iop.ld_reg] = g_iop.ld_val; g_iop.ld_reg = 0; }   /* a load still in its delay slot completes before the thread is cut off */
     memcpy(t->r, g_iop.r, sizeof t->r);
-    t->hi = g_iop.hi; t->lo = g_iop.lo; t->pc = g_iop.pc; t->ie = g_iop.sr & 1;
+    t->hi = g_iop.hi; t->lo = g_iop.lo; t->pc = g_iop.pc; t->npc = g_iop.npc; t->ie = g_iop.sr & 1;
 }
 static void ctx_load(Thr *t) {
     memcpy(g_iop.r, t->r, sizeof t->r);
-    g_iop.hi = t->hi; g_iop.lo = t->lo; g_iop.pc = t->pc; g_iop.npc = t->pc + 4;
+    g_iop.hi = t->hi; g_iop.lo = t->lo; g_iop.pc = t->pc; g_iop.npc = t->npc;   /* a thread cut off in a delay slot goes on to the branch target */
     g_iop.ld_reg = 0; g_iop.sr = (g_iop.sr & ~1u) | t->ie; g_iop.idle = 0;
 }
 static int pick(void) {
@@ -81,7 +82,7 @@ int thr_wait_cur(int wtype, int wid) {
     if (iop_in_nested() || !g_cur) return KE_CAN_NOT_WAIT;
     Thr *c = &g_t[g_cur];
     c->state = TS_WAIT; c->wtype = wtype; c->wid = wid; c->wseq = ++g_seq;
-    g_iop.pc = g_iop.r[31];
+    g_iop.pc = g_iop.r[31]; g_iop.npc = g_iop.pc + 4;
     switch_to(pick());
     return (int)HLE_NORET;
 }
@@ -120,7 +121,7 @@ int thr_start(int tid, uint32_t a0, uint32_t a1) {
     t->r[4] = a0; t->r[5] = a1;
     t->r[29] = t->stack + t->ssize - 0x10; t->r[31] = g_exit_stub; t->r[28] = t->gp;
     t->r[25] = t->r[9] = t->entry;
-    t->pc = t->entry; t->ie = 1; t->prio = t->iprio; t->wakeups = 0;
+    t->pc = t->entry; t->npc = t->entry + 4; t->ie = 1; t->prio = t->iprio; t->wakeups = 0;
     t->state = TS_READY; t->seq = ++g_seq;
     g_want = 1;
     return 0;
@@ -530,6 +531,7 @@ int thr_wait_cur_retry(int wtype, int wid) {
     if (iop_in_nested() || !g_cur) return KE_CAN_NOT_WAIT;
     Thr *c = &g_t[g_cur];
     c->state = TS_WAIT; c->wtype = wtype; c->wid = wid; c->wseq = ++g_seq;
+    g_iop.npc = g_iop.pc + 4;
     switch_to(pick());               /* g_iop.pc is still the trap's own address */
     return (int)HLE_NORET;
 }
