@@ -33,7 +33,12 @@ check the runtime against the documented behaviour of the hardware.
     buffer) and "GPU Memory Transfer Commands"
     (<https://problemkaputt.de/psxspx-gpu-memory-transfer-commands.htm>: the
     VRAM copy commands empty the texel cache, the fill does not) were read
-    line by line; the texel cache in `runtime/gpu.c` follows them.
+    line by line; the texel cache in `runtime/gpu.c` follows them. The CLUT
+    cache's two lines (entries 0-Fh and 10h-FFh) in `runtime/gpu.c:clut_use`
+    follow "GPU Texture Caching" too, and its load time (1 CPU clock per
+    entry) the "Cache Misses" part of "GPU Rendering Timings"
+    (<https://problemkaputt.de/psxspx-gpu-rendering-timings.htm>), read for
+    that part only.
   - **Licence:** none stated. The GitHub repository has no licence file. Its
     README says that no copyright or licence was obtained from the original
     author, and that the edition is republished under a fair-use /

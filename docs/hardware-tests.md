@@ -241,6 +241,63 @@ PCX treats them the same way. The hardware renderer copies each loaded palette i
 on the graphics card, from the texture copy of VRAM it already keeps, so no
 data is read back. It is always on.
 
+Two cache lines. no$psx "GPU Texture Caching" (the problemkaputt.de edition
+of psx-spx) describes the cache as two lines: 16 entries "shared for
+4bpp/8bpp color 00h..0Fh" and 240 "solely used for 8bpp color 10h..FFh".
+"Both 4bpp and 8bpp mode will update color 00h..0Fh when color 00h..0Fh had
+used different CLUT. 8bpp mode will update color 00h..FFh when color
+10h..FFh had used different CLUT (that case is always updating ALL colors,
+even if color 00h..0Fh were already loaded from the desired CLUT)." (the
+page prints "10h..0Fh" in the second sentence; the line it means is
+10h..FFh). Loads happen "even if the RECT isn't drawn because outside of
+the Drawing Area", and the VRAM copy commands and texture page changes that
+empty the texel cache leave the CLUT cache alone. `gpu.c:clut_use` now keeps
+a tag (CLUT X, Y) per line: a 4-bit draw reloads line 1 when its tag
+differs; an 8-bit draw reloads all 256 entries and sets both tags when line
+2's tag differs, else line 1 alone when its tag differs; a 15-bit draw loads
+nothing. GP0(01h), GP1(00h) and GP1(01h) empty both lines. The hardware
+renderer's palette row for a line 1 load takes entries 0-15 from VRAM and
+16-255 from the row before (a copy on the graphics card).
+
+Everything gpu/clut-cache checks comes out the same as with the single
+block: a 4-bit draw after an 8-bit one at the same CLUT keeps both lines,
+and in its "4 to 8" row the 8-bit draw finds line 2 tagged with the CLUT of
+the row before, so it reloads everything. The two models differ only for an
+8-bit draw whose CLUT is still in line 2 while line 1 was taken by a 4-bit
+draw at another CLUT: the single block reloaded all 256 entries, the two
+lines reload 16 and keep 10h-FFh as loaded before. No console test covers
+that case.
+
+Load time: no$psx "GPU Rendering Timings": "CLUT Cache misses take 1.00
+clks per halfword" (33 MHz CPU clocks), 16 for a 16-colour CLUT and 256 for
+a 256-colour one. The GPU timing model (`[timing] gpu`) now charges 1 CPU
+clock per entry loaded, a line 1 reload alone 16. gpu/bandwidth's two
+textured tests use a 4-bit rectangle with one CLUT (loaded once in 400
+operations) and a 15-bit quad (no CLUT), so its figures do not move.
+
+Results (build before / after, both renderers): the whole suite gives the
+same output, every console log and VRAM image byte-identical, gpu/clut-cache
+still 0 pixels differ and gpu/bandwidth the same 14 times (all within 0.7%
+of the console). The nine test discs (seven EU, US Crash Bandicoot and Grand
+Theft Auto) ran 1800 frames (`--fast --shot 300`) at 1x, at 4x and with the
+software renderer: 9 of 324 images differ, in the same way in each setting:
+US Crash Bandicoot's title shows Crash in another pose at frame 1800 (its
+last game fps line 17.7 -> 17.2) and Frogger's back buffer at frame 600
+holds 32 other pixels. Both come from the load time: a build with the two
+lines but without it gives the old images. Played through, Tekken 3's fight,
+Crash Bandicoot on N. Sanity Beach, Silent Hill's walk and Grand Theft
+Auto's city give the same game fps lines and the same kinds of log message
+as before, with every fighter, character and car drawn whole and in its
+colours. Grand Theft Auto gives identical images. The others differ by
+timing: in Tekken 3 the fight is against another opponent and in Silent
+Hill the snow falls elsewhere (both random; without the load time both give
+the old images), and on N. Sanity Beach Crash stands in another idle pose
+in 2 of 14 shots. Per 50 Hz frame, Tekken 3's fight loads the
+CLUT about 470 times (8400 entries: 1.2% of the frame's CPU cycles), Crash
+Bandicoot's level about 320 times (15400 entries, 2.3%). Fast forward
+shows no consistent change in either renderer (repeated runs of both builds
+vary by up to 15% either way on a busy machine).
+
 gpu/clut-cache: 768 -> 0 pixels differ in both renderers. No other test
 changed (whole suite, both renderers, before and after). Seven games (30
 seconds each, both renderers for three of them, 2x software for two) gave

@@ -83,7 +83,8 @@ static ID3D11Texture2D *vram_rt, *vram_tex, *vram_tmp;
 #define PAL_SLOTS 1024
 static ID3D11Texture2D *pal_tex;
 static ID3D11ShaderResourceView *pal_srv;
-static int pal_slot, pal_x, pal_y, pal_n, pal_stale;
+static int pal_slot, pal_stale;
+static int pal_a, pal_ax, pal_ay, pal_b, pal_bx, pal_by;   /* the two lines' CLUTs (hw_clut_load) */
 /* texel cache old copies (see hw_tc_save): 32 x 64 native words, x scale */
 static ID3D11Texture2D *tc_tex;
 static ID3D11ShaderResourceView *tc_srv;
@@ -846,24 +847,37 @@ static int overlaps_dirty(int x1, int y1, int x2, int y2) {
     return dirty && x1 <= dx2 && x2 >= dx1 && y1 <= dy2 && y2 >= dy1;
 }
 
-/* CLUT cache (gpu.c clut_use): a load copies the palette row, as VRAM holds
- * it after everything drawn so far, from the texture copy into the next row
- * of pal_tex, on the graphics card (no readback). Primitives carry that row's
+/* CLUT cache (gpu.c clut_use): a load copies the palette, as VRAM holds it
+ * after everything drawn so far, from the texture copy into the next row of
+ * pal_tex, on the graphics card (no readback). Primitives carry that row's
  * index, so later writes to the CLUT row in VRAM do not change their colours
- * until the next load, as on the console. Copies are queued in order with
- * the draws; before a row is reused the batch that may still read it is
- * drawn. */
-static void pal_snapshot(void) {
-    int x2 = pal_x + pal_n - 1;
-    if (overlaps_dirty(pal_x, pal_y, x2 > 1023 ? 1023 : x2, pal_y) || (x2 > 1023 && overlaps_dirty(0, pal_y, x2 - 1024, pal_y)))
+ * until the next load, as on the console. The cache has two lines, entries
+ * 0-15 and 16-255; a load of line 1 alone takes line 2 from the row before.
+ * Copies are queued in order with the draws; before a row is reused the
+ * batch that may still read it is drawn. */
+static void pal_copy(int x, int y, int i0, int n) {   /* entries i0..i0+n-1 of the CLUT at (x, y) */
+    int xa = (x + i0) & 1023, x2 = xa + n - 1;
+    if (overlaps_dirty(xa, y, x2 > 1023 ? 1023 : x2, y) || (x2 > 1023 && overlaps_dirty(0, y, x2 - 1024, y)))
         sync_textures();
-    if (++pal_slot >= PAL_SLOTS) { pal_slot = 0; flush(); }
-    for (int i = 0; i < pal_n;) {   /* entries wrap at the right edge of VRAM */
-        int x = (pal_x + i) & 1023, w = pal_n - i < 1024 - x ? pal_n - i : 1024 - x;
-        D3D11_BOX b = { (UINT)(x * S), (UINT)(pal_y * S), 0, (UINT)((x + w) * S), (UINT)(pal_y * S + 1), 1 };
+    for (int i = i0; i < i0 + n;) {   /* entries wrap at the right edge of VRAM */
+        int sx = (x + i) & 1023, w = i0 + n - i < 1024 - sx ? i0 + n - i : 1024 - sx;
+        D3D11_BOX b = { (UINT)(sx * S), (UINT)(y * S), 0, (UINT)((sx + w) * S), (UINT)(y * S + 1), 1 };
         ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)pal_tex, 0, (UINT)(i * S), (UINT)pal_slot, 0,
                                                   (ID3D11Resource *)vram_tex, 0, &b);
         i += w;
+    }
+}
+
+/* a new row: line 1 from VRAM; line 2 from VRAM (full) or the row before */
+static void pal_snapshot(int full) {
+    int prev = pal_slot;
+    if (++pal_slot >= PAL_SLOTS) { pal_slot = 0; flush(); }
+    if (pal_a) pal_copy(pal_ax, pal_ay, 0, 16);
+    if (pal_b && full) pal_copy(pal_bx, pal_by, 16, 240);
+    else if (pal_b) {
+        D3D11_BOX b = { (UINT)(16 * S), (UINT)prev, 0, (UINT)(256 * S), (UINT)prev + 1, 1 };
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)pal_tex, 0, (UINT)(16 * S), (UINT)pal_slot, 0,
+                                                  (ID3D11Resource *)pal_tex, 0, &b);
     }
     pal_stale = 0;
 }
@@ -871,8 +885,9 @@ static void pal_snapshot(void) {
 void hw_clut_load(int x, int y, int n) {
     ENSURE_DEVICE();
     if (!g_gpu_hw) return;
-    pal_x = x & 1023; pal_y = y & 511; pal_n = n;
-    pal_snapshot();
+    pal_a = 1; pal_ax = x & 1023; pal_ay = y & 511;
+    if (n == 256) { pal_b = 1; pal_bx = pal_ax; pal_by = pal_ay; }
+    pal_snapshot(n == 256 || pal_stale);   /* a lost row before: line 2 from VRAM again */
 }
 
 /* Texel cache (gpu.c "texel cache"): before a write, the cache lines it
@@ -956,7 +971,7 @@ void hw_tris(const HwVert *v, int n, const HwPrim *p) {
         if (overlaps_dirty(p->tpx, p->tpy, p->tpx + w - 1, p->tpy + 255)) sync_textures();
         /* the palette copies were lost with the textures (new scale or device):
          * take the cached CLUT again from current VRAM */
-        if (p->depth < 2 && pal_stale && pal_n) pal_snapshot();
+        if (p->depth < 2 && pal_stale && pal_a) pal_snapshot(1);
     }
     uint32_t slot = (uint32_t)pal_slot << 7;
     float mnx = v[0].x, mxx = v[0].x, mny = v[0].y, mxy = v[0].y;

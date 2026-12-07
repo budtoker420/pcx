@@ -99,8 +99,9 @@ static void gpu_account(void) {
  * gives the two textured figures. ps1-tests gpu/benchmark (100 flat
  * triangles of random size, one console screenshot) reads 10.52 ms on the
  * console and 10.32 ms here. Shading and dithering add nothing: no
- * measurement shows a cost. Setup and per-row costs are small and only
- * roughly known.
+ * measurement shows a cost. A CLUT load costs 1 CPU clock per entry, as
+ * no$psx "GPU Rendering Timings" gives (see clut_use). Setup and per-row
+ * costs are small and only roughly known.
  *
  * Earlier versions estimated a primitive's cache lines instead: each
  * pixel row was charged every line it crosses, and nothing was kept between
@@ -274,38 +275,58 @@ static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smod
     *p = c | (st->mask_set ? 0x8000 : 0);
 }
 
-/* CLUT cache. psx-spx "GPU Texture Caching": "There is also a CLUT cache
- * that is preserved between GPU drawing commands. The CLUT cache is
- * invalidated when different CLUT index values are used or when GP0(01h) is
- * issued"; GP1(01h) "Resets the command buffer and CLUT cache". ps1-tests
- * gpu/clut-cache (recorded on a console) shows the rest of the rule:
- *  - a 4-bit draw loads 16 entries, an 8-bit draw 256; a 15-bit draw loads
- *    nothing and leaves the cache as it is;
- *  - the palette is reloaded only when the CLUT position differs or the
- *    cache holds fewer entries than the draw needs (4-bit after 8-bit keeps
- *    the cache, 8-bit after 4-bit reloads it);
- *  - a VRAM write to the CLUT row (a fill, a primitive drawn over it, even
- *    the primitive using it) does not reach the cache until it is reloaded;
- *  - E1h writes change nothing by themselves: the depth of the draw counts.
- * The test does not show CPU-to-VRAM uploads; psx-spx names no other
- * invalidation, so they do not reach the cache either. Entries wrap at the right edge of VRAM. Both renderers take their palette
- * from here: the software renderer reads cc_pal, the hardware renderer keeps
- * a copy on the graphics card made by hw_clut_load() at the same moment.
- * The 2 KB texel cache is modelled separately (see "texel cache" below). */
+/* CLUT cache. no$psx "GPU Texture Caching" (problemkaputt.de edition of
+ * psx-spx): 256 entries in two lines, "One line with 16 halfwords (shared
+ * for 4bpp/8bpp color 00h..0Fh)" and "One line with 240 halfwords (solely
+ * used for 8bpp color 10h..FFh)". Each line remembers the CLUT it was loaded
+ * from: "Both 4bpp and 8bpp mode will update color 00h..0Fh when color
+ * 00h..0Fh had used different CLUT. 8bpp mode will update color 00h..FFh
+ * when color 10h..FFh had used different CLUT (that case is always updating
+ * ALL colors, even if color 00h..0Fh were already loaded from the desired
+ * CLUT)". So:
+ *  - 4-bit draw: line 1 reloads (16 entries) if it holds another CLUT;
+ *  - 8-bit draw: if line 2 holds another CLUT, all 256 entries reload and
+ *    both lines take this CLUT; else line 1 alone reloads if it holds
+ *    another CLUT (a 4-bit draw in between), and line 2 keeps its entries;
+ *  - 15-bit draws load nothing and leave both lines as they are.
+ * A load happens even for a primitive outside the drawing area. Both lines
+ * are emptied by GP0(01h) (psx-spx "Clear Cache"), GP1(01h) ("Resets the
+ * command buffer and CLUT cache") and GP1(00h); the VRAM copy commands and
+ * fills do not touch it, and nothing else is named, so CPU uploads do not
+ * either. ps1-tests gpu/clut-cache (recorded on a console) agrees: a fill or
+ * a primitive drawn over the CLUT row (even the one using it) does not reach
+ * the cache until it reloads, a 4-bit draw after an 8-bit one at the same
+ * CLUT keeps it, an 8-bit draw after a 4-bit one reloads (its line 2 held
+ * another CLUT), and E1h writes change nothing by themselves. Entries wrap
+ * at the right edge of VRAM. Each load costs 1 CPU clock per entry (no$psx
+ * "GPU Rendering Timings", "CLUT Cache misses take 1.00 clks per halfword").
+ * Both renderers take their palette from here: the software renderer reads
+ * cc_pal, the hardware renderer keeps a copy on the graphics card made by
+ * hw_clut_load() at the same moment. The 2 KB texel cache is modelled
+ * separately (see "texel cache" below). */
+#define T_CLUT_ENTRY ((11 * TQ + 3) / 7)   /* 1 CPU clock in GPU clocks * TQ */
 static uint16_t cc_pal[256];
-static int cc_n, cc_x, cc_y, cc_hw;   /* entries held (0 = empty), position, loaded by the hw renderer */
+static int cc_a, cc_ax, cc_ay;        /* line 1 (entries 0-15): loaded, from CLUT (x, y) */
+static int cc_b, cc_bx, cc_by;        /* line 2 (entries 16-255) */
+static int cc_hw;                     /* the renderer that loaded them */
 static int cc_ref = -1;               /* cc_pal's index in pal_pool (hires replay), -1 if not there */
 
 static const uint16_t *clut_use(int depth, int clut_x, int clut_y) {
-    int n = depth == 0 ? 16 : depth == 1 ? 256 : 0;
-    if (!n || (cc_n >= n && cc_x == clut_x && cc_y == clut_y && cc_hw == g_gpu_hw)) return cc_pal;
-    cc_n = n; cc_x = clut_x; cc_y = clut_y; cc_hw = g_gpu_hw; cc_ref = -1;
+    if (depth > 1) return cc_pal;
+    if (cc_hw != g_gpu_hw) { cc_a = cc_b = 0; cc_hw = g_gpu_hw; }
+    int n = depth == 1 && !(cc_b && cc_bx == clut_x && cc_by == clut_y) ? 256
+          : !(cc_a && cc_ax == clut_x && cc_ay == clut_y) ? 16 : 0;
+    if (!n) return cc_pal;
+    cc_a = 1; cc_ax = clut_x; cc_ay = clut_y;
+    if (n == 256) { cc_b = 1; cc_bx = clut_x; cc_by = clut_y; }
+    cc_ref = -1;
+    if (g_timing_gpu) tm_cost += (uint64_t)n * T_CLUT_ENTRY;
     if (g_gpu_hw) hw_clut_load(clut_x, clut_y, n);   /* g_vram is not current there */
     else for (int i = 0; i < n; i++) cc_pal[i] = VRAM(clut_x + i, clut_y);
     return cc_pal;
 }
 
-static void clut_invalidate(void) { cc_n = 0; }
+static void clut_invalidate(void) { cc_a = cc_b = 0; }
 
 /* The texel cache's old copies (see "texel cache"): 4-bit lines at
  * (X & 15, Y & 63), 8/15-bit lines at (X & 31, Y & 31). */

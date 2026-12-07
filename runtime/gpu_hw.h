@@ -53,8 +53,9 @@ int  hw_start(int scale);                     /* uploads g_vram; 1 on success */
 void hw_set_scale(int scale);
 int  hw_scale(void);
 void hw_tris(const HwVert *v, int n, const HwPrim *p);   /* n = 3 * triangles */
-/* gpu.c's CLUT cache loads n (16 or 256) entries from (x, y): the following
- * 4/8-bit primitives draw with a copy of them taken now, until the next load */
+/* gpu.c's CLUT cache loads n entries from (x, y): 256 (both lines) or 16
+ * (line 1, entries 0-15; line 2 keeps its entries). The following 4/8-bit
+ * primitives draw with a copy of the cache taken now, until the next load */
 void hw_clut_load(int x, int y, int n);
 /* gpu.c's texel cache keeps old copies of n lines (first words xs[i], ys[i];
  * four: 4-bit line layout): hw_tc_save copies them from VRAM as drawn so far;
