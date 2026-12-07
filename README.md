@@ -190,6 +190,9 @@ Games run without one. Profiles are not kept in git: write your own in
   tools\ps2tests.py <ps2autotests folder> <scratch folder>` runs the
   ps2autotests programs (ISC, not included) and compares them with their
   recorded real-console output; see [docs/ps2-hardware.md](docs/ps2-hardware.md).
+  	ools\ps2test\ holds small homebrew test programs (a Gouraud triangle by DMA and by the GIF
+  FIFO, a GS-register printout) and uild.ps1 to build them with the open-source ps2dev
+  toolchain; the ELFs are not committed.
 - `python -I tools\ps1tests.py <suite folder> <scratch folder> [--cd <disc>]`
   runs the ps1-tests suite (MIT, not included) and compares it with the
   suite's real-hardware results; see [docs/hardware-tests.md](docs/hardware-tests.md).

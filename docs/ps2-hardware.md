@@ -96,6 +96,20 @@ not included in this repository).
 | VU memories (0x11000000), GS registers (0x12000000), IOP RAM window, BIOS ROM window | partial | plain storage, zeros or log-once; no function |
 | RAM above 32 MB, mirrors | missing | |
 
+## GIF and GS (R3: runtime/ps2/gif.c, gs_priv.c, pcrtc.c)
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| GIFtag: NLOOP, EOP, PRE/PRIM (PACKED only), FLG, NREG (0 = 16), NLOOP = 0 | implemented | Q is 1.0 after a tag |
+| PACKED: PRIM, RGBAQ (Q from the last ST), ST+Q, UV, XYZF2/XYZ2 with ADC (bit 111 selects XYZF3/XYZ3), FOG, A+D, NOP, TEX0/CLAMP (low 64 bits) | implemented | XYZF3/XYZ3 descriptors (0xC, 0xD) are read in the same packed layout, always no-kick (not documented) |
+| REGLIST, IMAGE (to HWREG, two words per quadword) | implemented | an odd REGLIST count drops the last doubleword |
+| PATH3: DMA channel 2 and the GIF FIFO (0x10006000) into a queue; M3R mask, VIF1 mask hook (`gif_set_vif_path3_mask`), IMT | implemented | a mask only acts between packets (and in IMAGE data with IMT); this is an approximation |
+| GIF_CTRL (reset, temporary stop), GIF_MODE, GIF_STAT (masks, IMT, stop, PATH3 queued, output busy / active path, direction, FIFO count), GIF_TAG0-3, GIF_CNT | implemented | GIF_P3CNT/P3TAG read 0 (PATH3 is never interrupted mid-packet) |
+| PATH1/PATH2 (VIF), GIF_STAT queued bits for them | missing | R4 |
+| Privileged registers: PMODE, SMODE1/2, SRFSH, SYNCH1/2, SYNCV, DISPFB1/2, DISPLAY1/2, EXTBUF/EXTDATA/EXTWRITE, BGCOLOR, SIGLBLID, BUSDIR | implemented | read back what was written; only the PCRTC uses the display ones |
+| CSR: SIGNAL/FINISH/VSINT flags (write 1 to clear), FIELD, FIFO (empty), revision 0x1B / ID 0x55, RESET; IMR (bits 8-14, 0x7F00 at reset) | implemented | revision/ID values are from memory of public emulator notes and not verified; HSINT, EDWINT, NFIELD never set |
+| SIGNAL (SIGID under IDMSK, sets CSR.SIGNAL; a second SIGNAL stalls the GIF until CSR.SIGNAL is cleared), FINISH, LABEL (LBLID under IDMSK) | implemented | checked against the recorded gs/signal and gs/label results |
+| PCRTC: two circuits from DISPFB/DISPLAY through the drawing side's `gs_read_pixel`, merge per PMODE (ALP, SLBG, MMOD; Cs*A/128 with A capped at 128) and BGCOLOR, interlace weave (field read) or line repeat (frame read) | implemented | picture size is (DW+1)/(MAGH+1) by (DH+1)/(MAGV+1), 4:3; no analogue scaling, no AMOD/EXT inputs |
 ## HLE kernel (no BIOS)
 
 | Feature | Status | Notes |
@@ -107,7 +121,9 @@ not included in this repository).
 | INTC handlers: AddIntcHandler(2), RemoveIntcHandler, EnableIntc, DisableIntc | implemented | ordering (front, back, relative) and "a negative result ends the chain" per the tests; only VBLANK (causes 2, 3) ever fires |
 | DMAC handlers: AddDmacHandler, RemoveDmacHandler, EnableDmac/DisableDmac (and the i-forms) | implemented | ordering and the negative-result rule per the tests; the status bit is cleared after the handlers run |
 | Alarms, SBUS handlers, VTLB/V-common handlers | missing | accepted and ignored (logged once) |
-| GsGetIMR/GsPutIMR, SetVSyncFlag, SetSyscall | stubs | |
+| SetGsCrt, GsGetIMR/GsPutIMR | implemented | SetGsCrt sets SMODE2 (interlace, frame read), PMODE.CRTMD and the video mode; GsPutIMR returns the old IMR |
+| SetVSyncFlag, SetSyscall | stubs | |
+| GS interrupt (INTC cause 0) | implemented | raised when a CSR flag is set and unmasked in IMR; its handlers run at the next VBLANK edge, not instantly |
 | Console: syscall 0x75 (string), SIO TX register, and printf through the SIF FILEIO stand-in | implemented | to `--tty` and the log |
 | Exit | implemented | ends the run |
 | Everything else | missing | each unimplemented syscall is logged once with its number and returns 0 |

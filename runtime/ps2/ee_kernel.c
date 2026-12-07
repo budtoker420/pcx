@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ee.h"
+#include "ps2_hw.h"
+#include "gs_priv.h"
 
 #define MAX_THREADS 256
 #define MAX_SEMAS 256
@@ -271,6 +273,7 @@ int ee_syscall(void) {
     LOGN(2, "ee: syscall %#x (%X %X %X) in thread %d, ra %08X", n, a0, a1, a2, g_cur, (uint32_t)g_ee.r[31].d[0]);
 
     switch (n) {
+    case 0x02: gs_set_crt((int)(a0 & 1), (int)a1, (int)(a2 & 1)); ret(0); return 1;   /* SetGsCrt(interlaced, mode, frame) */
     case 0x04: LOG("ee: Exit(%d)", (int)a0); ee_kernel_exit((int)a0); return 1;
     case 0x3C: {   /* SetupThread(gp, stack, stack_size, args, root) */
         g_main_gp = a0;
@@ -507,8 +510,8 @@ int ee_syscall(void) {
         ret((int)a0);
         return 1;
     }
-    case 0x70: ret(0); return 1;   /* GsGetIMR */
-    case 0x71: ret(0); return 1;   /* GsPutIMR */
+    case 0x70: ret((uint32_t)gs_priv_rd(0x12001010u)); return 1;   /* GsGetIMR */
+    case 0x71: { uint32_t old = (uint32_t)gs_priv_rd(0x12001010u); gs_priv_wr(0x12001010u, a0); ret(old); return 1; }   /* GsPutIMR */
     case 0x73: ret(0); return 1;   /* SetVSyncFlag */
     case 0x74: ret(0); return 1;   /* SetSyscall */
     case 0x75: {   /* console output of a string (a0 = pointer) */

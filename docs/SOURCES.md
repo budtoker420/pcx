@@ -120,6 +120,16 @@ tables published in psx-spx; they are not code:
   interleave skipping on the memory side (and the 8-bit SQWC fields), TADR
   after an END tag, CPCOND values and DMAC handler dispatch. The ps2sdk
   headers gave the DMAC syscall numbers.
+- **GIF, GS privileged registers, PCRTC** (runtime/ps2/gif.c, gs_priv.c,
+  pcrtc.c): ps2tek's GIF section (register map, GIFtag, the PACKED, REGLIST and
+  IMAGE formats, PATH3 masking) and its register list and SetGsCrt/GsPutIMR
+  notes; the ps2sdk headers (`gif_registers.h`, `gs_privileged.h`,
+  `gs_registers.h`, AFL 2.0) for register numbers and bit layouts, and the
+  PCRTC merge formula and PMODE/SMODE2 field meanings as published with the
+  ps2sdk. The ps2autotests gs/signal and gs/label results settled the SIGNAL and
+  LABEL behaviour. The CSR revision and ID values are not from a verified source.
+  The test programs in `tools/ps2test/` are original code (MIT), built with
+  the ps2dev toolchain (ps2sdk, AFL 2.0); the built ELFs are not committed.
 - No Sony BIOS, SDK, documentation or leaked material, and no code from
   PCSX2 or any other emulator, was used.
 
