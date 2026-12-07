@@ -11,7 +11,9 @@ console) and vram.png (VRAM after the test). Each test runs headless in
 <scratch folder>\\<area>\\<test>\\ (a copy of pcx.exe goes there, so no logs
 land next to the build) with --tty and, if there is a vram.png, one --shot
 at the last frame. The CD-ROM tests read a disc: give one of your own with
---cd (it is only read). The test programs only ever run inside PCX.
+--cd (it is only read); cdrom/disc-swap opens and closes the lid on it
+(PSX_SWAP_TEST, same drive as the scratch folder). The test programs only
+ever run inside PCX.
 
 Results: text tests count matching lines (and "pass -"/"fail -" lines);
 VRAM tests count pixels that differ at 5 bits per channel."""
@@ -19,6 +21,7 @@ import argparse, os, shutil, struct, subprocess, sys, zlib
 
 FRAMES = {"timers": 3000, "timer-dump": 3000, "dma/chopping": 1500, "cpu/access-time": 1500, "gte-fuzz": 20000}
 INPUT = {"gte-fuzz": "60:start+1"}   # Start: fuzz the valid commands (reference: gte_valid_*.log)
+SWAP = {"cdrom/disc-swap": 60}       # open the lid at this frame (PSX_SWAP_TEST); it closes 60 frames later
 
 
 def read_png(path):
@@ -110,8 +113,24 @@ def main():
         tty = os.path.join(out, "tty.txt")
         cmd = [os.path.join(out, "pcx.exe"), os.path.abspath(t), "--fast", "--frames", str(frames),
                "--renderer", a.renderer, "--tty", tty] + (["--shot", str(frames)] if png else [])             + (["--input", INPUT[name]] if name in INPUT else [])             + (["--cd", os.path.abspath(a.cd)] if a.cd and name.startswith("cdrom/") else [])
+        env = None
+        if name in SWAP and a.cd and os.path.splitdrive(os.path.abspath(a.cd))[0].lower() == os.path.splitdrive(os.path.abspath(out))[0].lower():
+            # The lid is opened and closed with the same disc: a copy of the cue
+            # sheet in the scratch folder whose FILE lines point back at the
+            # image, so the swap sees it as another disc.
+            src = os.path.abspath(a.cd)
+            cue = os.path.join(out, "disc2.cue")
+            with open(src, errors="replace") as f, open(cue, "w") as o:
+                for line in f:
+                    q = line.split('"')
+                    if line.lstrip().upper().startswith("FILE") and len(q) >= 3:
+                        q[1] = os.path.relpath(os.path.join(os.path.dirname(src), q[1]), out)
+                        line = '"'.join(q)
+                    o.write(line)
+            cmd += ["--disc2", cue]
+            env = dict(os.environ, PSX_SWAP_TEST=str(SWAP[name]))
         try:
-            code = subprocess.run(cmd, cwd=out, timeout=300, capture_output=True).returncode
+            code = subprocess.run(cmd, cwd=out, timeout=300, capture_output=True, env=env).returncode
         except subprocess.TimeoutExpired:
             code = "timeout"
         notes = []

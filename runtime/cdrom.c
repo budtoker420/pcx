@@ -20,8 +20,15 @@
 #define T_STOP_2X     0x18A6076
 #define T_STOP_IDLE   0x1D7B     /* already stopped */
 /* Init's second response depends on spin-up and seek time, which are not
- * documented; the ps1-tests console averages about 400000 cycles. */
-#define T_INIT_DONE   400000
+ * documented. Fitted to the ps1-tests cdrom/timing console log: 100 Inits
+ * in a row at the start of the disc complete after 476300 cycles on average
+ * (138448..600632). */
+#define T_INIT_DONE   476300
+/* Spin-up: stat bit 1 reads 0 while the motor spins up (psx-spx "Status
+ * code"), after the lid is closed or when a command needs the motor after
+ * Stop. The time is not documented (psx-spx: spin-up can push a second
+ * response past a second); half a second is an estimate, not a fit. */
+#define T_SPINUP      (CPU_HZ / 2)
 
 /* Seek times are not documented (psx-spx: the drive splits a seek into
  * coarse and fine steps and some take over a second). The model:
@@ -48,6 +55,13 @@
 #define PARK_SEEKP_1X (-5)
 #define PARK_SEEKP_2X (-1)
 #define PARK_INIT     (-8)
+/* While the drive holds its position after a Pause or an Init, it keeps
+ * decoding headers around that position, and GetlocL reports one a few
+ * sectors back: the ps1-tests console shows 40:00:13 after reading
+ * 40:00:16 and pausing, and 00:01:72 after an Init (which goes to 00:02:00).
+ * Fitted to those two results; the first GetlocL after power-on still fails
+ * (no header has been read yet). */
+#define HOLD_HDR      (-3)
 
 static FILE *disc;
 static uint32_t disc_sectors;
@@ -69,7 +83,34 @@ static uint8_t resp[16]; static int nresp, resp_pos;
 static uint8_t stat = 0x02;    /* motor on */
 static uint8_t mode;
 static int busy;
-static uint8_t pending_cmd;
+static uint8_t pending_cmd;        /* last command written (logging) */
+/* A command's first response comes after first_response_delay; some
+ * commands send a second one later. Both can be pending at once: a Getstat
+ * sent while a SeekL is running does not cancel the SeekL's INT2. */
+static int ack_pending, done_pending;
+static uint8_t ack_cmd, done_cmd;
+static uint64_t ack_at, done_at;
+
+/* Spindle motor: stat bit 1, changed after a delay (spin-up / spin-down) */
+static int motor_change;           /* +1 spinning up, -1 spinning down, 0 settled */
+static uint64_t motor_at;
+static void motor_update(void) {
+    if (motor_change && g_cpu.cyc >= motor_at) {
+        if (motor_change > 0) stat |= 0x02; else stat &= ~0x02;
+        motor_change = 0;
+    }
+}
+/* A command that needs the disc turning (Read, Seek, Play, Init, MotorOn)
+ * starts the motor (psx-spx: "almost any command will restart it").
+ * Returns the cycles until it is up to speed. */
+static uint64_t spin_up(void) {
+    motor_update();
+    if (stat & 0x02) { motor_change = 0; return 0; }   /* on (a pending spin-down is cancelled) */
+    if (motor_change > 0) return motor_at - g_cpu.cyc;
+    motor_change = 1; motor_at = g_cpu.cyc + T_SPINUP;
+    return T_SPINUP;
+}
+static void spin_down(uint64_t delay) { motor_change = -1; motor_at = g_cpu.cyc + delay; }
 
 static uint32_t seek_target, cur_lba;
 static uint32_t last_lba;          /* most recently received sector (Read resumes here after Pause) */
@@ -83,6 +124,7 @@ static int reading, playing_xa;
 static int playing, play_dir, play_track;   /* CD-DA playback (see play_event) */
 static void q_for_lba(uint32_t lba, uint8_t *q);
 static uint8_t filter_file, filter_chan;
+static int session_bad;            /* SetSession to a session the disc does not have */
 static int muted;
 
 static uint8_t sector[2352];       /* last read sector */
@@ -584,11 +626,11 @@ static void play_event(uint64_t when) {
 static void start_play(uint32_t lba, int dir) {
     reading = 0; have_last = 0;
     sched_cancel(EV_CDREAD);
-    uint64_t seek = seek_time(cur_lba, lba);
+    uint64_t seek = spin_up() + seek_time(cur_lba, lba);
     cur_lba = lba; park_ofs = 0;
     play_track = track_of(lba);
     playing = 1; play_dir = dir;
-    stat = (stat & ~0xE4) | 0x40 | 0x02;             /* seeking (only the seek bit), motor on */
+    stat = (stat & ~0xE4) | 0x40;                    /* seeking (only the seek bit) */
     sched_set(EV_CDREAD, g_cpu.cyc + seek + sector_period(), play_event);
     LOGN(2, "CD play from sector %u (track %d)", lba, play_track);
 }
@@ -610,11 +652,48 @@ void cdrom_debug_frame(int frame) {
 
 /* ------------------------------------------------------------ commands */
 static void cmd_event(uint64_t when);
-static int cmd_stage;
 
+/* EV_CDROM fires at the earlier of the pending first and second responses */
+static void cmd_schedule(void) {
+    if (ack_pending && (!done_pending || ack_at <= done_at)) sched_set(EV_CDROM, ack_at, cmd_event);
+    else if (done_pending) sched_set(EV_CDROM, done_at, cmd_event);
+    else sched_cancel(EV_CDROM);
+}
+
+/* The command being executed (ack_cmd) sends its second response later */
 static void second_response_later(uint64_t delay) {
-    cmd_stage = 2;
-    sched_set(EV_CDROM, g_cpu.cyc + delay, cmd_event);
+    done_pending = 1; done_cmd = ack_cmd; done_at = g_cpu.cyc + delay;
+    cmd_schedule();
+}
+
+/* Commands that start, stop or redirect the drive (or send a second
+ * response of their own) replace a pending second response; the others
+ * (Getstat, Setloc, Setmode, Getparam, GetlocL/P, GetTN/TD, ...) leave it
+ * running. A pending Stop's second response is dropped by any command
+ * (psx-spx "BUSYSTS flag"). */
+static int replaces_second_response(uint8_t c) {
+    switch (c) {
+    case 0x03: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0A: case 0x12:
+    case 0x15: case 0x16: case 0x1A: case 0x1B: case 0x1C: case 0x1E: return 1;
+    }
+    return done_cmd == 0x08;
+}
+
+/* Header GetlocL reports: the sector's own header, or for sectors outside
+ * the image (the track 1 pregap) a Mode 2 header with their position. */
+static void header_at(uint32_t lba) {
+    uint8_t s[2352];
+    if (lba < 0x80000000u && tracks[track_of(lba)].audio) return;
+    if (cdrom_read_raw_sector(lba, s)) {
+        memcpy(last_header, s + 12, 4);
+        memcpy(last_header + 4, s + 16, 4);
+    } else {
+        uint32_t ab = lba + 150;
+        memset(last_header, 0, sizeof last_header);
+        last_header[0] = i2bcd(ab / 4500); last_header[1] = i2bcd((ab / 75) % 60); last_header[2] = i2bcd(ab % 75);
+        last_header[3] = 2;
+    }
+    header_valid = 1;
 }
 
 static int is_sbi(uint32_t lba) {
@@ -675,12 +754,16 @@ static int disc_readable(void) { return !shell_open && ndfiles > 0; }
 static void exec_command(uint8_t c) {
     uint8_t b[16];
     int want = param_count(c);
+    motor_update();
+    /* a new Init while one is running is dropped without any response (psx-spx) */
+    if (c == 0x0A && done_pending && done_cmd == 0x0A) { LOGN(2, "CD Init while Init runs: dropped"); return; }
     if ((want >= 0 && nparams != want) || (want == -2 && nparams > 1) || (want == -3 && nparams < 1)) {
         LOGN(2, "CD cmd %02X: %d parameters, error 20h", c, nparams);
         resp_err(0x20);
         return;
     }
     if (!disc_readable() && needs_disc(c)) { resp_err(0x80); return; }
+    if (done_pending && replaces_second_response(c)) done_pending = 0;
     switch (c) {
     case 0x01:                                                          /* Getstat (Nop) */
         resp1(3, stat);
@@ -700,46 +783,60 @@ static void exec_command(uint8_t c) {
         break;
     case 0x06: case 0x1B:                                               /* ReadN/ReadS */
         resp1(3, stat);
-        /* during the seek only the seek bit is set; read_event sets the
-         * read bit when the first sector arrives */
-        stat = (stat & ~0xE4) | 0x40 | 0x02;
         {
             /* a new target, or a resume after Pause (the drive finds the
              * last sector again), is a seek; a Read while reading, or right
              * after SeekL/SeekP to the same place, starts at once */
             int resume = !seek_pending && !reading && have_last;
+            uint64_t motor = spin_up();
             uint32_t from = cur_lba, to = seek_pending ? seek_target : resume ? last_lba : cur_lba;
             if (seek_out_of_disc(to)) to = disc_sectors;
             if (resume) cur_lba = last_lba;                 /* last sector once more */
-            uint64_t seek = (seek_pending || resume) ? seek_time(from, to) : 20000;
-            start_reading(seek + sector_period());
+            uint64_t seek = (seek_pending || resume || motor) ? seek_time(from, to) : 20000;
+            /* during the seek only the seek bit is set; read_event sets the
+             * read bit when the first sector arrives */
+            stat = (stat & ~0xE4) | 0x40;
+            start_reading(motor + seek + sector_period());
         }
         break;
-    case 0x07: resp1(3, stat); stat |= 0x02; second_response_later(50000); break; /* MotorOn */
-    case 0x08: {                                                        /* Stop */
-        int spinning = stat & 0x02;
-        have_last = 0; reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+    case 0x07:                                                          /* MotorOn */
+        /* works only with the motor off, else INT5(stat,20h) (psx-spx) */
+        if ((stat & 0x02) || motor_change > 0) { resp_err(0x20); break; }
         resp1(3, stat);
-        stat &= ~0xE2;
-        second_response_later(!spinning ? T_STOP_IDLE : (mode & 0x80) ? T_STOP_2X : T_STOP_1X);
+        second_response_later(spin_up());
+        break;
+    case 0x08: {                                                        /* Stop */
+        int spinning = (stat & 0x02) || motor_change > 0;
+        have_last = 0; reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        stat &= ~0xE0;                           /* the first response already shows reading off */
+        resp1(3, stat);
+        /* the motor bit clears with the second response (psx-spx) */
+        uint64_t t = !spinning ? T_STOP_IDLE : (mode & 0x80) ? T_STOP_2X : T_STOP_1X;
+        if (spinning) spin_down(t); else motor_change = 0;
+        second_response_later(t);
         break;
     }
     case 0x09: {                                                        /* Pause */
         int active = reading || playing;
         resp1(3, stat);
+        if (reading && have_last) header_at(last_lba + HOLD_HDR);     /* see HOLD_HDR */
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         stat &= ~0xE0;
         second_response_later(!active ? T_PAUSE_IDLE : (mode & 0x80) ? T_PAUSE_2X : T_PAUSE_1X);
         break;
     }
-    case 0x0A:                                                          /* Init */
+    case 0x0A: {                                                        /* Init */
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
-        mode = 0x00; size_mode = 0; stat = shell_open ? 0x10 : (uint8_t)(0x02 | (stat & 0x10));
+        /* mode 20h (psx-spx), motor on, abort all commands */
+        mode = 0x20; size_mode = 0x20; stat = shell_open ? 0x10 : (uint8_t)(stat & 0x12);
         /* the head goes back to the start of the disc */
-        second_response_later(T_INIT_DONE + travel_time(cur_lba, 0));
+        uint64_t motor = shell_open ? 0 : spin_up();
+        second_response_later(motor + T_INIT_DONE + travel_time(cur_lba, 0));
         cur_lba = 0; have_last = 0; park_ofs = PARK_INIT;
+        if (header_valid) header_at((uint32_t)HOLD_HDR);              /* see HOLD_HDR */
         break;
+    }
     case 0x0B: muted = 1; LOGN(2, "CD mute"); resp1(3, stat); break;
     case 0x0C: muted = 0; resp1(3, stat); break;
     case 0x0D: filter_file = params[0]; filter_chan = params[1]; resp1(3, stat); break;
@@ -769,11 +866,20 @@ static void exec_command(uint8_t c) {
         push_resp(3, b, 8);
         break;
     }
-    case 0x12: resp1(3, stat); second_response_later(30000); break;   /* SetSession */
+    case 0x12:                                                          /* SetSession */
+        /* session 0: INT5(stat,10h); the disc has one session, so 2 and
+         * up fail after INT3 with two INT5(06h,40h) (psx-spx) */
+        if (params[0] == 0) { resp_err(0x10); break; }
+        if (reading || playing) { resp_err(0x80); break; }
+        resp1(3, stat);
+        stat = (stat & ~0xE0) | 0x40;
+        session_bad = params[0] > 1;
+        second_response_later(spin_up() + 30000);
+        break;
     case 0x13: b[0] = stat; b[1] = 0x01; b[2] = i2bcd(ntracks); push_resp(3, b, 3); break; /* GetTN */
     case 0x14: {                                                        /* GetTD */
         int n = bcd2i(params[0]);
-        if (n > ntracks) { resp_err(0x10); break; }
+        if (!bcd_ok(params[0]) || n > ntracks) { resp_err(0x10); break; }
         uint32_t t = (n == 0 ? disc_sectors : tracks[n].start) + 150;   /* 0 = lead-out */
         b[0] = stat; b[1] = i2bcd(t / 4500); b[2] = i2bcd((t / 75) % 60);
         push_resp(3, b, 3);
@@ -783,10 +889,11 @@ static void exec_command(uint8_t c) {
         resp1(3, stat);
         reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
         have_last = 0;
-        stat = (stat & ~0xE4) | 0x40 | 0x02;
         seek_failed = 0; park_ofs = 0;
         {
+            uint64_t motor = spin_up();
             uint64_t seek = seek_time(cur_lba, cur_lba);
+            stat = (stat & ~0xE4) | 0x40;
             if (seek_pending) {
                 seek_pending = 0;
                 if (seek_out_of_disc(seek_target)) {
@@ -795,7 +902,7 @@ static void exec_command(uint8_t c) {
                     LOGN(2, "CD seek to sector %u past the lead-out (%u), error 04h", seek_target, disc_sectors);
                 } else { seek = seek_time(cur_lba, seek_target); cur_lba = seek_target; }
             }
-            second_response_later(seek);
+            second_response_later(motor + seek);
         }
         break;
     case 0x19:                                                          /* Test */
@@ -804,7 +911,15 @@ static void exec_command(uint8_t c) {
         break;
     case 0x1A:                                                          /* GetID */
         if (shell_open) { b[0] = 0x11; b[1] = 0x80; push_resp(5, b, 2); break; }
+        if (motor_change > 0) { b[0] = 0x01; b[1] = 0x80; push_resp(5, b, 2); break; }   /* spin-up */
         resp1(3, stat); second_response_later(T_GETID);
+        break;
+    case 0x1C:                                                          /* Reset */
+        /* INT3(stat) with any number of parameters; aborts reading and
+         * playing; no second response (psx-spx) */
+        resp1(3, stat);
+        reading = 0; playing = 0; play_dir = 0; sched_cancel(EV_CDREAD);
+        stat &= ~0xE0;
         break;
     case 0x1E: resp1(3, stat); second_response_later(200000); break;   /* ReadTOC */
     case 0x03: {                                                        /* Play [track] */
@@ -817,6 +932,7 @@ static void exec_command(uint8_t c) {
         break;
     }
     case 0x04: case 0x05:                                               /* Forward / Backward */
+        if (!(stat & 0x02)) { resp_err(0x80); break; }                  /* disc spun down */
         resp1(3, stat);
         if (playing) play_dir = c == 0x04 ? 1 : -1;
         break;
@@ -827,75 +943,78 @@ static void exec_command(uint8_t c) {
     }
 }
 
-/* SeekL ends on the target's data header, which GetlocL then reports.
- * Sectors outside the image (the track 1 pregap) get a Mode 2 header with
- * their position. */
-static void seekl_header(void) {
-    uint8_t s[2352];
-    if (tracks[track_of(cur_lba)].audio && cur_lba < 0x80000000u) return;
-    if (cdrom_read_raw_sector(cur_lba, s)) {
-        memcpy(last_header, s + 12, 4);
-        memcpy(last_header + 4, s + 16, 4);
-    } else {
-        uint32_t ab = cur_lba + 150;
-        memset(last_header, 0, sizeof last_header);
-        last_header[0] = i2bcd(ab / 4500); last_header[1] = i2bcd((ab / 75) % 60); last_header[2] = i2bcd(ab % 75);
-        last_header[3] = 2;
-    }
-    header_valid = 1;
-}
-
 /* When the first response to a command arrives (see the timing table). */
 static uint64_t first_response_delay(uint8_t c) {
+    motor_update();
     if (c == 0x0A || c == 0x1E) return T_FIRST_INIT;
     return (stat & 0x02) ? T_FIRST : T_FIRST_STOP;
 }
 
-static void cmd_event(uint64_t when) {
-    if (cmd_stage == 1) {
-        busy = 0;
-        cmd_stage = 0;
-        exec_command(pending_cmd);
-        nparams = 0;
-        return;
-    }
-    if (cmd_stage == 2) {
-        cmd_stage = 0;
-        if (shell_open) return;                  /* the lid was opened: the command was aborted */
-        uint8_t b[8];
-        switch (pending_cmd) {
-        case 0x1A:
-            /* stat, flags (bit7 denied/audio, bit6 missing, bit4 audio), disc
-             * type, ATIP, "SCEx"; errors arrive as INT5 */
-            memset(b, 0, sizeof b);
-            if (!ndfiles) { b[0] = 0x08; b[1] = 0x40; push_resp(5, b, 8); }
-            else if (disc_audio) { b[0] = 0x0A; b[1] = 0x90; push_resp(5, b, 8); }
-            else if (!disc_region) { b[0] = 0x0A; b[1] = 0x80; b[2] = disc_type; push_resp(5, b, 8); }
-            else {
-                b[0] = 0x02; b[1] = 0x00; b[2] = disc_type; b[3] = 0x00;
-                b[4] = 'S'; b[5] = 'C'; b[6] = 'E'; b[7] = (uint8_t)disc_region;
-                push_resp(2, b, 8);
-            }
-            break;
-        case 0x15: case 0x16:
-            stat &= ~0x40;
-            if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
-            if (pending_cmd == 0x15) seekl_header();                        /* SeekL finds the data header */
-            park_ofs = pending_cmd == 0x15 ? ((mode & 0x80) ? PARK_SEEKL_2X : PARK_SEEKL_1X)
-                                           : ((mode & 0x80) ? PARK_SEEKP_2X : PARK_SEEKP_1X);
-            resp1(2, stat);
-            break;
-        default:
-            resp1(2, stat);
+static void second_response(uint8_t c) {
+    if (shell_open) return;                      /* the lid was opened: the command was aborted */
+    motor_update();
+    uint8_t b[8];
+    switch (c) {
+    case 0x1A:
+        /* stat, flags (bit7 denied/audio, bit6 missing, bit4 audio), disc
+         * type, ATIP, "SCEx"; errors arrive as INT5 */
+        memset(b, 0, sizeof b);
+        if (!ndfiles) { b[0] = 0x08; b[1] = 0x40; push_resp(5, b, 8); }
+        else if (disc_audio) { b[0] = 0x0A; b[1] = 0x90; push_resp(5, b, 8); }
+        else if (!disc_region) { b[0] = 0x0A; b[1] = 0x80; b[2] = disc_type; push_resp(5, b, 8); }
+        else {
+            b[0] = 0x02; b[1] = 0x00; b[2] = disc_type; b[3] = 0x00;
+            b[4] = 'S'; b[5] = 'C'; b[6] = 'E'; b[7] = (uint8_t)disc_region;
+            push_resp(2, b, 8);
+        }
+        break;
+    case 0x15: case 0x16:
+        stat &= ~0x40;
+        if (seek_failed) { seek_failed = 0; resp_seek_err(); break; }   /* INT5(stat+4, 04h) */
+        if (c == 0x15) header_at(cur_lba);                              /* SeekL finds the data header */
+        park_ofs = c == 0x15 ? ((mode & 0x80) ? PARK_SEEKL_2X : PARK_SEEKL_1X)
+                             : ((mode & 0x80) ? PARK_SEEKP_2X : PARK_SEEKP_1X);
+        resp1(2, stat);
+        break;
+    case 0x12:
+        stat &= ~0x40;
+        if (session_bad) {                       /* no such session: two INT5(06h,40h), motor stops */
+            session_bad = 0;
+            b[0] = 0x06; b[1] = 0x40;
+            push_resp(5, b, 2); push_resp(5, b, 2);
+            stat &= ~0x02; motor_change = 0;
             break;
         }
+        resp1(2, stat);
+        break;
+    default:
+        resp1(2, stat);
+        break;
     }
 }
 
+static void cmd_event(uint64_t when) {
+    if (ack_pending && when >= ack_at) {
+        ack_pending = 0;
+        busy = 0;
+        exec_command(ack_cmd);
+        nparams = 0;
+    }
+    if (done_pending && when >= done_at) {
+        done_pending = 0;
+        second_response(done_cmd);
+    }
+    cmd_schedule();
+}
+
 /* ------------------------------------------------------------ disc swap */
-/* Opening the lid stops the motor and aborts reading and playing; the drive
- * reports INT5 with error 08h whether or not a command was running, and stat
- * bit 4 stays set until a Getstat after the lid is closed again. */
+/* Opening the lid aborts reading and playing; the drive reports INT5 with
+ * error 08h whether or not a command was running, and stat bit 4 stays set
+ * until a Getstat after the lid is closed again. The ps1-tests console
+ * (cdrom/disc-swap) sends INT5 with stat 01h, then Getstat reads 12h (the
+ * motor still turns), 10h once it has stopped, and 00h after the lid is
+ * closed, while the disc spins up. psx-spx says stat 11h; the console log is
+ * followed. The motor runs down in the time Stop takes. */
 int cdrom_shell_is_open(void) { return shell_open; }
 
 void cdrom_open_shell(void) {
@@ -903,10 +1022,12 @@ void cdrom_open_shell(void) {
     shell_open = 1;
     reading = 0; playing = 0; play_dir = 0; seek_pending = 0; have_last = 0;
     sched_cancel(EV_CDREAD);
-    if (cmd_stage == 2) { sched_cancel(EV_CDROM); cmd_stage = 0; }
+    done_pending = 0; cmd_schedule();
     sector_ready = 0; fifo_len = fifo_pos = 0;
-    stat = 0x10;
-    uint8_t b[2] = { 0x11, 0x08 };
+    motor_update();
+    stat = (uint8_t)(0x10 | (stat & 0x02));
+    if (stat & 0x02) spin_down((mode & 0x80) ? T_STOP_2X : T_STOP_1X); else motor_change = 0;
+    uint8_t b[2] = { 0x01, 0x08 };
     push_resp(5, b, 2);
     LOG("CD: shell opened");
 }
@@ -920,14 +1041,16 @@ int cdrom_close_shell(const char *path) {
     shell_open = 0;
     cur_lba = 0; last_lba = 0; header_valid = 0; park_ofs = 0;
     memset(xa_hist, 0, sizeof xa_hist);
-    stat = (uint8_t)((stat & 0x10) | (ndfiles ? 0x02 : 0x00));   /* spins up; bit 4 until Getstat */
+    stat &= 0x10;                                /* bit 4 until Getstat; motor off */
+    motor_change = 0;
+    if (ndfiles) { motor_change = 1; motor_at = g_cpu.cyc + T_SPINUP; }   /* spins up (see T_SPINUP) */
     LOG("CD: shell closed, %s", ndfiles ? "disc inserted" : "no disc");
     return ok;
 }
 
 void cdrom_state(char *out, int n) {   /* debugging (PSX_IO_TRACE) */
-    snprintf(out, n, "cd: reading %d playing %d stat %02X iflag %02X ie %02X queue %d busy %d stage %d cmd %02X lba %u sector_ready %d",
-             reading, playing, stat, iflag, ie, queue_len, busy, cmd_stage, pending_cmd, cur_lba, sector_ready);
+    snprintf(out, n, "cd: reading %d playing %d stat %02X iflag %02X ie %02X queue %d busy %d ack %d done %d cmd %02X lba %u sector_ready %d",
+             reading, playing, stat, iflag, ie, queue_len, busy, ack_pending, done_pending, pending_cmd, cur_lba, sector_ready);
 }
 
 uint8_t cdrom_read(uint32_t reg) {
@@ -971,9 +1094,9 @@ void cdrom_write(uint32_t reg, uint8_t v) {
             pending_cmd = v;
             { extern int g_frame_no; LOGN(2, "CD cmd %02X params %d [%02X %02X %02X] lba=%u (frame %d, cyc %llu)", v, nparams, params[0], params[1], params[2], cur_lba, g_frame_no, (unsigned long long)g_cpu.cyc); }
             busy = 1;
-            cmd_stage = 1;
             nresp = resp_pos = 0;
-            sched_set(EV_CDROM, g_cpu.cyc + first_response_delay(v), cmd_event);
+            ack_pending = 1; ack_cmd = v; ack_at = g_cpu.cyc + first_response_delay(v);
+            cmd_schedule();
             break;
         case 3: atv_pend[2] = v; break;   /* right -> right */
         }

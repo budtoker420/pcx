@@ -24,7 +24,7 @@ Snapshot: December 2026, runtime after the EXE loader (`main.c`,
 `library.c`) and `--tty` (`bios.c`), updated after the GTE and CPU
 exception fixes (`gte.c`, `cpu.c`), the DMA, I/O bus and MDEC fixes
 (`mem.c`, `mdec.c`) and the GPU fixes listed at the end. 48 test programs:
-**18 pass, 20 fail, 10 cannot run headless.**
+**18 pass, 21 fail, 9 cannot run headless.**
 
 The GPU tests were also run with `--renderer hardware` (Direct3D 11, 4x
 internal resolution; the VRAM image is read back from the graphics card).
@@ -33,7 +33,7 @@ images are identical pixel for pixel.
 
 | Area | Pass | Fail | Can't run |
 |---|---|---|---|
-| CD-ROM | 0 | 2 | 2 |
+| CD-ROM | 0 | 3 | 1 |
 | CPU | 2 | 2 | 0 |
 | DMA | 1 | 3 | 0 |
 | GPU | 12 | 2 | 3 |
@@ -47,10 +47,10 @@ images are identical pixel for pixel.
 
 | Test | Result | Cause (where known) |
 |---|---|---|
-| cdrom/disc-swap | can't run | Waits for the lid to be opened and closed by hand. Up to that point it matches. |
-| cdrom/getloc | fail | 27 of 44 lines match (was 6, then 14). Fixed in `cdrom.c`: GetlocL fails with error 80h until a header has been read, SeekL updates GetlocL, failed seeks report stat 04h and make GetlocL/GetlocP fail, pregap Q positions and the lead-out track (AAh). Seeks now take a time that grows with the distance (see cdrom/timing), so the Getstat sent during the 40-minute seek shows 0x42, as on the console, and the rest of the log lines up. Init moves the head back to the start of the disc, and GetlocP then reads 00:01:67 as on the console (it read the last position before). After SeekL, GetlocP reads a few sectors before the target (the middle of the range psx-spx gives), and after Pause the last sector read. Still different: the test's driver reads only 7 response bytes, so the GetlocP absolute frame it prints is leftover buffer data, not drive output. Where the console lands varies from run to run (00:02:11 for a seek to 00:02:16, 00:00:33 for 00:00:30), and its GetlocL after a read or reset shows a header a few sectors back, from reading while it holds its position; PCX reports the last header it delivered. The reference disc accepts a seek to 74:00, past its 70:25 lead-out. None of the discs tried here reaches 74:00, and PCX rejects seeks past the lead-out. |
+| cdrom/disc-swap | fail | 10 of 11 lines match (was 5). The test waits for the lid to be opened and closed by hand; `tools/ps1tests.py` now does that with `PSX_SWAP_TEST` and the same disc. The lid-open INT5 carries stat 01h, Getstat then reads 12h (the motor still turns), 10h once it has run down, and 00h after the lid closes, while the disc spins up, as on the console (see "CD-ROM controller" below). The last line cannot match: the console log was recorded with an older build of the test, which printed "Disc inserted?"; the release EXE prints "> Disc detected". |
+| cdrom/getloc | fail | 29 of 44 lines match (was 6, then 14, then 27). GetlocL while the drive holds its position after Pause or Init now reports the header 3 sectors back (40:00:13 after reading 40:00:16, 00:01:72 after Init), as the console does. Fixed in `cdrom.c`: GetlocL fails with error 80h until a header has been read, SeekL updates GetlocL, failed seeks report stat 04h and make GetlocL/GetlocP fail, pregap Q positions and the lead-out track (AAh). Seeks now take a time that grows with the distance (see cdrom/timing), so the Getstat sent during the 40-minute seek shows 0x42, as on the console, and the rest of the log lines up. Init moves the head back to the start of the disc, and GetlocP then reads 00:01:67 as on the console (it read the last position before). After SeekL, GetlocP reads a few sectors before the target (the middle of the range psx-spx gives), and after Pause the last sector read. Still different: the release EXE's CD driver (PSn00bSDK, built April 2021) reads at most 7 response bytes (`80011510`: one byte, then up to 6 more), so the GetlocP absolute frame it prints is always 00 in PCX. The console log, recorded in March 2020 with an earlier build, shows the drive's real eighth byte, consistent with the other seven. No GetlocP line can match. Where the console lands varies from run to run (00:02:11 for a seek to 00:02:16, 00:00:33 for 00:00:30), and its GetlocL after a read or reset shows a header a few sectors back, from reading while it holds its position; PCX reports the last header it delivered. The reference disc accepts a seek to 74:00, past its 70:25 lead-out. None of the discs tried here reaches 74:00, and PCX rejects seeks past the lead-out. |
 | cdrom/terminal | can't run | Interactive UART terminal. |
-| cdrom/timing | fail | `cdrom.c` now uses the documented average response times: about 50440 cycles for a command (console: 24k-180k, average 46k-58k), 81136 for Init, and Init completes at about 400k (console average 476k). Pause completes after the documented 2.17M (single speed) / 1.10M (double) cycles. The test prints less, because it drops some 65536-cycle timer wraps during long waits. Lines still differ because the console varies from run to run and PCX does not. Seek times are not documented. PCX now uses a fixed part taken from this log, the average time to the first sector minus one sector period (332520 cycles at single speed, 639453 at double speed), plus 250000 cycles per mm of head travel. The first sector now comes after about 788000 cycles at single speed and 869000 at double speed (console averages 784104 and 865245; it was 472000 and 246000). |
+| cdrom/timing | fail | `cdrom.c` now uses the documented average response times: about 50440 cycles for a command (console: 24k-180k, average 46k-58k), 81136 for Init, and Init completes after 476300 cycles, the console average (was 400000). Pause completes after the documented 2.17M (single speed) / 1.10M (double) cycles. The test prints less, because it drops some 65536-cycle timer wraps during long waits. Lines still differ because the console varies from run to run and PCX does not. Seek times are not documented. PCX now uses a fixed part taken from this log, the average time to the first sector minus one sector period (332520 cycles at single speed, 639453 at double speed), plus 250000 cycles per mm of head travel. The first sector now comes after about 788000 cycles at single speed and 869000 at double speed (console averages 784104 and 865245; it was 472000 and 246000). |
 | cpu/access-time | fail | No assertions; the log lists cycles per load for 17 regions and 3 widths. 5 of 22 lines match with either setting (the fractions differ). By default (`[timing] memory = 0`) every load costs one cycle, so every region prints 1.0 (console 1-56). With `[timing] memory = 1` (`memtime.c`, see below) PCX prints RAM 5, BIOS ROM and expansion 1 7 / 13 / 25 (8 / 16 / 32 bits), expansion 3 6 / 6 / 10, CD-ROM 8 / 14 / 26, I/O ports 3, scratchpad and cache control 1, as on the console (within its 0.0-0.2 cycle noise). Still off by one: expansion 2 (12 / 27 / 57, console 11 / 26 / 56) and the SPU (18 / 18 / 40, console 18 / 18 / 39), from the recovery period after each access, which the test's loop does not quite cover in PCX. The fractions (hundredths of a cycle per load over 100 loads) come from instruction cache misses in the measuring code; with `[timing] cpu = 1` PCX's fractions move (0-27 hundredths), but they do not follow the console's, whose BIOS runs code of its own between measurements and evicts other lines. Still 5 of 22 lines. |
 | cpu/code-in-io | pass | Code in the scratchpad, the MDEC ports and the interrupt registers raises a bus error (IBE). Code in the DMA and SPU registers runs, as on the console. |
 | cpu/cop | pass | COP1-3 and LWC/SWC with the SR.CUn bit clear raise coprocessor unusable (LWC0/SWC0 need CU0 even in kernel mode). The invalid COP0 command `43E00000` does nothing on the console (no exception), and PCX does the same. Reserved instructions raise RI. The test's hook at kernel address 300h is called with the TCB holding EPC and Cause. |
@@ -92,7 +92,9 @@ images are identical pixel for pixel.
 After the timer and CD-ROM work (`timers.c`, `cdrom.c`), the pass/fail counts above are
 unchanged, but more lines match: timers 36 -> 37 of 110, cdrom/getloc 6 -> 14 of 44.
 After the seek timing work (`cdrom.c`), cdrom/getloc matches 27 of 44 lines; the
-pass/fail counts are unchanged.
+pass/fail counts are unchanged. After the CD-ROM controller work below, cdrom/getloc
+matches 29 of 44 lines and cdrom/disc-swap runs (10 of 11 lines); no other result
+changed.
 
 DMA timing (`mem.c`, `pcx.ini [timing] dma`, on by default since v0.4.1). The whole
 suite was run before the change, with the setting off and with it on
@@ -476,3 +478,65 @@ screen shows at other moments). Silent Hill's walk through the foggy town
 from the first cutscene looks the same, a few frames ahead in places.
 Fast-forward speed is the same within the runs' spread (Tekken 3's fight
 about 1% slower, Crash Bandicoot the same, on a busy machine).
+
+## CD-ROM controller
+
+Changes in `cdrom.c`, checked against the ps1-tests cdrom logs and psx-spx
+"CDROM Drive":
+
+- **Second responses.** A command written while another's second response is
+  pending no longer cancels it: a Getstat during a SeekL used to lose the
+  SeekL's INT2. Commands that start, stop or redirect the drive (Read, Seek,
+  Play, Pause, Stop, Init, MotorOn, SetSession, GetID, ReadTOC, Reset) replace
+  it, any command drops a pending Stop INT2, and an Init sent while an Init
+  runs is dropped without a response (psx-spx).
+- **Motor.** Stat bit 1 now follows the spindle: it clears with Stop's second
+  response (the first already shows reading off), after the lid opens once
+  the motor has run down (the Stop time), and stays 0 while the motor spins up
+  after the lid closes or when Read, Seek, Play, Init or MotorOn restart a
+  stopped drive. The spin-up time is not documented; half a second is an
+  estimate. GetID during spin-up gives INT5(01h,80h), MotorOn with the motor
+  on INT5(stat,20h), Forward/Backward with it off INT5(stat,80h) (psx-spx).
+- **Lid.** The lid-open INT5 carries stat 01h, as in the cdrom/disc-swap log
+  (psx-spx says 11h).
+- **Init** sets mode 20h (psx-spx) and completes after 476300 cycles, the
+  cdrom/timing console average.
+- **GetlocL** while the drive holds its position after Pause or Init reports
+  the header 3 sectors back, fitted to the two cdrom/getloc results.
+- **SetSession** 0 gives error 10h, 2 and up two INT5(06h,40h) on a
+  single-session disc; **Reset** (1Ch) answers INT3 and aborts reading;
+  **GetTD** rejects a non-BCD track.
+- Seek error 04h (SeekL/SeekP/ReadN/ReadS past the lead-out) was already in
+  place; the coverage gap list said otherwise.
+
+Which logs can be compared: cdrom/getloc and cdrom/timing have one commit each
+(March/April 2020) and their logs were recorded then; the release EXEs were
+built in April 2021 against a newer PSn00bSDK. The test code is the same
+(the format strings match), but the getloc driver reads only 7 response
+bytes (see above). The disc-swap log comes from a build before the first
+commit (its last line is not in the source).
+
+cdrom/timing cannot match line for line: the console's times vary from run
+to run (Nop 24k-137k cycles). Its numbers still show things that the model
+follows or that differ from psx-spx:
+
+- The time between sectors averages 446100 cycles at single speed (exact
+  rate 451584) and 222300 at double speed (225792): the measurement leaves out
+  the BIOS calls around each measurement (EnterCriticalSection and
+  ExitCriticalSection), which take a few thousand cycles on the console and
+  almost none in PCX's HLE BIOS. PCX prints 451215 and 225617.
+- Pause complete: the timer wraps every 524288 cycles and the test adds only
+  one wrap, so the printed values are the time modulo 524288 plus 524280.
+  Read that way, the console takes 2060494 cycles at single speed and 1036816
+  at double speed (4.56 and 4.59 sectors). psx-spx's PAL PSone figures are
+  2168860 and 1097107 (4.80 and 4.86 sectors), which PCX keeps; the two
+  consoles differ by about 5%.
+- Init acknowledges after 75086 cycles on average (psx-spx 81102, kept).
+
+Commercial games (the 7 EU discs, 3000 frames each, and the Tekken 3 fight,
+Crash Bandicoot to N. Sanity Beach, Silent Hill walking and a Resident Evil 2
+disc swap): the same CD command streams, no CD errors, XA decoded/skipped the
+same (Breath of Fire IV decodes 798 sectors in 3000 frames instead of 799;
+Tekken 3's fight still skips 656-657 per 250 frames). Screenshots match or
+differ only in random elements (Silent Hill's snow, Tekken 3's random
+opponent) and FMV frame phase.

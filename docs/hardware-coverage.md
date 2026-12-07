@@ -403,26 +403,26 @@ same code paths but were not run.
 | 01h Getstat (Nop) | INT3 stat; clears shell-open bit | implemented (bit 4 clears once the lid is closed) | cdrom.c:exec_command |
 | 02h Setloc mm,ss,ff | INT3; INT5 10h on bad BCD | implemented (packed BCD, ss < 60h, ff < 75h checked) | cdrom.c:exec_command |
 | 03h Play [track] | INT3, then INT1 reports / INT4 at end | implemented | cdrom.c:start_play, play_event |
-| 04h/05h Forward / Backward | INT3 | implemented | cdrom.c:exec_command |
+| 04h/05h Forward / Backward | INT3; error if spun down | implemented (INT5 80h with the motor off) | cdrom.c:exec_command |
 | 06h ReadN / 1Bh ReadS | INT3, INT1 per sector | implemented (single sector buffer; after Pause, Read resumes at the last received sector; stat 42h during the seek, then 22h) | cdrom.c:read_event |
-| 07h MotorOn | INT3, INT2 | implemented | cdrom.c:exec_command |
-| 08h Stop | INT3, INT2 | implemented (INT2 after the documented D38ACAh / 18A6076h cycles at single / double speed, 1D7Bh when already stopped) | cdrom.c:exec_command |
-| 09h Pause | INT3, INT2 | implemented (INT2 after the documented 21181Ch / 10BD93h cycles at single / double speed, 1DF2h when already paused) | cdrom.c:exec_command |
-| 0Ah Init | INT3, INT2; mode = 20h | partial (INT3 after the documented 13CCEh cycles, INT2 about 400000 later plus the head's travel back to the start of the disc; GetlocP then reads 00:01:67, as on the console; mode is set to 0, not the documented 20h; a repeated Init is not dropped) | cdrom.c:exec_command |
+| 07h MotorOn | INT3, INT2; INT5(stat,20h) if already on | implemented (INT2 once spun up; error 20h with the motor on or spinning up) | cdrom.c:exec_command, spin_up |
+| 08h Stop | INT3, INT2 | implemented (INT2 after the documented D38ACAh / 18A6076h cycles at single / double speed, 1D7Bh when already stopped; the first response already shows reading off, the motor bit clears with the second; the next command drops a pending Stop INT2, as psx-spx describes) | cdrom.c:exec_command |
+| 09h Pause | INT3, INT2 | implemented (INT2 after the documented 21181Ch / 10BD93h cycles at single / double speed, 1DF2h when already paused; the ps1-tests console takes about 4.6 sectors instead of 4.8, see docs/hardware-tests.md; during a seek the documented occasional error 80h is not modelled) | cdrom.c:exec_command |
+| 0Ah Init | INT3, INT2; mode = 20h | implemented (INT3 after the documented 13CCEh cycles, INT2 476300 cycles later (the ps1-tests console average) plus spin-up and the head's travel back to the start of the disc; GetlocP then reads 00:01:67 and GetlocL 00:01:72, as on the console; mode 20h; an Init sent while one runs is dropped without a response) | cdrom.c:exec_command |
 | 0Bh Mute / 0Ch Demute | INT3 | implemented | cdrom.c:exec_command |
 | 0Dh Setfilter file,chan | INT3 | implemented | cdrom.c:exec_command |
 | 0Eh Setmode | INT3 | implemented (see mode bits) | cdrom.c:exec_command |
 | 0Fh Getparam | stat,mode,0,file,chan | implemented | cdrom.c:exec_command |
-| 10h GetlocL | 8-byte header + subheader; INT5 80h during seeks, CD-DA play, spun down | implemented (also 80h until a header has been read since power-on or a disc change; SeekL reads the target's header) | cdrom.c:exec_command, seekl_header |
+| 10h GetlocL | 8-byte header + subheader; INT5 80h during seeks, CD-DA play, spun down | implemented (also 80h until a header has been read since power-on or a disc change; SeekL reads the target's header; while the drive holds its position after Pause or Init, the header 3 sectors before it, fitted to the ps1-tests console) | cdrom.c:exec_command, header_at |
 | 11h GetlocP | track,index,rel mm:ss:ff,abs mm:ss:ff | implemented (LibCrypt via .sbi; lead-out track AAh; INT5 80h when spun down; after Pause the last sector read; after SeekL / SeekP the middle of psx-spx's landing ranges: N-4 / N-5 at single speed, N-2 / N-1 at double speed) | cdrom.c:q_for_lba |
-| 12h SetSession | INT3, INT2 | partial (single session only) | cdrom.c:exec_command |
+| 12h SetSession | INT3, INT2 | partial (single session only: session 1 passes, 0 gives error 10h, 2 and up INT3 then two INT5(06h,40h) and the motor stops; error 80h while reading or playing) | cdrom.c:exec_command |
 | 13h GetTN | first, last track | implemented | cdrom.c:exec_command |
-| 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track) | cdrom.c:exec_command |
+| 14h GetTD | track start mm:ss (0 = lead-out) | implemented (INT5 10h on a bad track or a non-BCD number) | cdrom.c:exec_command |
 | 15h SeekL / 16h SeekP | INT3, INT2; INT5(stat+4, 04h) past the lead-out | implemented (INT2 after the seek time, see the timing row; seek error past the end of the image, which stops the motor: stat 04h as on the console; SeekL on audio CDs, which fails only sometimes, gives no error) | cdrom.c:exec_command |
 | 17h/18h SetClock / GetClock | INT5 on retail | implemented (INT5 40h via default) | cdrom.c:exec_command |
 | 19h Test (sub-functions 04h,05h,20h,22h...) | | partial (only 20h version) | cdrom.c:exec_command |
 | 1Ah GetID | INT3, INT2 with licence/region string | implemented (region from the sector 4 licence text, else the serial prefix; no disc, audio CD, unlicensed and shell-open answers) | cdrom.c:cmd_event, detect_region |
-| 1Ch Reset | | missing (INT5 40h) | - |
+| 1Ch Reset | INT3, then 1/8 s | partial (INT3 with any parameter count; aborts reading and playing; the controller reboot and door-like effects are not modelled) | cdrom.c:exec_command |
 | 1Dh GetQ | raw Q subchannel | missing (INT5 40h) | - |
 | 1Eh ReadTOC | INT3, INT2 | implemented | cdrom.c:exec_command |
 | 1Fh VideoCD / 50h-57h secret unlock | | missing (INT5 40h, as a retail drive) | - |
@@ -431,16 +431,16 @@ same code paths but were not run.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| stat bits 7/6/5 play/seek/read, 1 motor | only one of bits 5-7 at a time | implemented (Read and Play show only the seek bit until the seek is over) | cdrom.c (stat) |
+| stat bits 7/6/5 play/seek/read, 1 motor | only one of bits 5-7 at a time; bit 1 is 0 while spinning up | implemented (Read and Play show only the seek bit until the seek is over; bit 1 clears when Stop completes or the motor has run down after the lid opened, and stays 0 for the spin-up after the lid closes or when Read, Seek, Play, Init or MotorOn restart a stopped motor) | cdrom.c (stat), motor_update, spin_up |
 | stat bit 4 shell open, bit 3 ID error, bit 2 seek error, bit 0 error | | partial (bit 4 via disc swap, bit 3 in INT1 with mode bit 4, bit 2 from a failed seek until the next Getstat, seek, read or play) | cdrom.c:resp_err, resp_seek_err, cdrom_open_shell |
 | Error 10h invalid parameter | | partial (GetTD, Setloc) | cdrom.c:exec_command |
-| Error 20h wrong parameter count | | implemented (MotorOn "already on" case not modelled) | cdrom.c:param_count |
+| Error 20h wrong parameter count | | implemented (also MotorOn with the motor on) | cdrom.c:param_count |
 | Error 40h invalid command | | implemented | cdrom.c:exec_command |
 | Error 80h cannot respond yet / no disc | | implemented (empty drive or open shell; GetlocL as above) | cdrom.c:needs_disc |
 | Error 04h seek failed, 08h door opened | | implemented (04h when SeekL/SeekP/ReadN/ReadS target the lead-out or beyond; the drive keeps its old position; 08h on shell open) | cdrom.c:resp_seek_err, cdrom_open_shell |
 | HSTS (1F801800h) bits 0-1,3-7 | | implemented | cdrom.c:cdrom_read |
 | HSTS bit 2 ADPBUSY | | missing | - |
-| HINTMSK / HINTSTS, INT1-INT5, response queue | | implemented (queue of 4) | cdrom.c:push_resp, queue_pump |
+| HINTMSK / HINTSTS, INT1-INT5, response queue | | implemented (queue of 4; a command sent while another's second response is pending, such as Getstat during SeekL, no longer cancels that INT2; commands that start, stop or redirect the drive replace it) | cdrom.c:push_resp, queue_pump, cmd_schedule |
 | HCHPCTL BFRD (data request), SMEN | | partial (BFRD only) | cdrom.c:cdrom_write |
 | HCLRCTL ack + parameter reset | | implemented | cdrom.c:cdrom_write |
 | ATV0-ATV3 volume matrix, ADPCTL apply (bit 5) | | implemented | cdrom.c:cdrom_write |
@@ -452,7 +452,7 @@ same code paths but were not run.
 | Mode bit 4 ignore bit | | partial (keeps the previous sector size, INT1 stat bit 3; the random 0-3 sector offset is not modelled) | cdrom.c:exec_command |
 | Mode bit 2 report, bit 1 auto-pause | | implemented | cdrom.c:play_event |
 | Mode bit 0 CD-DA read (audio sectors via ReadN) | | partial (audio sectors need it, else error 40h; data is the raw sector, 800h/924h bytes) | cdrom.c:read_event |
-| Response / seek / read timing | | partial (first response after the documented 0C4E1h cycles, 05CF4h with the motor stopped, 13CCEh for Init and ReadTOC; documented GetID, Pause and Stop second responses; sector rate CPU clock * 930h / 4 / 44100; seek times are not documented: a fixed part from the ps1-tests console averages, 332520 cycles at single speed and 639453 at double speed, plus 250000 cycles per mm of head travel, an estimate above the console's lower bound in cdrom/getloc; a 40-minute seek takes about 5.6M cycles, a full stroke about 8.6M; no spin-up time) | cdrom.c:first_response_delay, sector_period |
+| Response / seek / read timing | | partial (first response after the documented 0C4E1h cycles, 05CF4h with the motor stopped, 13CCEh for Init and ReadTOC; documented GetID, Pause and Stop second responses; sector rate CPU clock * 930h / 4 / 44100; seek times are not documented: a fixed part from the ps1-tests console averages, 332520 cycles at single speed and 639453 at double speed, plus 250000 cycles per mm of head travel, an estimate above the console's lower bound in cdrom/getloc; a 40-minute seek takes about 5.6M cycles, a full stroke about 8.6M; spin-up is not documented either: half a second, an estimate) | cdrom.c:first_response_delay, sector_period |
 
 ### 5.3 XA, CD-DA, subchannel
 
@@ -467,7 +467,7 @@ same code paths but were not run.
 | LibCrypt Q from .sbi (keeps last valid Q) | | implemented | cdrom.c:load_sbi, q_for_lba |
 | Raw subchannel P-W, GetQ | | missing | - |
 | Cue sheets: multi-file, INDEX 01; PREGAP keyword | | partial (PREGAP not supported) | cdrom.c:cdrom_open |
-| Multi-disc games: open shell, change disc | | implemented (F7 / `--disc2`; the lid stays open about one second) | cdrom.c:cdrom_open_shell, cdrom_close_shell; main.c:disc_swap_frame |
+| Multi-disc games: open shell, change disc | | implemented (F7 / `--disc2`; the lid stays open about one second; INT5(01h,08h), then stat 12h until the motor has run down, 10h, and after closing 00h during the spin-up, as the ps1-tests console shows; GetID during the spin-up gives INT5(01h,80h)) | cdrom.c:cdrom_open_shell, cdrom_close_shell; main.c:disc_swap_frame |
 
 ---
 
@@ -626,8 +626,9 @@ Ordered by how likely each gap is to break commercial games. Owner groups:
    100h).
 6. ~~**(E) CD-ROM GetID region and disc type.**~~ Done: region from the
    licence sector or serial; no-disc, audio-CD and shell-open answers.
-7. ~~**(E) CD error paths.**~~ Done: 80h, 20h, shell open / 08h, and disc
-   swaps (F7, `--disc2`). Seek error 04h is still missing.
+7. ~~**(E) CD error paths.**~~ Done: 80h, 20h, shell open / 08h, disc
+   swaps (F7, `--disc2`) and seek error 04h (SeekL/SeekP/ReadN/ReadS past the
+   lead-out).
 8. ~~**(E) CD Read resume after Pause.**~~ Done.
 9. ~~**(D) WaitEvent B(0Ah) does not block.**~~ Done.
 10. ~~**(D) Timer 0/1 sync modes and dot-clock rate.**~~ Done (blanking
