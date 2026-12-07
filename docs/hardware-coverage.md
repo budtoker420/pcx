@@ -285,7 +285,7 @@ bit is reported in GPUSTAT bit 10.
 | 0-3, 4, 5-6, 7-8 | texpage X/Y, semi mode, texture depth | implemented | gpu.c:gpu_stat |
 | 9, 10 | dither, draw to display | implemented | gpu.c:gpu_stat |
 | 11, 12 | mask set / check | implemented | gpu.c:gpu_stat |
-| 13 | interlace field | partial | gpu.c:gpu_stat |
+| 13 | interlace field (always 1 while interlace, bit 22, is off) | implemented | gpu.c:gpu_stat |
 | 14 | flip screen horizontally ("reverse", v1 arcade GPUs only) | implemented (always 0, as on a v2 GPU) | gpu.c:gpu_stat |
 | 15 | E1h bit 11 as stored (see GP1(09h)) | implemented | gpu.c:gpu_stat |
 | 16, 17-18 | horizontal resolution | implemented | gpu.c:gpu_stat |

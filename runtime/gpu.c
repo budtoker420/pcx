@@ -1764,7 +1764,7 @@ uint32_t gpu_stat(void) {
     s |= (tp_x / 64) | ((tp_y / 256) << 4) | (semi_mode << 5) | (tex_depth << 7);
     s |= dither << 9 | draw_to_disp << 10 | mask_set << 11 | mask_check << 12;
     int interlace = (disp_mode >> 5) & 1;
-    s |= (uint32_t)(interlace ? field : 0) << 13;
+    s |= (uint32_t)(interlace ? field : 1) << 13;   /* always 1 with interlace off */
     s |= (uint32_t)tex_y2 << 15;   /* texture page Y base 2 */
     s |= (uint32_t)((disp_mode >> 6) & 1) << 16;
     s |= (uint32_t)(disp_mode & 3) << 17;
