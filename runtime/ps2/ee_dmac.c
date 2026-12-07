@@ -15,7 +15,7 @@
  *
  * Not implemented: MFIFO (D_RBSR/D_RBOR are stored only), stall control
  * (D_CTRL STS/STD, D_STADR stored only), cycle stealing/release period,
- * channel priority (D_PCR), VIF/IPU/SIF channel targets (data is consumed and
+ * channel priority (D_PCR), IPU/SIF channel targets (data is consumed and
  * dropped, logged once), and the DMAC's bus-error conditions other than an
  * unmapped address. */
 #include <string.h>
@@ -212,7 +212,7 @@ static int xfer(int ch, DCh *c, int nmax) {
     return moved;
 }
 
-/* read the next DMAtag; returns 0 on success, -1 on a bus error */
+/* read the next DMAtag; returns 0 on success, 1 when the VIF cannot take the tag's VIFcodes yet (nothing changed), -1 on a bus error */
 static int chain_tag(int ch, DCh *c) {
     int dest = !from_mem(ch, c->chcr);
     uint64_t t[2];
@@ -227,6 +227,7 @@ static int chain_tag(int ch, DCh *c) {
     }
     uint32_t qwc = (uint32_t)(t[0] & 0xFFFF), id = (uint32_t)((t[0] >> 28) & 7), irq = (uint32_t)((t[0] >> 31) & 1);
     uint32_t addr = (uint32_t)(t[0] >> 32) & 0xFFFFFFF0u;
+    if (!dest && (c->chcr & CHCR_TTE) && ch <= 1 && !vif_dma_tag(ch, t[1])) return 1;   /* the VIF is full: read the tag again later */
     c->chcr = (c->chcr & 0xFFFFu) | (uint32_t)(t[0] & 0xFFFF0000u);
     c->qwc = qwc;
     if (dest) {
@@ -234,7 +235,6 @@ static int chain_tag(int ch, DCh *c) {
         c->tag_end = id != 0 && id != 1;          /* cnt, cnts continue; end (and anything else) stops */
     } else {
         if ((c->chcr & CHCR_TTE) && ch == 2 && gif_path3_ready()) { uint64_t q[2] = { t[1], 0 }; gif_path3_write(q, 1); }   /* approximation: the tag's data half as one quadword */
-        if ((c->chcr & CHCR_TTE) && ch <= 1) vif_dma_tag(ch, t[1]);   /* R4 stub: a stall is not retried yet (the VIF agent owns this) */
         uint32_t ta = c->tadr, asp = (c->chcr >> 4) & 3;
         c->tag_end = 0;
         switch (id) {
@@ -267,7 +267,9 @@ static int step(int ch, int max) {
     while (cost < max && c->active) {
         if (c->qwc == 0) {
             if (mode != 1 || c->tag_end) { finish(ch, 0); return cost + 1; }
-            if (chain_tag(ch, c) < 0) { LOG("dmac: channel %d: tag at %08X is not in memory", ch, c->tadr); finish(ch, 1); return cost + 1; }
+            int tr = chain_tag(ch, c);
+            if (tr < 0) { LOG("dmac: channel %d: tag at %08X is not in memory", ch, c->tadr); finish(ch, 1); return cost + 1; }
+            if (tr > 0) break;
             cost++;
             continue;
         }
