@@ -51,7 +51,7 @@ static int ps2_boot(const char *disc_path) {
         return 0;
     }
     ee_mem_init();
-    dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset();
+    dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); iop_reset();
     ee_cpu_reset(0);
     ee_kernel_init();
     g_entry = ee_kernel_load_elf(g_elf);
@@ -67,17 +67,17 @@ static void ps2_run(void) {
     const int slice = 20000, per_frame = 4915200;   /* 294.912 MHz / 60 */
     for (;;) {
         /* VBLANK ends at the start of the frame and starts at its end (the blanking length is approximate) */
-        gs_vblank(0); timer_vblank(0);
+        gs_vblank(0); timer_vblank(0); iop_vblank(0);
         for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
             if (!g_ee.idle) ee_run_slice(slice);
-            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice);
+            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice); iop_run(slice);
         }
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
             ee_tty_flush();
             if (host_headless()) return;
         }
-        gs_vblank(1); timer_vblank(1);
+        gs_vblank(1); timer_vblank(1); iop_vblank(1);
         ee_kernel_vblank();
         host_present();
         host_frame_pace();

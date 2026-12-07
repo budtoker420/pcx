@@ -8,7 +8,6 @@
 
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
-static uint8_t g_iop_ram[2 << 20];
 static uint32_t g_intc_stat, g_intc_mask;
 static uint32_t g_io[0x4000];          /* 0x10000000-0x1000FFFF registers that simply read back */
 
@@ -16,7 +15,6 @@ void ee_mem_init(void) {
     if (!g_ee_ram) g_ee_ram = calloc(1, 32u << 20);
     memset(g_ee_ram, 0, 32u << 20);
     memset(g_ee_spr, 0, sizeof g_ee_spr);
-    memset(g_iop_ram, 0, sizeof g_iop_ram);
     memset(g_io, 0, sizeof g_io);
     g_intc_stat = g_intc_mask = 0;
 }
@@ -119,7 +117,7 @@ uint8_t *ee_ptr(uint32_t va, uint32_t len) {
     switch (xlate(va, &o)) {
     case M_RAM: return (o + len <= (32u << 20)) ? g_ee_ram + o : NULL;
     case M_SPR: return (o + len <= 16384) ? g_ee_spr + o : NULL;
-    case M_IOPRAM: return (o + len <= (2u << 20)) ? g_iop_ram + o : NULL;
+    case M_IOPRAM: return (o + len <= (2u << 20)) ? iop_ram() + o : NULL;
     default: return NULL;
     }
 }
@@ -129,7 +127,7 @@ static uint8_t *backing(MemKind k, uint32_t o, int size) {
     case M_RAM: return o + size <= (32u << 20) ? g_ee_ram + o : NULL;
     case M_SPR: return g_ee_spr + (o & 0x3FFF);
     case M_VU: return vu_ee_ptr(o & 0xFFFF, (uint32_t)size);
-    case M_IOPRAM: return o + size <= (2u << 20) ? g_iop_ram + o : NULL;
+    case M_IOPRAM: return o + size <= (2u << 20) ? iop_ram() + o : NULL;
     default: return NULL;
     }
 }

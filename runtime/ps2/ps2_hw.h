@@ -81,3 +81,37 @@ uint32_t vif_top(void);                                    /* VIF1 TOP, read by 
 void gif_path1_kick(uint32_t addr);         /* VU1 XGKICK: GIF packets from VU1 data memory at addr (bytes, wraps at 16 KB) up to an EOP */
 int gif_path2_ready(void);                  /* PATH2 (VIF1 DIRECT/DIRECTHL) may take data now */
 void gif_path2_write(const uint64_t *qw, int n);
+
+/* ==== Round R5: IOP, SIF, CDVD, booting a disc (docs/ps2-plan.md) ====
+ * Two owners: the IOP side (iop_*.c, ee_sif.c) and the disc side
+ * (ps2_disc.c, cdvd.c, the EE boot in ps2_core.c and the EE kernel).
+ * The IOP runs at 36.864 MHz, one eighth of the EE clock. */
+
+/* ---- The disc image: ps2_disc.c (disc side)
+ * Opens an .iso (2048-byte sectors) or a raw 2352-byte .bin/.cue as a
+ * sequence of 2048-byte user-data sectors (LSN 16 holds the ISO 9660 volume descriptor). */
+int ps2_disc_open(const char *path);        /* 1 = ok */
+void ps2_disc_close(void);
+int ps2_disc_is_open(void);
+uint32_t ps2_disc_sectors(void);            /* user-data sectors on the disc (both layers) */
+int ps2_disc_is_dvd(void);                  /* 1 = DVD, 0 = CD */
+uint32_t ps2_disc_layer1_start(void);       /* first LSN of layer 1 on a dual-layer DVD, 0 for a single layer */
+int ps2_disc_read(uint32_t lsn, int count, uint8_t *out);   /* count x 2048 bytes; 1 = ok, 0 = out of range */
+int ps2_disc_find(const char *path, uint32_t *lsn, uint32_t *size);   /* ISO 9660, "\DIR\FILE.EXT;1", case-insensitive, ";1" optional */
+/* rom0: files a program may read from the console ROM that are not modules */
+const uint8_t *ps2_rom0_file(const char *name, uint32_t *size);       /* "ROMVER", "EXTINFO", ...; NULL if absent */
+
+/* ---- The CDVD drive on the IOP bus: cdvd.c (disc side)
+ * Registers at IOP physical 0x1F402000-0x1F4020FF, a = offset (0x00-0xFF). */
+void cdvd_reset(void);
+uint8_t cdvd_io_rd(uint32_t a);
+void cdvd_io_wr(uint32_t a, uint8_t v);
+int cdvd_dma_read(uint8_t *out, uint32_t bytes);   /* IOP DMA channel 3: bytes delivered now (0 = no data yet, retry) */
+void cdvd_run(int iop_cycles);              /* seeks, reads and command completion; raises IOP INTC bit 2 */
+
+/* ---- The IOP: iop_*.c (IOP side) */
+void iop_reset(void);                       /* the console's start-up state: ROM modules loaded, SIF up */
+void iop_run(int ee_cycles);                /* run the IOP and its devices for this much EE time */
+void iop_vblank(int start);                 /* IOP INTC VBLANK (bit 0) and EVBLANK (bit 11) */
+void iop_intc_raise(int bit);               /* raise an IOP INTC source (CDVD 2, DMA 3, ...) */
+uint8_t *iop_ram(void);                     /* 2 MB IOP RAM (the EE also sees it at 0x1C000000) */
