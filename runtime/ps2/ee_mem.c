@@ -9,7 +9,6 @@
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
 static uint8_t g_iop_ram[2 << 20];
-static uint8_t g_vu_mem[0x10000];      /* 0x11000000.. (VU0/VU1 code and data, plain storage for now) */
 static uint32_t g_intc_stat, g_intc_mask;
 static uint32_t g_io[0x4000];          /* 0x10000000-0x1000FFFF registers that simply read back */
 
@@ -18,7 +17,6 @@ void ee_mem_init(void) {
     memset(g_ee_ram, 0, 32u << 20);
     memset(g_ee_spr, 0, sizeof g_ee_spr);
     memset(g_iop_ram, 0, sizeof g_iop_ram);
-    memset(g_vu_mem, 0, sizeof g_vu_mem);
     memset(g_io, 0, sizeof g_io);
     g_intc_stat = g_intc_mask = 0;
 }
@@ -72,6 +70,7 @@ uint32_t ee_io_rd(uint32_t pa, int size) {
     if (a >= 0xF200 && a < 0xF300) return ee_sif_reg_rd((int)(a - 0xF200));
     if (a < 0x2000) return timer_io_rd(a);                                         /* timers */
     if (a >= 0x3000 && a < 0x3800) return gif_io_rd(a);                            /* GIF */
+    if (a >= 0x3800 && a < 0x4000) return vif_io_rd(a);                            /* VIF0, VIF1 */
     if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) return dmac_io_rd(a);   /* DMAC */
     log_once("read", pa, size, 0);
     return 0;
@@ -86,6 +85,7 @@ void ee_io_wr(uint32_t pa, int size, uint32_t v) {
     if (a >= 0xF200 && a < 0xF300) { ee_sif_reg_wr((int)(a - 0xF200), v); return; }
     if (a < 0x2000) { timer_io_wr(a, v); return; }
     if (a >= 0x3000 && a < 0x3800) { gif_io_wr(a, v); return; }
+    if (a >= 0x3800 && a < 0x4000) { vif_io_wr(a, v); return; }
     if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) { dmac_io_wr(a, v); return; }
     log_once("write", pa, size, v);
 }
@@ -128,7 +128,7 @@ static uint8_t *backing(MemKind k, uint32_t o, int size) {
     switch (k) {
     case M_RAM: return o + size <= (32u << 20) ? g_ee_ram + o : NULL;
     case M_SPR: return g_ee_spr + (o & 0x3FFF);
-    case M_VU: return g_vu_mem + (o & 0xFFFF);
+    case M_VU: return vu_ee_ptr(o & 0xFFFF, (uint32_t)size);
     case M_IOPRAM: return o + size <= (2u << 20) ? g_iop_ram + o : NULL;
     default: return NULL;
     }
@@ -179,6 +179,7 @@ void ee_wr(uint32_t va, int size, uint64_t v) {
 void ee_rd128(uint32_t va, Reg128 *out) {
     uint32_t o;
     MemKind k = xlate(va, &o);
+    if (k == M_IO && ((o & 0xF000) == 0x4000 || (o & 0xF000) == 0x5000)) { vif_fifo_read((o >> 12) & 1, out->d); return; }   /* VIF FIFOs */
     if (k == M_IO) { for (int i = 0; i < 4; i++) out->w[i] = ee_io_rd(o + 4 * i, 4); return; }
     uint8_t *p = backing(k, o, 16);
     if (!p) { memset(out, 0, 16); if (k != M_ZERO) log_once("read", va, 16, 0); return; }
@@ -188,6 +189,7 @@ void ee_wr128(uint32_t va, const Reg128 *v) {
     uint32_t o;
     MemKind k = xlate(va, &o);
     if (k == M_IO && (o & 0xF000) == 0x6000) { gif_path3_write(v->d, 1); return; }   /* GIF FIFO */
+    if (k == M_IO && ((o & 0xF000) == 0x4000 || (o & 0xF000) == 0x5000)) { vif_fifo_write((o >> 12) & 1, v->d); return; }   /* VIF FIFOs */
     if (k == M_IO) { for (int i = 0; i < 4; i++) ee_io_wr(o + 4 * i, 4, v->w[i]); return; }
     if (k == M_GS) { gs_priv_wr(o & ~15u, v->d[0]); gs_priv_wr((o & ~15u) + 8, v->d[1]); return; }
     uint8_t *p = backing(k, o, 16);

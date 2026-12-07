@@ -191,7 +191,9 @@ static int xfer(int ch, DCh *c, int nmax) {
         uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16);
         if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16); }
         if (!p) return -1;
-        if (from) {
+        if (ch <= 1 && (from || ch == 1)) {      /* VIF0/VIF1 (R4): the VIF may stall */
+            if (!(from ? vif_dma_write(ch, (const uint64_t *)p, 1) : vif_dma_read((uint64_t *)p, 1))) break;
+        } else if (from) {
             if (ch == 2) gif_path3_write((const uint64_t *)p, k);
             else if (ch == 9) for (int i = 0; i < k; i++) memcpy(g_ee_spr + ((c->sadr + (uint32_t)i * 16) & 0x3FFF), p + i * 16, 16);
             else warn_no_target(ch);
@@ -232,6 +234,7 @@ static int chain_tag(int ch, DCh *c) {
         c->tag_end = id != 0 && id != 1;          /* cnt, cnts continue; end (and anything else) stops */
     } else {
         if ((c->chcr & CHCR_TTE) && ch == 2 && gif_path3_ready()) { uint64_t q[2] = { t[1], 0 }; gif_path3_write(q, 1); }   /* approximation: the tag's data half as one quadword */
+        if ((c->chcr & CHCR_TTE) && ch <= 1) vif_dma_tag(ch, t[1]);   /* R4 stub: a stall is not retried yet (the VIF agent owns this) */
         uint32_t ta = c->tadr, asp = (c->chcr >> 4) & 3;
         c->tag_end = 0;
         switch (id) {

@@ -230,3 +230,15 @@ void gif_io_wr(uint32_t a, uint32_t v) {
     default: break;
     }
 }
+
+/* ---- PATH1 (VU1 XGKICK) and PATH2 (VIF1 DIRECT): R4 stubs, the VIF agent owns them */
+void gif_path1_kick(uint32_t addr) {
+    static int once;
+    if (!once) { once = 1; LOG("gif: PATH1 (XGKICK at %X) is not implemented", addr); }
+}
+int gif_path2_ready(void) { return 1; }
+void gif_path2_write(const uint64_t *qw, int n) {
+    static int once;
+    (void)qw; (void)n;
+    if (!once) { once = 1; LOG("gif: PATH2 is not implemented"); }
+}

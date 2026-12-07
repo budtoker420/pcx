@@ -51,7 +51,7 @@ static int ps2_boot(const char *disc_path) {
         return 0;
     }
     ee_mem_init();
-    dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset();
+    dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset();
     ee_cpu_reset(0);
     ee_kernel_init();
     g_entry = ee_kernel_load_elf(g_elf);
@@ -70,7 +70,7 @@ static void ps2_run(void) {
         gs_vblank(0); timer_vblank(0);
         for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
             if (!g_ee.idle) ee_run_slice(slice);
-            dmac_run(slice); timer_run(slice);
+            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice);
         }
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
