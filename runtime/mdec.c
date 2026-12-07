@@ -109,23 +109,55 @@ static int colour(void) { return out_depth >= 2; }
 static uint32_t block_words(void) { static const uint32_t n[4] = { 8, 16, 48, 32 }; return n[out_depth]; }
 static uint32_t per_mb(void) { return colour() ? block_words() * 4 : block_words(); }
 
-/* Inverse DCT with the uploaded scale table (basis[u][x] = scale[u * 8 +
- * x], 1.15 fixed point), separable: rows, then columns. */
+/* IDCT arithmetic. psx-spx gives the structure (two passes of 8-point
+ * matrix products with the uploaded scale table, which the hardware uses
+ * only to 13 bits) but marks its roundings as a guess. The roundings below
+ * were fitted to the console's output in ps1-tests mdec/frame (24-bit,
+ * 320x240). With the colour conversion in block_to_buffer that image gives
+ * the console's IDCT output (whole numbers) for all but 4 of its 2x2 pixel
+ * groups. This arithmetic reproduces 88% of those luma and 93% of the
+ * chroma values; the rest are one off. (psx-spx's version: 68% and 79%;
+ * exact arithmetic rounded once: 73% and 85%.)
+ *
+ * - Coefficients carry one fraction bit: level * q * qscale / 8 is rounded
+ *   down to halves (and saturated to -400h..3FFh, i.e. -800h..7FFh halves).
+ *   Exact eighths, or whole numbers, match the console less well.
+ * - The scale table is cut to sign and 13 bits of magnitude (>> 2).
+ * - Each product is cut toward zero by 12 bits (a sign-magnitude
+ *   multiplier), in both passes; the second pass's sum is then rounded
+ *   (half down) by 5 more bits.
+ * No other combination of pass order, product and sum roundings, table
+ * precision or intermediate clipping that was tried does better. */
+#define IDCT_KSH 2                 /* scale table entries >> 2 (sign-magnitude) */
+#define IDCT_PSH 12                /* product cut, both passes */
+#define IDCT_OSH 5                 /* final rounding of the second pass */
+static int32_t scale_k[64];        /* scale[] cut to 13 bits, sign-magnitude */
+
+static inline int32_t mul_cut(int32_t a, int32_t k) {
+    int32_t p = a * k;             /* |a| <= 800h, |k| < 2000h: fits */
+    return (p + ((p >> 31) & ((1 << IDCT_PSH) - 1))) >> IDCT_PSH;   /* toward zero */
+}
+
+/* One pass: dst[x + y*8] = sum over z of src[y + z*8] * k[z][x] (the
+ * result comes out transposed, so two passes give rows and columns). */
+static void idct_pass(const int *src, int *dst, int last) {
+    for (int y = 0; y < 8; y++) {
+        int32_t s[8] = {0};
+        for (int z = 0; z < 8; z++) {
+            int32_t a = src[y + z * 8];
+            if (!a) continue;      /* most coefficients are zero */
+            const int32_t *k = scale_k + z * 8;
+            for (int x = 0; x < 8; x++) s[x] += mul_cut(a, k[x]);
+        }
+        if (last) for (int x = 0; x < 8; x++) dst[x + y * 8] = (s[x] + (1 << (IDCT_OSH - 1)) - 1) >> IDCT_OSH;
+        else for (int x = 0; x < 8; x++) dst[x + y * 8] = s[x];
+    }
+}
+
 static void idct(const int blk[64], int out[64]) {
-    int64_t tmp[64];
-    for (int y = 0; y < 8; y++)
-        for (int x = 0; x < 8; x++) {
-            int64_t s = 0;
-            for (int u = 0; u < 8; u++) s += (int64_t)blk[y * 8 + u] * scale[u * 8 + x];
-            tmp[y * 8 + x] = s;
-        }
-    for (int y = 0; y < 8; y++)
-        for (int x = 0; x < 8; x++) {
-            int64_t s = 0;
-            for (int v = 0; v < 8; v++) s += tmp[v * 8 + x] * scale[v * 8 + y];
-            s = (s + ((int64_t)1 << 31)) >> 32;   /* two 1.15 factors, /4 normalisation */
-            out[y * 8 + x] = (int)s;
-        }
+    int tmp[64];
+    idct_pass(blk, tmp, 0);
+    idct_pass(tmp, out, 1);
 }
 
 static int clamp8(int v) { return v < -128 ? -128 : (v > 127 ? 127 : v); }
@@ -151,28 +183,37 @@ static void block_to_buffer(void) {
         int bx = ((coef_pos - 2) & 1) * 8, by = ((coef_pos - 2) >> 1) * 8;
         uint8_t b24[64 * 3];
         uint16_t p15[64];
+        /* YCbCr to RGB with the documented factors in 8.8 fixed point
+         * (1.402 Cr, -0.3437 Cb - 0.7143 Cr, 1.772 Cb). Each product keeps
+         * 3 fraction bits (rounded down) and is added to Y; 24-bit output
+         * rounds that sum to 8 bits, 15-bit output straight to 5 bits.
+         * Fitted to the console's output (ps1-tests mdec/frame and
+         * mdec/step-by-step-log): with this all but 4 of the 19200 2x2
+         * pixel groups of the 24-bit frame are explained by whole-number Y,
+         * Cr and Cb. Rounding
+         * the green sum once leaves about 7% of green values one too high;
+         * 15-bit made from the rounded 8 bits differs in 2.5 times as many
+         * pixels. */
         for (int yy = 0; yy < 8; yy++)
             for (int xx = 0; xx < 8; xx++) {
-                /* YCbCr to RGB in 8.8 fixed point: 1.402 Cr, -0.3437 Cb
-                 * -0.7143 Cr, 1.772 Cb (the documented factors) */
                 int ci = ((by + yy) / 2) * 8 + (bx + xx) / 2;
-                int R = cr_px[ci], B = cb_px[ci];
-                int G = (-88 * B - 183 * R + 128) >> 8;
-                R = (359 * R + 128) >> 8; B = (454 * B + 128) >> 8;
-                int Y = px[yy * 8 + xx];
-                int r = clamp8(Y + R), g = clamp8(Y + G), b = clamp8(Y + B);
-                if (!out_signed) { r ^= 0x80; g ^= 0x80; b ^= 0x80; }
-                r &= 255; g &= 255; b &= 255;
+                int cr = cr_px[ci], cb = cb_px[ci], Y8 = px[yy * 8 + xx] * 8;
+                int s[3] = { Y8 + ((359 * cr) >> 5),
+                             Y8 + ((-88 * cb) >> 5) + ((-183 * cr) >> 5),
+                             Y8 + ((454 * cb) >> 5) };
                 int i = yy * 8 + xx;
-                b24[i * 3] = (uint8_t)r; b24[i * 3 + 1] = (uint8_t)g; b24[i * 3 + 2] = (uint8_t)b;
-                /* 8 to 5 bits rounds to nearest (saturating at 31):
-                 * measured against the console's 15-bit output, which is
-                 * on average half a step brighter than truncation */
-                int r5 = (r + 4) >> 3, g5 = (g + 4) >> 3, b5 = (b + 4) >> 3;
-                if (r5 > 31) r5 = 31;
-                if (g5 > 31) g5 = 31;
-                if (b5 > 31) b5 = 31;
-                p15[i] = (uint16_t)(r5 | (g5 << 5) | (b5 << 10) | (out_bit15 ? 0x8000 : 0));
+                uint16_t w = out_bit15 ? 0x8000 : 0;
+                for (int c = 0; c < 3; c++) {
+                    int v8 = clamp8((s[c] + 4) >> 3);
+                    int u = s[c] + 0x400;              /* unsigned 8.3 */
+                    u = u < 0 ? 0 : (u > 0x7FF ? 0x7FF : u);
+                    int v5 = (u + 32) >> 6;            /* to 5 bits, nearest */
+                    if (v5 > 31) v5 = 31;
+                    if (out_signed) v5 ^= 0x10; else v8 ^= 0x80;
+                    b24[i * 3 + c] = (uint8_t)v8;
+                    w |= (uint16_t)(v5 << (5 * c));
+                }
+                p15[i] = w;
             }
         if (out_depth == 2) bb_bytes(b24, sizeof b24);
         else for (int i = 0; i < 64; i += 2) bb_words[bb_n++] = p15[i] | ((uint32_t)p15[i + 1] << 16);
@@ -216,15 +257,16 @@ static void rle_halfword(uint16_t n) {
         rle_started = 1;
         memset(rle_blk, 0, sizeof rle_blk);
         rle_q = (n >> 10) & 63; rle_k = 0;
-        val = sign10(n & 0x3FF) * qt[0];
+        val = sign10(n & 0x3FF) * qt[0] * 2;
     } else {
         rle_k += ((n >> 10) & 63) + 1;
         if (rle_k > 63) { block_done(); return; }
-        val = (sign10(n & 0x3FF) * qt[rle_k] * rle_q + 4) / 8;
+        val = (sign10(n & 0x3FF) * qt[rle_k] * rle_q) >> 2;   /* /8, down to halves */
     }
-    if (rle_q == 0) val = sign10(n & 0x3FF) * 2;
-    if (val < -0x400) val = -0x400;
-    if (val > 0x3FF) val = 0x3FF;
+    /* coefficients in halves (see idct) */
+    if (rle_q == 0) val = sign10(n & 0x3FF) * 4;
+    if (val < -0x800) val = -0x800;
+    if (val > 0x7FF) val = 0x7FF;
     rle_blk[rle_q > 0 ? zagzig[rle_k] : rle_k] = val;
     if (rle_k >= 63) block_done();
 }
@@ -288,6 +330,8 @@ static void execute_table(void) {
         if (cmd & 1) memcpy(qt_c, b + 64, 64);
     } else if (op == 3) {
         memcpy(scale, in_buf, 128);
+        for (int i = 0; i < 64; i++)   /* sign and 13 bits of magnitude */
+            scale_k[i] = scale[i] < 0 ? -((-scale[i]) >> IDCT_KSH) : scale[i] >> IDCT_KSH;
     }
     busy = 0;
     last_word = 1;

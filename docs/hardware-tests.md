@@ -79,10 +79,10 @@ images are identical pixel for pixel.
 | gte/test-all | pass | 1150 of 1150 tests pass. The PCX output has one more line ("Total tests") than the reference log, which comes from an older build of the test. |
 | gte-fuzz | pass | All 149475 lines match. Fixed: depth-cue commands with sf=0 now wrap (FC - colour) to 32 bits before IR saturation, RTPT computes MAC0/IR0 and their flags for the last vector only, and the MVMVA far-colour bug (tx=2) also applies with the garbage matrix (mx=3). |
 | input/pad | can't run | Interactive pad viewer. |
-| mdec/4bit, mdec/8bit | fail | The block is now read out and the picture matches except 1 px (4-bit) and 2 px (8-bit), from IDCT rounding. The test asks for 0 blocks of 32 words (BCR 00000020h). As psx-spx documents, 0 means 10000h blocks, so the channel takes the 8 decoded words and stays busy, and the test reports a timeout. The reference log comes from an older build of the test that asked for 1 block of 8 words, so it says nothing about this case. 4-bit output now rounds to nearest, as the reference shows. |
-| mdec/frame (4 programs) | fail | The picture now decodes correctly. The cause of the noise: this encoder fills blocks up to coefficient 63 and writes no end code after them. The console ends the block there, but PCX read on into the next block, so every later block was garbage (`mdec.c:rle_halfword`). Game streams always end blocks with FE00h. CPU reads now return 8x8 blocks (DMA returns 16x16), and 15-bit output rounds to nearest. Left: 15-bit DMA 17733 px differ by one 5-bit step (was 76529); about 63% of 24-bit output bytes are exact and the rest are off by 1-3 (IDCT/colour fixed point, undocumented). Tried against the console's output and not better: the IDCT written in psx-spx (scale table cut to 13 bits, each pass rounded with +FFFh, /2000h; 55% of 24-bit bytes exact), and a search over rounding, intermediate precision, intermediate clipping, pass order and dequantisation rounding. The best fit for the 8-bit test's 64 output bytes (5 wrong, against 16 now) makes the frame much worse, so none of them was taken. The PIO variants stop before the last 16-pixel column: after the last word the program waits for the output FIFO to fill again. PCX's FIFO is empty there, and so is the console's in mdec/step-by-step-log (status 8604FFFFh after the last word), so the reference image probably comes from the DMA programs. The 24-bit PIO program does not reorder the 8x8 blocks, and the reference image is the DMA picture. |
+| mdec/4bit, mdec/8bit | fail | The block is now read out and the picture matches except 2 px (4-bit) and 3 px (8-bit), from IDCT rounding (1 and 2 before the IDCT change below; the 8-bit test's output bytes improved, 10 wrong instead of 16, but the remaining errors fall on 5-bit steps more often). The test asks for 0 blocks of 32 words (BCR 00000020h). As psx-spx documents, 0 means 10000h blocks, so the channel takes the 8 decoded words and stays busy, and the test reports a timeout. The reference log comes from an older build of the test that asked for 1 block of 8 words, so it says nothing about this case. 4-bit output now rounds to nearest, as the reference shows. |
+| mdec/frame (4 programs) | fail | The picture now decodes correctly. The cause of the noise: this encoder fills blocks up to coefficient 63 and writes no end code after them. The console ends the block there, but PCX read on into the next block, so every later block was garbage (`mdec.c:rle_halfword`). Game streams always end blocks with FE00h. CPU reads now return 8x8 blocks (DMA returns 16x16), and 15-bit output rounds to nearest. With the fitted IDCT and colour arithmetic (see MDEC arithmetic at the end) the differing pixels went from 17733 to 5372 (15-bit DMA), 20839 to 8977 (15-bit PIO), 58078 to 28394 (24-bit DMA) and 105397 to 100987 (24-bit PIO, see below); 82% of 24-bit output bytes are exact (was 63%), and nearly all the rest are off by 1. The PIO variants stop before the last 16-pixel column: after the last word the program waits for the output FIFO to fill again. PCX's FIFO is empty there, and so is the console's in mdec/step-by-step-log (status 8604FFFFh after the last word), so the reference image probably comes from the DMA programs. The 24-bit PIO program does not reorder the 8x8 blocks, and the reference image is the DMA picture. |
 | mdec/movie (2 programs) | fail | Decodes correctly now (same fix as mdec/frame). Which video frame is on screen at the snapshot depends on timing, so the pixel counts say little. |
-| mdec/step-by-step-log | fail | 1556 of 1639 lines match (was 198). The MDEC now decodes while the data arrives (`mdec.c:run`), and every status word in the log matches: FIFO full and empty, busy, both DMA requests, the current block and the word count, at every step. Left: 3 lines print the program's load addresses, which differ from the build that made the reference log; 80 lines are output words and the final hex dump, where some pixels differ by one 5-bit step (IDCT/colour fixed point, see mdec/frame). |
+| mdec/step-by-step-log | fail | 1598 of 1639 lines match (was 198; 1556 before the IDCT change). The MDEC now decodes while the data arrives (`mdec.c:run`), and every status word in the log matches: FIFO full and empty, busy, both DMA requests, the current block and the word count, at every step. Left: 3 lines print the program's load addresses, which differ from the build that made the reference log; 38 lines are output words and the final hex dump, where some pixels differ by one 5-bit step (IDCT rounding, see MDEC arithmetic at the end). |
 | spu/memory-transfer | fail | 7 checks pass, 2 fail by default (was 5 and 20). Fixed: a sync-mode-0 SPU transfer without the trigger bit starts on the SPU's DMA request and completes. By default DMA to and from SPU RAM is too fast (16 + 1 cycle per word). With `[timing] dma = 1` all 9 checks pass (8 of 10 lines; the other two are the program's addresses): 4 bus cycles per word, plus 60 per word while the SPU writes each block to SPU RAM, and the CPU runs between blocks. |
 | spu/ram-sandbox, spu/stereo, spu/toolbox | can't run | Interactive, or sound only. No reference. |
 | spu/test | pass | No reference log. The test writes each bit to 1F801D80h with 16-bit and then 32-bit accesses and prints a line for every value that does not read back. PCX prints none. The 32-bit accesses reach D80h and D82h as two halfwords. The program then runs the invalid opcode FC000000 on purpose ("Done, crashing now..."). That is the end of the test, not a bug in the SPU code. On the console nothing handles the exception and the BIOS hangs in A(40h) SystemErrorUnresolvedException. PCX did not stop there: it took the A(40h) entry of the function table at 300h for a game's handler, called it, ran blank kernel RAM as code and repeated the exception forever. Fixed in `cpu.c:raise_exc` and `bios.c`: only an entry the game has replaced counts as a handler, so PCX now stops with "unresolved CPU exception ... reserved instruction" at the end of the test. |
@@ -685,3 +685,42 @@ through the town look right and keep their frame rates (within 0.2 fps of
 the build before; Tekken 2 49.7, Silent Hill 24.9). Fast-forward speed is
 the same within the runs' spread (Tekken 3 fight, two runs each: 13.4 and
 12.4 s before, 14.1 and 12.6 s now, on a busy machine).
+
+## MDEC arithmetic
+
+psx-spx gives the steps (dequantisation, zigzag, a two-pass IDCT with the
+uploaded scale table, YCbCr to RGB with the factors 1.402, -0.3437,
+-0.7143, 1.772) but not the exact rounding. The rounding was fitted to
+mdec/frame. The 24-bit output gives the console's IDCT values: each 2x2
+group of pixels shares one Cr/Cb pair, so its 12 output bytes pin down
+four integer Y values and the pair. That works for all but 4 of the 19200
+groups. Every step below is the best of the variants tried (exact
+arithmetic, rounding or truncation at each step, intermediate precision,
+pass order) and is marked as fitted in `mdec.c`:
+
+| Step | Arithmetic | Evidence |
+|---|---|---|
+| Dequantisation | AC: (level * q * qscale) >> 2, in halves (the documented /8, kept to 1 fraction bit, floor); DC: level * q * 2 | exact or whole-number values match fewer IDCT outputs |
+| IDCT | scale table >> 2 (14 bits, toward zero); each product a * k >> 12, cut toward zero; the first pass keeps the sum; the second pass gives (sum + 15) >> 5 | 88% of Y and 93% of Cr/Cb values exact, the rest off by 1 (the IDCT written in psx-spx: 68% / 79%; exact arithmetic rounded once: 73% / 85%) |
+| YCbCr to RGB | R = Y + 359*Cr/256, G = Y - 88*Cb/256 - 183*Cr/256, B = Y + 454*Cb/256; each product >> 5 (3 fraction bits, floor), the sum + 4 >> 3 | matches all 666 Cr/Cb pairs in the frame for G; rounding once instead leaves 7% of G one too high |
+| 15-bit output | from the same 8.3 sum: (sum + 400h + 20h) >> 6, clamped to 0-31 | rounding the 8-bit value instead differs in 2.5 times as many pixels |
+
+The remaining errors are IDCT values off by 1, so some rounding inside the
+IDCT is still unknown. This also explains the small colour difference
+("off by a shade") seen in FMVs: most of it is gone, and what is left is
+off by at most one 8-bit step. mdec/4bit and mdec/8bit each have one more
+differing 5-bit pixel than before, although the 8-bit test's output bytes
+are better. The other order of the two passes would fix those two pixels
+but matches the frame and mdec/step-by-step-log less well, so it was not
+used. The new IDCT skips zero coefficients and uses 32-bit products. It
+takes 169 ns for a typical FMV block (the old one: 264 ns).
+
+Checked with the build before and after: the whole suite (no other test
+changes), the seven EU test games and Grand Theft Auto (USA) for 3000
+frames (`--fast --shot 100`), the Tekken 3 fight and Crash Bandicoot into
+N. Sanity Beach. FMV frames differ only by these small amounts and look
+the same; where Frogger and Breath of Fire IV show MDEC pictures
+later on, those shots differ the same way (at most 11 of 255 per channel). Frame rates and
+the XA sectors decoded and skipped are the same in every game. Crash
+Bandicoot's shots and the Tekken 3 fight's shots after its intro FMV are
+identical.

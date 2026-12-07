@@ -475,9 +475,9 @@ same code paths but were not run.
 
 | Item | Spec summary | Status | Where |
 |---|---|---|---|
-| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented | mdec.c:rle_halfword, idct |
-| Output depth 4/8/24/15 bit, signed, bit 15 | | implemented (15- and 4-bit round to nearest, as the console's output shows) | mdec.c:block_to_buffer |
-| YUV to RGB | documented factors; exact fixed point unknown | implemented (8.8 fixed point; with the IDCT, about 63% of 24-bit output bytes match the console exactly, the rest are off by 1-3; the IDCT in psx-spx and other roundings tried match less) | mdec.c:block_to_buffer |
+| Cmd 1 decode macroblocks (RLE, zigzag, quant, IDCT) | a block ends with FE00h, or once coefficient 63 is written | implemented (dequantised AC values kept in halves, (level*q*qscale)>>2; IDCT with the scale table cut to 14 bits, each product cut toward zero to 12 fraction bits, result /32 rounded; fitted to the ps1-tests frame: 88% of luma and 93% of chroma values exact, the rest off by 1) | mdec.c:rle_halfword, idct |
+| Output depth 4/8/24/15 bit, signed, bit 15 | | implemented (15-bit rounds to nearest from the 8.3 sum, not from the 8-bit value; 4-bit rounds to nearest; as the console's output shows) | mdec.c:block_to_buffer |
+| YUV to RGB | documented factors; exact fixed point unknown | implemented (factors 359, -88, -183, 454 /256; each product keeps 3 fraction bits, the sum is rounded once; fitted: matches every Y/Cr/Cb combination in the ps1-tests frame. 82% of 24-bit output bytes match the console, the rest are off by 1 from the IDCT) | mdec.c:block_to_buffer |
 | Cmd 2 quant tables (luma / chroma) | | implemented | mdec.c:execute_table |
 | Cmd 3 IDCT scale table | | implemented | mdec.c:execute_table |
 | Cmd 0, 4-7 (no function) | | partial (ignored) | mdec.c:mdec_write |
