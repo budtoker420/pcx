@@ -39,7 +39,8 @@ afterwards.
    pwsh -File tools\gpucheck.ps1 -Disc "<same cue>" -Scale 4
    ```
 
-   The reference renderer also draws at 4x, so this should pass the same way.
+   The reference renderer draws at any scale from 1 to 8, so this should pass the same way
+   at each (3x, 5x, 6x and 7x included).
 5. On a laptop or PC with more than one graphics chip, try each one:
 
    ```

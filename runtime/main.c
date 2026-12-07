@@ -302,13 +302,17 @@ void host_present(void) {
         int sc, stride;
         const uint16_t *src = gpu_display_buffer(&sc, &stride);
         int W = d.w * sc, H = d.h * sc, X0 = d.x * sc, Y0 = d.y * sc;
-        int wm = 1024 * sc - 1, hm = 512 * sc - 1;
+        int wn = 1024 * sc, hn = 512 * sc;   /* not powers of two at 3x, 5x, 6x, 7x */
+        /* g_frame holds 4096 x 2048: a bigger picture (640 x 480 at 8x) is
+         * kept at half size, every other pixel, as hw_capture does */
+        int step = W > 4096 || H > 2048 ? 2 : 1;
+        W /= step; H /= step;
         g_fw = W; g_fh = H;
         for (int y = 0; y < H; y++) {
-            const uint16_t *row = &src[(size_t)((Y0 + y) & hm) * stride];
+            const uint16_t *row = &src[(size_t)((Y0 + y * step) % hn) * stride];
             uint32_t *out = &g_frame[(size_t)y * W];
             for (int x = 0; x < W; x++) {
-                uint16_t p = row[(X0 + x) & wm];
+                uint16_t p = row[(X0 + x * step) % wn];
                 uint32_t r = (p & 31) << 3, g = ((p >> 5) & 31) << 3, b = ((p >> 10) & 31) << 3;
                 out[x] = (r << 16) | (g << 8) | b | (r >> 5 << 16) | (g >> 5 << 8) | (b >> 5);
             }

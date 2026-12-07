@@ -67,6 +67,10 @@ FOut vs_full(uint id : SV_VertexID) {
 uint word16(float4 c) { uint4 q = uint4(round(saturate(c) * float4(31, 31, 31, 1))); return q.r | (q.g << 5) | (q.b << 10) | (q.a << 15); }
 uint load16(int2 p) { p = int2(p.x & 1023, p.y & 511); return word16(vram.Load(int3(p * (int)scale, 0))); }
 
+/* a hi-res VRAM coordinate wrapped at the edges (1024 x 512 native pixels
+   times the scale, not a power of two at 3x, 5x, 6x, 7x) */
+int2 wraph(int2 h) { return int2(uint2(h) % uint2(1024 * scale, 512 * scale)); }
+
 static const int dith[16] = { -4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2 };
 
 /* floor(n / k) per component, exact for any sign */
@@ -97,7 +101,7 @@ POut ps_prim(VOut i) {
   bool textured = (misc & 1) != 0, raw = (misc & 2) != 0, dither = (misc & 4) != 0, semi = (misc & 16) != 0;
   uint pss = (misc >> 6) & 3, smode = (misc >> 29) & 3, mask = (misc >> 3) & 1;
   float3 c; bool ps = semi;
-  if ((misc & 32) && (word16(vram.Load(int3(hp.x & (1024 * scale - 1), hp.y & (512 * scale - 1), 0))) & 0x8000)) discard;   /* mask check */
+  if ((misc & 32) && (word16(vram.Load(int3(wraph(hp), 0))) & 0x8000)) discard;   /* mask check */
   if (textured) {
     int2 uvi; uint2 frac16;
     if (fixedp) {
@@ -140,7 +144,7 @@ POut ps_prim(VOut i) {
       if (old) t = word16(tcs.Load(int3(cp * (int)scale + int2(sub), 0)));
       else {
         int2 h = int2(a.x * scale + sub.x, a.y * scale + sub.y);
-        t = word16(vram.Load(int3(h.x & (1024 * scale - 1), h.y & (512 * scale - 1), 0)));
+        t = word16(vram.Load(int3(wraph(h), 0)));
       }
     }
     if (t == 0) discard;
@@ -204,7 +208,7 @@ float4 ps_display(float4 pos : SV_Position) : SV_Target0 {
     uint sh = (bx & 1) * 8;
     return float4((w >> sh) & 255, (w >> (sh + 8)) & 255, (w >> (sh + 16)) & 255, 255) / 255;
   }
-  int2 h = int2((rect.x * (int)scale + p.x) & (1024 * scale - 1), (rect.y * (int)scale + p.y) & (512 * scale - 1));
+  int2 h = wraph(int2(rect.x * (int)scale + p.x, rect.y * (int)scale + p.y));
   float3 c5 = round(saturate(vram.Load(int3(h, 0)).rgb) * 31);
   return float4((c5 * 8 + floor(c5 / 4)) / 255, 1);
 }

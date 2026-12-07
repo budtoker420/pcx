@@ -263,11 +263,13 @@ static DS cur_ds(void) {
  * recorded for this scaled copy, which is what gets displayed. Recorded
  * operations are replayed in parallel (interleaved row groups per thread)
  * at frame end and before anything that changes VRAM contents in bulk. */
-int g_gpu_scale = 1;                 /* requested scale: 1, 2 or 4 */
-static int hs = 1, hs_shift = 0;     /* active scale */
+int g_gpu_scale = 1;                 /* requested scale: 1..8 */
+static int hs = 1;                   /* active scale */
 static uint16_t *hv;
 static int hv_stride = 1024;
-#define HVP(x, y) (&hv[(size_t)((y) & ((512 << hs_shift) - 1)) * hv_stride + ((x) & (hv_stride - 1))])
+/* wrap a hi-res coordinate into 0..n-1 (n = 1024 * hs or 512 * hs: not a power of two at 3x, 5x, 6x, 7x) */
+static inline int hv_wrap(int v, int n) { if ((unsigned)v < (unsigned)n) return v; v %= n; return v < 0 ? v + n : v; }
+#define HVP(x, y) (&hv[(size_t)hv_wrap((y), 512 * hs) * hv_stride + hv_wrap((x), hv_stride)])
 
 static inline void put(const DS *st, uint16_t *p, uint16_t c, int semi, int smode) {
     if (st->mask_check && (*p & 0x8000)) return;
@@ -416,11 +418,19 @@ void gpu_tri_planes(const int X[3], const int Y[3], const int A[3][5], int32_t g
     }
 }
 
-static inline int32_t hires_at(int32_t base, int32_t gx, int32_t gy, int dx, int dy, int sh) {
-    if (!((dx | dy) & ((1 << sh) - 1)))   /* the native sample (and every pixel at 1x) */
-        return base + ((int32_t)((uint32_t)gx * (uint32_t)dx + (uint32_t)gy * (uint32_t)dy) >> sh);
-    uint32_t cx = (uint32_t)(2 * dx + 1 - (1 << sh)), cy = (uint32_t)(2 * dy + 1 - (1 << sh));
-    return base + ((int32_t)((uint32_t)gx * cx + (uint32_t)gy * cy) >> (sh + 1));
+/* floor(n / k) of the 32-bit value n (k > 0); sh = log2(k) when k is a power of two, else -1 */
+static inline int32_t fdiv32(int32_t n, int k, int sh) {
+    if (sh >= 0) return n >> sh;
+    int32_t q = n / k;
+    return q - (n % k < 0);
+}
+/* the planes are exact for any scale S >= 1 (any integer, not only powers of
+ * two); the D3D11 shader (plane() in gpu_d3d11.hlsl) divides the same way */
+static inline int32_t hires_at(int32_t base, int32_t gx, int32_t gy, int dx, int dy, int S, int sh, int nat) {
+    if (nat)   /* the native sample (and every pixel at 1x) */
+        return base + fdiv32((int32_t)((uint32_t)gx * (uint32_t)dx + (uint32_t)gy * (uint32_t)dy), S, sh);
+    uint32_t cx = (uint32_t)(2 * dx + 1 - S), cy = (uint32_t)(2 * dy + 1 - S);
+    return base + fdiv32((int32_t)((uint32_t)gx * cx + (uint32_t)gy * cy), 2 * S, sh >= 0 ? sh + 1 : -1);
 }
 
 /* The covered span x0..x1 of row y of a triangle (v1, v2 already ordered as
@@ -459,11 +469,12 @@ static void tri_bias(const Vtx *v0, const Vtx *v1, const Vtx *v2, int bias[3], i
     dd[0] = -(int64_t)(v2->y - v1->y); dd[1] = -(int64_t)(v0->y - v2->y); dd[2] = -(int64_t)(v1->y - v0->y);
 }
 
-/* Rasterize one triangle into buf (row stride `stride`) at scale 1<<sh.
+/* Rasterize one triangle into buf (row stride `stride`) at scale S (1..8).
  * Vertex coordinates are already in that buffer's pixel space. tt: texel
  * cache table (NULL: texels from VRAM). */
-static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *pal, const DS *st, uint16_t *buf, int stride, int sh, int tid, int nth,
+static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *pal, const DS *st, uint16_t *buf, int stride, int S, int tid, int nth,
                    const TcTab *tt) {
+    int sh = (S & (S - 1)) ? -1 : (S > 4 ? 3 : S > 2 ? 2 : S > 1 ? 1 : 0);   /* log2(S) or -1 */
     int minx = v0.x, maxx = v0.x, miny = v0.y, maxy = v0.y;
     if (v1.x < minx) minx = v1.x; if (v1.x > maxx) maxx = v1.x;
     if (v2.x < minx) minx = v2.x; if (v2.x > maxx) maxx = v2.x;
@@ -472,7 +483,7 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
     int64_t area = edge(&v0, &v1, v2.x, v2.y);
     if (area == 0) return;
     if (area < 0) { Vtx t = v1; v1 = v2; v2 = t; area = -area; }
-    int cx1 = st->da_x1 << sh, cy1 = st->da_y1 << sh, cx2 = ((st->da_x2 + 1) << sh) - 1, cy2 = ((st->da_y2 + 1) << sh) - 1;
+    int cx1 = st->da_x1 * S, cy1 = st->da_y1 * S, cx2 = (st->da_x2 + 1) * S - 1, cy2 = (st->da_y2 + 1) * S - 1;
     if (minx < cx1) minx = cx1;
     if (miny < cy1) miny = cy1;
     if (maxx > cx2) maxx = cx2;
@@ -483,7 +494,7 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
     int64_t dd[3];
     tri_bias(&v0, &v1, &v2, bias, dd);
 
-    int X[3] = { v0.x >> sh, v1.x >> sh, v2.x >> sh }, Y[3] = { v0.y >> sh, v1.y >> sh, v2.y >> sh };
+    int X[3] = { v0.x / S, v1.x / S, v2.x / S }, Y[3] = { v0.y / S, v1.y / S, v2.y / S };   /* exact: the vertices are native * S */
     int A[3][5] = { { v0.r, v0.g, v0.b, v0.u, v0.v }, { v1.r, v1.g, v1.b, v1.u, v1.v }, { v2.r, v2.g, v2.b, v2.u, v2.v } };
     int32_t gx[5], gy[5], base[5];
     gpu_tri_planes(X, Y, A, gx, gy, base);
@@ -508,31 +519,32 @@ static void raster(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa, const uint16_t *p
         int x0, x1;
         if (!tri_span(&v0, &v1, &v2, bias, dd, minx, maxx, y, &x0, &x1)) continue;
         uint16_t *row = buf + (size_t)y * stride;
-        int ny = y >> sh;
+        int ny = y / S;
         for (int x = x0; x <= x1; x++) {
             int32_t at[5];
+            int nat = S == 1 || ((x - v0.x) % S == 0 && (y - v0.y) % S == 0);   /* the native sample of its block */
             for (int k = 0; k < 5; k++)
-                at[k] = hires_at(base[k], gx[k], gy[k], x - v0.x, y - v0.y, sh);
+                at[k] = hires_at(base[k], gx[k], gy[k], x - v0.x, y - v0.y, S, sh, nat);
             int r = v0.r, g = v0.g, b = v0.b;
             if (pa->shaded) { r = at[0] >> 12; g = at[1] >> 12; b = at[2] >> 12; }
             uint16_t c;
             int semi = pa->semi;
-            int nx = x >> sh;   /* dither on the native pixel grid keeps the PS1 look */
+            int nx = x / S;   /* dither on the native pixel grid keeps the PS1 look */
             if (pa->textured) {
-                if (((x - v0.x) | (y - v0.y)) & ((1 << sh) - 1)) {   /* not the native sample */
+                if (!nat) {   /* not the native sample */
                     if (at[3] < ulo) at[3] = ulo; else if (at[3] > uhi) at[3] = uhi;
                     if (at[4] < vlo) at[4] = vlo; else if (at[4] > vhi) at[4] = vhi;
                 }
                 uint16_t t = texel(st, at[3] >> 12, at[4] >> 12, pa->tpx, pa->tpy, pa->depth, pal,
                                    tt, ((uint32_t)ny << 10) | (uint32_t)nx);
-                if (sh == 0) gpu_clk_pending += 1;
+                if (S == 1) gpu_clk_pending += 1;
                 if (!t) continue;
                 semi = semi && (t & 0x8000);
                 c = pa->raw ? t : modulate(t, r, g, b, nx, ny, dith);
             } else {
                 c = shade(r, g, b, nx, ny, dith);
             }
-            if (sh == 0) gpu_clk_pending += semi ? 2 : 1;
+            if (S == 1) gpu_clk_pending += semi ? 2 : 1;
             put(st, row + x, c, semi, pa->smode);
         }
     }
@@ -572,7 +584,7 @@ static HANDLE wk_thread[MAX_WORKERS], wk_go[MAX_WORKERS], wk_done[MAX_WORKERS];
 static volatile int wk_quit;
 
 static void block_rows(const HOp *o, int tid, int nth) {
-    int X = (o->u.blk.x & 1023) << hs_shift, Y = (o->u.blk.y & 511) << hs_shift;
+    int X = (o->u.blk.x & 1023) * hs, Y = (o->u.blk.y & 511) * hs;
     for (int j = 0; j < hs; j++) {
         int yy = Y + j;
         if (nth > 1 && ((yy >> 3) % nth) != tid) continue;
@@ -587,20 +599,20 @@ static void run_ops(int tid, int nth) {
         switch (o->type) {
         case OP_TRI: {
             Vtx v0 = o->u.tri.v[0], v1 = o->u.tri.v[1], v2 = o->u.tri.v[2];
-            v0.x <<= hs_shift; v0.y <<= hs_shift;
-            v1.x <<= hs_shift; v1.y <<= hs_shift;
-            v2.x <<= hs_shift; v2.y <<= hs_shift;
-            raster(v0, v1, v2, &o->u.tri.pa, pal_pool + (size_t)o->u.tri.pal * 256, &o->st, hv, hv_stride, hs_shift, tid, nth,
+            v0.x *= hs; v0.y *= hs;
+            v1.x *= hs; v1.y *= hs;
+            v2.x *= hs; v2.y *= hs;
+            raster(v0, v1, v2, &o->u.tri.pa, pal_pool + (size_t)o->u.tri.pal * 256, &o->st, hv, hv_stride, hs, tid, nth,
                    o->u.tri.tct >= 0 ? &tct_pool[o->u.tri.tct] : NULL);
             break;
         }
         case OP_BLOCK: block_rows(o, tid, nth); break;
         case OP_FILL: {
-            int X = o->u.fill.x << hs_shift, W = o->u.fill.w << hs_shift;
-            int Y = o->u.fill.y << hs_shift, H = o->u.fill.h << hs_shift;
+            int X = o->u.fill.x * hs, W = o->u.fill.w * hs;
+            int Y = o->u.fill.y * hs, H = o->u.fill.h * hs;
             for (int j = 0; j < H; j++) {
                 int yy = Y + j;
-                if (nth > 1 && (((yy & ((512 << hs_shift) - 1)) >> 3) % nth) != tid) continue;
+                if (nth > 1 && ((hv_wrap(yy, 512 * hs) >> 3) % nth) != tid) continue;
                 for (int i = 0; i < W; i++) *HVP(X + i, yy) = o->u.fill.c;
             }
             break;
@@ -797,8 +809,8 @@ static void tc_walk(const TcRec *r, int build) {
         int x0, x1;
         if (!tri_span(&v0, &v1, &v2, bias, dd, minx, maxx, py, &x0, &x1)) continue;
         for (int px = x0; px <= x1; px++) {
-            int32_t u = hires_at(base[3], gx[3], gy[3], px - v0.x, py - v0.y, 0);
-            int32_t v = hires_at(base[4], gx[4], gy[4], px - v0.x, py - v0.y, 0);
+            int32_t u = hires_at(base[3], gx[3], gy[3], px - v0.x, py - v0.y, 1, 0, 1);
+            int32_t v = hires_at(base[4], gx[4], gy[4], px - v0.x, py - v0.y, 1, 0, 1);
             tc_texaddr(st, u >> 12, v >> 12, r->tpx, r->tpy, r->depth, &x, &y);
             tc_access(x, y, ((uint32_t)py << 10) | (uint32_t)px, build);
         }
@@ -985,7 +997,7 @@ static void draw_triangle(Vtx v0, Vtx v1, Vtx v2, const PolyAttr *pa) {
         tc_hwflag = 0;
         return;
     }
-    raster(v0, v1, v2, pa, pal, &st, g_vram, 1024, 0, 0, 1, tt);
+    raster(v0, v1, v2, pa, pal, &st, g_vram, 1024, 1, 0, 1, tt);
     if (hs > 1) {
         HOp *o = new_op(OP_TRI);
         o->u.tri.v[0] = v0; o->u.tri.v[1] = v1; o->u.tri.v[2] = v2;
@@ -1009,7 +1021,7 @@ static inline void plot(int x, int y, uint16_t c, int semi, int smode) {
 
 /* direct (unrecorded) hires block write: only after hv_flush() */
 static void hv_block_set(int x, int y, uint16_t c) {
-    int X = (x & 1023) << hs_shift, Y = (y & 511) << hs_shift;
+    int X = (x & 1023) * hs, Y = (y & 511) * hs;
     for (int j = 0; j < hs; j++) {
         uint16_t *row = HVP(X, Y + j);
         for (int i = 0; i < hs; i++) row[i] = c;
@@ -1018,20 +1030,20 @@ static void hv_block_set(int x, int y, uint16_t c) {
 
 void gpu_set_scale(int s) {
     if (g_gpu_hw) { hw_set_scale(s); g_gpu_scale = hw_scale(); return; }   /* 1..8 */
-    if (s != 1 && s != 2 && s != 4) s = s > 4 ? 4 : 1;
-    int sh = s == 4 ? 2 : (s == 2 ? 1 : 0);
+    if (s < 1) s = 1;
+    if (s > 8) s = 8;
     if (s == hs && (hv || s == 1)) { g_gpu_scale = s; return; }
     hv_flush();
     free(hv);
     hv = NULL;
-    hs = s; hs_shift = sh; hv_stride = 1024 << sh;
+    hs = s; hv_stride = 1024 * s;
     g_gpu_scale = s;
     if (s > 1) {
         if (!ops) ops = malloc(sizeof(HOp) * MAX_OPS);
         if (!pal_pool) pal_pool = malloc(sizeof(uint16_t) * 256 * MAX_PALS);
         if (!tct_pool) tct_pool = malloc(sizeof(TcTab) * MAX_TCTS);
         workers_start();
-        hv = malloc((size_t)hv_stride * (512 << sh) * 2);
+        hv = malloc((size_t)hv_stride * (512 * s) * 2);
         for (int y = 0; y < 512; y++)
             for (int x = 0; x < 1024; x++) hv_block_set(x, y, VRAM(x, y));
     }
@@ -1463,13 +1475,13 @@ static void cmd_copy(void) {
     if (hs > 1) {
         hv_flush();
         /* copy the high-resolution pixels too, so copied 3D stays sharp */
-        int W = w << hs_shift;
+        int W = w * hs;
         uint16_t *tmp = malloc((size_t)W * 2);
-        for (int j = 0; j < (h << hs_shift); j++) {
-            int SY = (sy << hs_shift) + j, DY = (dy << hs_shift) + j;
-            for (int i = 0; i < W; i++) tmp[i] = *HVP((sx << hs_shift) + i, SY);
+        for (int j = 0; j < h * hs; j++) {
+            int SY = sy * hs + j, DY = dy * hs + j;
+            for (int i = 0; i < W; i++) tmp[i] = *HVP(sx * hs + i, SY);
             for (int i = 0; i < W; i++) {
-                uint16_t *p = HVP((dx << hs_shift) + i, DY);
+                uint16_t *p = HVP(dx * hs + i, DY);
                 if (mask_check && (*p & 0x8000)) continue;
                 *p = tmp[i] | (mask_set ? 0x8000 : 0);
             }

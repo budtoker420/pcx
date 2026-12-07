@@ -1314,5 +1314,5 @@ static void recover(void) {
         log_msg("d3d11: no device after the loss, continuing with %s GDI output", was_hw ? "the software renderer and" : "");
     }
     recovering = 0;
-    if (was_hw) gpu_set_scale(s);   /* g_gpu_hw is 0 now: software rendering from g_vram (up to 4x) */
+    if (was_hw) gpu_set_scale(s);   /* g_gpu_hw is 0 now: software rendering from g_vram (1x to 8x) */
 }

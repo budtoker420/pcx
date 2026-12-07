@@ -762,3 +762,7 @@ on separate cores, 1-2% more (the same as the spread between two copies of
 the old build). A program counter breakpoint is checked where the
 interpreter checks for hardware events, so it costs nothing until DCIC arms
 one.
+
+## Every scale from 1x to 8x
+
+The software renderer's high-resolution buffer and the D3D11 shader now take any scale from 1 to 8 (before, the software renderer fell back to 1x at 3x, 5x, 6x and 7x, and the shader wrapped scaled coordinates with a bit mask that is wrong when 1024 x scale is not a power of two). The ps1-tests gpu programs (400 frames, screenshot and VRAM image) gave byte-identical files in both renderers at 1x to 8x; Tekken 3 (fight, 3001 frames) did at 2x to 8x, and Crash Bandicoot (Sanity Beach) and Silent Hill (walking) at 3x, 5x and 6x. Before the change the hardware renderer at 3x differed from the 1x software picture in 11 of 14 programs, naturally, since the software renderer was not drawing at 3x. At 1x and 2x every screenshot and VRAM image is byte-identical to the build before, and the full ps1-tests run at 1x gives the same results in both renderers. Fast-forward speed (Crash Bandicoot, 2500 frames, hardware 1x and 4x, software 4x) is unchanged within the spread.
