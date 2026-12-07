@@ -184,7 +184,10 @@ uint32_t iop_io_rd(uint32_t pa, int size) {
         for (int i = 0; i < size; i++) v |= (uint32_t)cdvd_io_rd(pa - 0x1F402000u + (uint32_t)i) << (8 * i);
         return v;
     }
-    if (pa >= 0x1F900000u && pa < 0x1F900800u) { v = g_spu2[(pa & 0xFFF) >> 2] >> ((pa & 2) * 8); return size == 2 ? v & 0xFFFF : v; }
+    if (pa >= 0x1F900000u && pa < 0x1F901000u) {
+        if ((pa & 0x3FC) == 0x344 && pa < 0x1F900800u) return 0x80;   /* each core's STATX: always ready for data, never busy (a sound DMA completes at once), so the driver's polling ends */
+        v = g_spu2[(pa & 0xFFF) >> 2] >> ((pa & 2) * 8); return size == 2 ? v & 0xFFFF : v;
+    }
     if (pa >= 0x1F808200u && pa < 0x1F808300u) return g_sio2[(pa - 0x1F808200u) >> 2];
     if (pa >= 0x1F802000u && pa < 0x1F802100u) return g_dev9[(pa - 0x1F802000u) >> 2];
     if (pa >= 0x1F801000u && pa < 0x1F802000u) {
@@ -215,7 +218,7 @@ void iop_io_wr(uint32_t pa, int size, uint32_t v) {
     uint32_t a = pa & 0xFFFF;
     if (pa >= 0x1D000000u && pa < 0x1D010000u) { sif_reg_wr(1, pa & 0xFFFF, v); return; }
     if (pa >= 0x1F402000u && pa < 0x1F402100u) { for (int i = 0; i < size; i++) cdvd_io_wr(pa - 0x1F402000u + (uint32_t)i, (uint8_t)(v >> (8 * i))); return; }
-    if (pa >= 0x1F900000u && pa < 0x1F900800u) {
+    if (pa >= 0x1F900000u && pa < 0x1F901000u) {
         uint32_t *p = &g_spu2[(pa & 0xFFF) >> 2];
         if (size == 2) { int sh = (pa & 2) * 8; *p = (*p & ~(0xFFFFu << sh)) | ((v & 0xFFFF) << sh); } else *p = v;
         return;
