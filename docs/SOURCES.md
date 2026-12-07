@@ -86,6 +86,35 @@ tables published in psx-spx; they are not code:
   This suite is listed as the reference for checking behaviour. This
   coverage pass did not run it against PCX.
 
+## PlayStation 2 (Emotion Engine, runtime/ps2/)
+
+- **ps2tek** (psi-rockin): <https://psi-rockin.github.io/ps2tek/>. The EE memory
+  map (RAM, scratchpad, uncached and accelerated views, the I/O window), the
+  COP0 register list, and the list of COP1 and MMI instructions, including the
+  FPU's deviations from IEEE 754 (no NaN, Inf or denormals, round toward zero).
+- **MIPS III/IV instruction set manuals** (public) for the integer set, branch
+  likely, delay slots, LWL/LWR and friends, and the R5900 additions (three-operand
+  MULT/MULTU, MULT1/DIV1/MADD, the 128-bit LQ/SQ, MMI, MTSA/MFSA).
+- **ps2sdk** (ps2dev, AFL/BSD): only the public headers' facts, namely the EE
+  kernel syscall numbers, the thread and semaphore structures
+  (`ee_thread_t`, `ee_thread_status_t`, `ee_sema_t`), thread status and wait-type
+  values. No ps2sdk source was copied.
+- **ps2autotests** (unknownbrackets and contributors), ISC licence:
+  <https://github.com/unknownbrackets/ps2autotests>. Test programs and results
+  recorded on a real PlayStation 2. They run inside PCX through
+  `tools/ps2tests.py`; no file of the suite is in this repository. Their
+  `.expected` files were used to settle details the documents leave open: the
+  FPU flag bits and writable FCR31 mask, the rounding of division and square
+  root, the delayed visibility of the FPU condition bit to `bc1t`/`bc1f`, the
+  branch-in-delay-slot behaviour, the layout of HI/LO after PMADDH, PHMADH and
+  PHMSBH, SA as a byte count, and the performance counters (COP0 register 25).
+  The test ELFs are linked against the ps2sdk C library; running them showed
+  what its console output does (a SIF RPC to the IOP's FILEIO server), and
+  `runtime/ps2/ee_sif.c` answers those calls itself. The program binaries were
+  only run, not disassembled or copied.
+- No Sony BIOS, SDK, documentation or leaked material, and no code from
+  PCSX2 or any other emulator, was used.
+
 ## Not used
 
 The following were **not** used, consulted or referenced, for these documents

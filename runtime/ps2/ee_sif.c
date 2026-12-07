@@ -50,7 +50,7 @@ static void rpc_call(uint32_t src) {
     if (recv && rsize >= 4) ee_wr(recv, 4, (uint32_t)result);
     rpc_free(client);   /* the call is complete */
     { uint32_t fn = (uint32_t)ee_rd(client + 0x1C, 4);
-      if (fn) ee_call_guest(fn, (uint32_t)ee_rd(client + 0x20, 4)); }
+      if (fn) ee_call_guest(fn, (uint32_t)ee_rd(client + 0x20, 4), 0, 0); }
     ee_kernel_signal_sema((int)(int32_t)ee_rd(client + 8, 4));
 }
 

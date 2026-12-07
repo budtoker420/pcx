@@ -177,6 +177,13 @@ Games run without one. Profiles are not kept in git: write your own in
 - `--tty <file>` writes the program's console output (BIOS putchar, puts,
   printf, putc and write to fd 1) to a file unchanged; it is also in the log
   as `console:` lines. Output stops at 64 MB.
+- `--ps2-elf <file.elf>` (PlayStation 2, work in progress) runs a 32-bit MIPS
+  homebrew test program on the Emotion Engine interpreter with a small
+  high-level kernel, headless-friendly (`--fast --frames N`); its printf output
+  goes to `--tty`. There is no graphics output yet. `python -I
+  tools\ps2tests.py <ps2autotests folder> <scratch folder>` runs the
+  ps2autotests programs (ISC, not included) and compares them with their
+  recorded real-console output; see [docs/ps2-hardware.md](docs/ps2-hardware.md).
 - `python -I tools\ps1tests.py <suite folder> <scratch folder> [--cd <disc>]`
   runs the ps1-tests suite (MIT, not included) and compares it with the
   suite's real-hardware results; see [docs/hardware-tests.md](docs/hardware-tests.md).

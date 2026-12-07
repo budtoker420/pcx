@@ -1,7 +1,9 @@
 # PlayStation 2 support: plan
 
-Status: a plan. Nothing of the PS2 is implemented yet; PS2 discs are not run.
-Round R0 (the host/core split) only prepares the ground.
+Status: R0 (host/core split) and R2 (EE interpreter) are done; PS2 discs are not
+run yet. `pcx --ps2-elf file.elf` runs a homebrew test program on the EE and
+prints its text output. What is covered is in
+[ps2-hardware.md](ps2-hardware.md).
 
 ## Goals and approach
 
@@ -43,7 +45,7 @@ PS1 games: no game code in the program, no BIOS file to supply.
 | --- | --- |
 | R0 | Host split: `host.c`/`host.h`, the Core interface, the PS1 core behind it, a PS2 stub that reports "not supported yet". PS1 output unchanged. |
 | R1 | PS2 disc identification (SYSTEM.CNF, ISO and image scanning, picker). |
-| R2 | EE interpreter (MIPS R5900 with 128-bit registers, MMI, COP0/COP1). |
+| R2 | **Done.** EE interpreter (MIPS R5900 with 128-bit registers, MMI, COP0/COP1), the EE memory map, an HLE kernel (threads, semaphores, INTC handlers) and an ELF runner. 31 of 55 ps2autotests programs pass: all the EE CPU, MMI, FPU (all but one rsqrt row), thread, INTC and memory tests; the VU, DMA and GS ones wait for later rounds. |
 | R3 | DMAC, GIF and a basic GS software renderer (a homebrew triangle). |
 | R4 | VU0, VU1 and VIF. |
 | R5 | IOP, SIF, IRX loader, ROM-module HLE and CDVD: the Jak and Daxter (USA) boot logos. |
@@ -51,6 +53,12 @@ PS1 games: no game code in the program, no BIOS file to supply.
 | R7 | GS completeness: Jak and Daxter in game (slow). |
 | R8 | IPU (video decoding) and streaming. |
 | R9+ | EE and VU1 JIT; a Direct3D 11 GS renderer. |
+
+## Test programs
+
+`tools/ps2tests.py` runs ps2autotests (ISC licence, prebuilt ELFs and results
+recorded on a real PS2; downloaded separately, never committed) the way
+`tools/ps1tests.py` runs ps1-tests.
 
 ## Rules for this work
 

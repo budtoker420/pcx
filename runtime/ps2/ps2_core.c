@@ -64,12 +64,13 @@ static int ps2_boot(const char *disc_path) {
 static void ps2_run(void) {
     const int slice = 20000, per_frame = 4915200;   /* 294.912 MHz / 60 */
     for (;;) {
-        for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) ee_run_slice(slice);
+        for (int done = 0; done < per_frame && !g_ee.halted && !g_ee.idle && !ee_kernel_ended(); done += slice) ee_run_slice(slice);
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
             ee_tty_flush();
             if (host_headless()) return;
         }
+        ee_kernel_vblank();
         host_present();
         host_frame_pace();
         if (host_quit_requested()) return;

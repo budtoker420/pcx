@@ -100,6 +100,18 @@ static Thread *thread_by_id(int id) {
 static int is_ready(const Thread *t) { return t->used && t->status == TS_READY; }
 static void make_ready(Thread *t) { t->status = TS_READY; t->seq = ++g_seq; }
 
+/* ---- INTC handlers (VBLANK etc.): lists per cause, run by ee_kernel_vblank */
+#define MAX_HANDLERS 32
+typedef struct IntcHandler { int id; uint32_t func, arg; int v2; } IntcHandler;
+static IntcHandler g_ih[16][MAX_HANDLERS];
+static int g_ih_n[16];
+static uint32_t g_ih_enabled;     /* bit per cause (EnableIntc) */
+static int g_ih_next_id;
+static int any_handler_enabled(void) {
+    for (int c = 0; c < 16; c++) if (((g_ih_enabled >> c) & 1) && g_ih_n[c]) return 1;
+    return 0;
+}
+
 static int g_in_cb;   /* running a guest callback on behalf of "hardware": no thread switch until it returns */
 
 static void resched(void) {
@@ -112,13 +124,17 @@ static void resched(void) {
         if (best < 0 || t->prio < g_th[best].prio || (t->prio == g_th[best].prio && t->seq < g_th[best].seq)) best = i;
     }
     if (best < 0) {
-        /* nothing can run and there are no interrupts or alarms to wake anything */
-        if (!g_ended) LOG("ee: every thread is blocked: ending (current thread %d, status %d, wait type %d)", g_cur, g_th[g_cur].status, g_th[g_cur].wait_type);
-        g_ended = 1;
-        g_ee.halted = 1;
+        /* nothing can run: wait for an interrupt handler to wake something (see ee_kernel_vblank) */
+        if (!any_handler_enabled()) {
+            if (!g_ended) LOG("ee: every thread is blocked and nothing can wake one: ending (current thread %d, status %d, wait type %d)", g_cur, g_th[g_cur].status, g_th[g_cur].wait_type);
+            g_ended = 1;
+            g_ee.halted = 1;
+        }
+        g_ee.idle = 1;
         return;
     }
-    if (best == g_cur) return;
+    g_ee.idle = 0;
+    if (best == g_cur) { g_th[g_cur].status = TS_RUN; return; }
     Thread *c = &g_th[g_cur];
     if (c->used) {
         ctx_save(c);
@@ -148,11 +164,10 @@ static void ret(uint64_t v) { g_ee.r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
 static void ret_to_thread(Thread *t, uint64_t v) { t->r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
 
 /* Run guest code at addr(a0) to completion, as an interrupt handler would. */
-void ee_call_guest(uint32_t addr, uint32_t a0) {
+uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2) {
     EE saved = g_ee;
-    int in_delay = g_ee.branch_next;
-    (void)in_delay;
-    g_ee.r[4].d[0] = a0;
+    g_ee.idle = 0;
+    g_ee.r[4].d[0] = a0; g_ee.r[5].d[0] = a1; g_ee.r[6].d[0] = a2;
     g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)((uint32_t)g_ee.r[29].d[0] - 0x400u);
     g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
     ee_set_pc(addr);
@@ -161,9 +176,32 @@ void ee_call_guest(uint32_t addr, uint32_t a0) {
     g_in_cb--;
     uint64_t cycles = g_ee.cycles;
     int halted = g_ee.halted;
+    uint32_t result = (uint32_t)g_ee.r[2].d[0];
     g_ee = saved;
     g_ee.cycles = cycles;
     g_ee.halted = halted;
+    return result;
+}
+
+static void intc_dispatch(int cause) {
+    if (!((g_ih_enabled >> cause) & 1)) return;
+    IntcHandler list[MAX_HANDLERS];
+    int n = g_ih_n[cause];
+    memcpy(list, g_ih[cause], (size_t)n * sizeof list[0]);
+    for (int i = 0; i < n; i++) {
+        int32_t r = (int32_t)ee_call_guest(list[i].func, (uint32_t)cause, list[i].arg, 0);
+        if (r < 0) break;   /* a negative result ends the chain */
+    }
+}
+
+/* one video frame has passed: VBLANK start and end interrupts */
+void ee_kernel_vblank(void) {
+    if (g_ended) return;
+    ee_intc_raise((1u << 2) | (1u << 3));
+    intc_dispatch(2);
+    intc_dispatch(3);
+    g_in_cb = 0;
+    resched();
 }
 
 int ee_kernel_signal_sema(int id) {
@@ -191,9 +229,11 @@ int ee_syscall(void) {
     if (neg) n = -n;
     uint32_t a0 = (uint32_t)g_ee.r[4].d[0], a1 = (uint32_t)g_ee.r[5].d[0], a2 = (uint32_t)g_ee.r[6].d[0], a3 = (uint32_t)g_ee.r[7].d[0];
     uint32_t t0 = (uint32_t)g_ee.r[8].d[0];
-    (void)neg; (void)a3;
+    (void)t0;
     Thread *cur = &g_th[g_cur];
     static uint8_t warned[256];
+    /* a thread that suspended itself with nothing else to run carries on once the kernel next gets to reschedule */
+    if (cur->status == TS_SUSPEND && n != 0x30 && n != 0x31 && n != 0x2F) cur->status = TS_RUN;
     LOGN(2, "ee: syscall %#x (%X %X %X) in thread %d, ra %08X", n, a0, a1, a2, g_cur, (uint32_t)g_ee.r[31].d[0]);
 
     switch (n) {
@@ -212,7 +252,6 @@ int ee_syscall(void) {
         g_stack_base = stack;
         cur->gp = a0; cur->stack = stack; cur->stack_size = size;
         ret(stack + size - 0x10);
-        (void)t0; (void)a3;
         return 1;
     }
     case 0x3D:     /* SetupHeap(heap_start, heap_size) */
@@ -276,7 +315,7 @@ int ee_syscall(void) {
     }
     case 0x25: case 0x26: {   /* TerminateThread */
         Thread *t = thread_by_id((int)a0);
-        if (!t || a0 == 0 || t == cur) { ret(-1); return 1; }
+        if (!t || a0 == 0 || t == cur || t->status == TS_DORMANT) { ret(-1); return 1; }
         thread_release_wait(t, (int)a0);
         t->status = TS_DORMANT; t->prio = t->init_prio; t->wakeups = 0;
         ret((int)a0);
@@ -329,9 +368,9 @@ int ee_syscall(void) {
         return 1;
     }
     case 0x32: {   /* SleepThread */
-        if (cur->wakeups > 0) { cur->wakeups--; ret(0); return 1; }
+        if (cur->wakeups > 0) { cur->wakeups--; ret(g_cur); return 1; }
         cur->status = TS_WAIT; cur->wait_type = WT_SLEEP; cur->wait_id = 0;
-        ret(0);
+        ret(g_cur);
         resched();
         return 1;
     }
@@ -339,7 +378,7 @@ int ee_syscall(void) {
         Thread *t = thread_by_id((int)a0);
         if (!t || t == cur) { ret(-1); return 1; }
         if (t->status == TS_DORMANT) { ret(-1); return 1; }
-        if ((t->status & TS_WAIT) && t->wait_type == WT_SLEEP) { thread_release_wait(t, (int)a0); ret_to_thread(t, 0); }
+        if ((t->status & TS_WAIT) && t->wait_type == WT_SLEEP) { thread_release_wait(t, (int)a0); ret_to_thread(t, (int)a0); }
         else t->wakeups++;
         ret((int)a0);
         resched();
@@ -354,10 +393,15 @@ int ee_syscall(void) {
     }
     case 0x37: case 0x38: {   /* SuspendThread */
         Thread *t = thread_by_id((int)a0);
-        if (!t || t == cur || t->status == TS_DORMANT || (t->status & TS_SUSPEND)) { ret(-1); return 1; }
+        if (!t || t->status == TS_DORMANT || (t->status & TS_SUSPEND)) { ret(-1); return 1; }
         t->status |= TS_SUSPEND;
-        t->status &= ~TS_READY;
+        t->status &= ~(TS_READY | TS_RUN);
         ret((int)a0);
+        if (t == cur) {   /* suspending itself: another thread runs; with none, it simply carries on, still marked suspended */
+            int old = g_cur;
+            resched();
+            if (g_cur == old) g_ee.idle = 0;
+        }
         return 1;
     }
     case 0x39: case 0x3A: {   /* ResumeThread */
@@ -445,9 +489,29 @@ int ee_syscall(void) {
     case 0x7A: ret((int)ee_sif_reg_rd((int)a0 | 0x10000)); return 1;     /* SifGetReg */
     case 0x7E: ret(0); return 1;   /* MachineType */
     case 0x7F: ret(32 << 20); return 1;   /* GetMemorySize */
-    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x10: case 0x11:
-    case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: case 0x18: case 0x19:
-    case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+    case 0x10: {   /* AddIntcHandler(cause, handler, next); the negative number is AddIntcHandler2(.., arg) */
+        int c = (int)(a0 & 15), pos = g_ih_n[c];
+        if (g_ih_n[c] >= MAX_HANDLERS) { ret(-1); return 1; }
+        if (a2 == 0) pos = 0;
+        else if ((int32_t)a2 > 0) for (int i = 0; i < g_ih_n[c]; i++) if (g_ih[c][i].id == (int)a2) { pos = i; break; }
+        memmove(&g_ih[c][pos + 1], &g_ih[c][pos], (size_t)(g_ih_n[c] - pos) * sizeof(IntcHandler));
+        g_ih[c][pos].id = ++g_ih_next_id; g_ih[c][pos].func = a1; g_ih[c][pos].arg = a3; g_ih[c][pos].v2 = neg;
+        g_ih_n[c]++;
+        ret(g_ih[c][pos].id);
+        return 1;
+    }
+    case 0x11: {   /* RemoveIntcHandler(cause, id) */
+        int c = (int)(a0 & 15);
+        for (int i = 0; i < g_ih_n[c]; i++)
+            if (g_ih[c][i].id == (int)a1) { memmove(&g_ih[c][i], &g_ih[c][i + 1], (size_t)(g_ih_n[c] - i - 1) * sizeof(IntcHandler)); g_ih_n[c]--; break; }
+        ret(0);
+        return 1;
+    }
+    case 0x14: case 0x1A: g_ih_enabled |= 1u << (a0 & 15); ret(1); return 1;    /* EnableIntc */
+    case 0x15: case 0x1B: g_ih_enabled &= ~(1u << (a0 & 15)); ret(1); return 1; /* DisableIntc */
+    case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F:
+    case 0x12: case 0x13: case 0x16: case 0x17: case 0x18: case 0x19:
+    case 0x1C: case 0x1D: case 0x1E: case 0x1F:
         if (!warned[n]) { warned[n] = 1; LOG("ee: syscall %#x (interrupt/alarm setup) ignored", n); }
         ret(0);
         return 1;

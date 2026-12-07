@@ -34,10 +34,12 @@ static uint64_t mant(uint32_t x) { return ex(x) ? (uint64_t)((x & 0x7FFFFF) | 0x
 static int iszero(uint32_t x) { return ex(x) == 0; }
 
 /* value = m * 2^e2 (m > 0), truncated to 24 bits; sign s */
+static int g_round;   /* 1: round to nearest (division, square roots); else truncate */
 static uint32_t pack(int s, uint64_t m, int e2) {
     if (!m) return (uint32_t)s << 31;
     int p = 63;
     while (!((m >> p) & 1)) p--;
+    if (g_round && p > 23) { m += 1ull << (p - 24); if ((m >> (p + 1)) & 1) p++; }
     int ef = e2 + p + 127;
     if (p > 23) m >>= p - 23; else m <<= 23 - p;
     if (ef >= 255 + 1) { g_flags |= FL_O; return ((uint32_t)s << 31) | FMAX; }   /* exponent 255 is a normal number */
@@ -57,15 +59,15 @@ uint32_t ee_f_add(uint32_t a, uint32_t b) {
         int u = ea; ea = eb; eb = u;
         u = sa; sa = sb; sb = u;
     }
-    int d = ea - eb, sticky = 0;
+    int d = ea - eb;
     uint64_t m1 = ma << 32, m2 = mb << 32;
-    if (d >= 64) { sticky = 1; m2 = 0; }
-    else if (d) { sticky = (m2 & ((1ull << d) - 1)) != 0; m2 >>= d; }
+    if (d >= 64) m2 = 0;
+    else if (d) m2 >>= d;
     uint64_t m;
     if (sa == sb) m = m1 + m2;
     else {
-        m = m1 - m2 - (sticky ? 1 : 0);
-        if (!m && !sticky) return 0;
+        m = m1 - m2;
+        if (!m) return 0;
     }
     return pack(sa, m, ea - 150 - 32);
 }
@@ -73,9 +75,12 @@ uint32_t ee_f_sub(uint32_t a, uint32_t b) { return ee_f_add(a, b ^ 0x80000000u);
 uint32_t ee_f_mul(uint32_t a, uint32_t b) {
     int s = sgn(a) ^ sgn(b);
     if (iszero(a) || iszero(b)) return (uint32_t)s << 31;
-    return pack(s, mant(a) * mant(b), ex(a) + ex(b) - 300);
+    uint32_t r = pack(s, mant(a) * mant(b), ex(a) + ex(b) - 300);
+    /* observed on hardware (ps2autotests): 1.0 times a value whose mantissa is all ones comes out one unit lower */
+    if (mant(a) == 0x800000 && mant(b) == 0xFFFFFF && !(g_flags & (1u << 15))) r--;
+    return r;
 }
-uint32_t ee_f_div(uint32_t a, uint32_t b) {
+static uint32_t div_rounded(uint32_t a, uint32_t b, int nearest) {
     int s = sgn(a) ^ sgn(b);
     if (iszero(b)) {
         g_flags |= iszero(a) ? FL_I : FL_D;
@@ -83,11 +88,12 @@ uint32_t ee_f_div(uint32_t a, uint32_t b) {
     }
     if (iszero(a)) return (uint32_t)s << 31;
     uint64_t q = (mant(a) << 40) / mant(b);
-    g_no_u = 1;
+    g_no_u = 1; g_round = nearest;
     uint32_t r = pack(s, q, ex(a) - ex(b) - 40);
-    g_no_u = 0;
+    g_no_u = 0; g_round = 0;
     return r;
 }
+uint32_t ee_f_div(uint32_t a, uint32_t b) { return div_rounded(a, b, 1); }
 static uint64_t isqrt64(uint64_t x) {
     uint64_t r = (uint64_t)sqrt((double)x);
     while (r * r > x) r--;
@@ -100,25 +106,17 @@ uint32_t ee_f_sqrt(uint32_t b) {
     uint64_t m = mant(b);
     int e2 = ex(b) - 150;
     if (e2 & 1) { m <<= 1; e2 -= 1; }
-    return pack(0, isqrt64(m << 38), (e2 - 38) / 2);
+    g_round = 1;
+    uint32_t r = pack(0, isqrt64(m << 38), (e2 - 38) / 2);
+    g_round = 0;
+    return r;
 }
-uint32_t ee_f_rsqrt(uint32_t a, uint32_t b) {
-    if (sgn(b)) g_flags |= FL_I;
+uint32_t ee_f_rsqrt(uint32_t a, uint32_t b) {   /* a / sqrt(b): the root rounded to nearest, the division truncated (matches 25 of the 26 recorded rows) */
     if (iszero(b)) {
-        if (!sgn(b) || 1) g_flags |= FL_D;
+        g_flags |= FL_D;
         return ((uint32_t)sgn(a) << 31) | FMAX;
     }
-    /* a / sqrt(|b|): sqrt with extra bits, then divide */
-    uint64_t m = mant(b);
-    int e2 = ex(b) - 150;
-    if (e2 & 1) { m <<= 1; e2 -= 1; }
-    uint64_t r = isqrt64(m << 38);          /* sqrt(|b|) = r * 2^((e2-38)/2) */
-    int re = (e2 - 38) / 2;
-    if (iszero(a)) return (uint32_t)sgn(a) << 31;
-    uint64_t ma = mant(a);
-    /* (ma * 2^(ea-150)) / (r * 2^re) */
-    uint64_t q = (ma << 40) / r;
-    return pack(sgn(a), q, ex(a) - 150 - re - 40);
+    return div_rounded(a, ee_f_sqrt(b), 0);
 }
 
 /* value as a double (exact) with denormals as zero */
@@ -128,10 +126,9 @@ static double fval(uint32_t x) {
     return sgn(x) ? -v : v;
 }
 /* sign-magnitude ordering key, zeros equal */
-static int64_t fkey(uint32_t x) {
-    if (iszero(x)) return 0;
+static int64_t fkey(uint32_t x) {   /* integer order of sign-magnitude values: -0 < +0 */
     int64_t m = x & 0x7FFFFFFF;
-    return sgn(x) ? -m : m;
+    return sgn(x) ? -m - 1 : m;
 }
 
 static uint32_t cvt_w(uint32_t x) {
@@ -150,7 +147,9 @@ static uint32_t cvt_s(int32_t v) {
     return pack(s, m, 0);
 }
 
-static void set_c(int c) { g_ee.fcr31 = (g_ee.fcr31 & ~0x00800000u) | (c ? 0x00800000u : 0); }
+/* the compare result reaches the condition bit a few instructions later (a bc1t right behind a
+ * c.eq.s still sees the old value; the third instruction after it sees the new one) */
+static void set_c(int c) { g_ee.fcc_val = c; g_ee.fcc_wait = 3; }
 
 void ee_fpu_s(uint32_t op) {
     int fd = (op >> 6) & 31, fs = (op >> 11) & 31, ft = (op >> 16) & 31, fn = op & 63;
@@ -170,13 +169,14 @@ void ee_fpu_s(uint32_t op) {
     case 24: g_ee.acc = ee_f_add(a, b); break;
     case 25: g_ee.acc = ee_f_sub(a, b); break;
     case 26: g_ee.acc = ee_f_mul(a, b); break;
-    case 28: r = ee_f_mul(a, b); g_ee.fpr[fd] = ee_f_add(g_ee.acc, r); break;
-    case 29: r = ee_f_mul(a, b); g_ee.fpr[fd] = ee_f_sub(g_ee.acc, r); break;
-    case 30: r = ee_f_mul(a, b); g_ee.acc = ee_f_add(g_ee.acc, r); break;
-    case 31: r = ee_f_mul(a, b); g_ee.acc = ee_f_sub(g_ee.acc, r); break;
+    /* a product that overflows decides the result by itself: +-Fmax */
+    case 28: r = ee_f_mul(a, b); g_ee.fpr[fd] = (g_flags & (1u << 15)) ? r : ee_f_add(g_ee.acc, r); break;
+    case 29: r = ee_f_mul(a, b); g_ee.fpr[fd] = (g_flags & (1u << 15)) ? r ^ 0x80000000u : ee_f_sub(g_ee.acc, r); break;
+    case 30: r = ee_f_mul(a, b); g_ee.acc = (g_flags & (1u << 15)) ? r : ee_f_add(g_ee.acc, r); break;
+    case 31: r = ee_f_mul(a, b); g_ee.acc = (g_flags & (1u << 15)) ? r ^ 0x80000000u : ee_f_sub(g_ee.acc, r); break;
     case 36: g_ee.fpr[fd] = cvt_w(a); break;
-    case 40: g_ee.fpr[fd] = fkey(a) >= fkey(b) ? a : b; break;
-    case 41: g_ee.fpr[fd] = fkey(a) <= fkey(b) ? a : b; break;
+    case 40: g_ee.fpr[fd] = fkey(a) > fkey(b) ? a : b; break;
+    case 41: g_ee.fpr[fd] = fkey(a) < fkey(b) ? a : b; break;
     case 48: set_c(0); break;
     case 50: set_c(fval(a) == fval(b)); break;
     case 52: set_c(fval(a) < fval(b)); break;

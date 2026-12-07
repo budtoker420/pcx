@@ -134,6 +134,7 @@ static void mmi1(uint32_t op) {
     case 1: for (int i = 0; i < 4; i++) d.sw[i] = t.sw[i] == INT32_MIN ? INT32_MAX : t.sw[i] < 0 ? -t.sw[i] : t.sw[i]; break;
     case 2: for (int i = 0; i < 4; i++) d.w[i] = s.w[i] == t.w[i] ? ~0u : 0; break;
     case 3: for (int i = 0; i < 4; i++) d.sw[i] = s.sw[i] < t.sw[i] ? s.sw[i] : t.sw[i]; break;
+    case 4: for (int i = 0; i < 4; i++) { d.h[i] = s.h[i] - t.h[i]; d.h[4 + i] = s.h[4 + i] + t.h[4 + i]; } break;   /* PADSBH */
     case 5: for (int i = 0; i < 8; i++) d.sh[i] = t.sh[i] == INT16_MIN ? INT16_MAX : t.sh[i] < 0 ? -t.sh[i] : t.sh[i]; break;
     case 6: for (int i = 0; i < 8; i++) d.h[i] = s.h[i] == t.h[i] ? 0xFFFF : 0; break;
     case 7: for (int i = 0; i < 8; i++) d.sh[i] = s.sh[i] < t.sh[i] ? s.sh[i] : t.sh[i]; break;
@@ -148,7 +149,7 @@ static void mmi1(uint32_t op) {
     case 25: for (int i = 0; i < 16; i++) d.b[i] = usat8((int32_t)s.b[i] - t.b[i]); break;
     case 26: for (int i = 0; i < 8; i++) { d.b[2 * i] = t.b[8 + i]; d.b[2 * i + 1] = s.b[8 + i]; } break;   /* PEXTUB */
     case 27: {   /* QFSRV: funnel shift right by SA bits */
-        int sh = (int)(g_ee.sa & 0x7F);
+        int sh = (int)(g_ee.sa & 0xF) * 8;   /* SA counts bytes */
         if (sh == 0) d = t;
         else if (sh < 64) { d.d[0] = (t.d[0] >> sh) | (t.d[1] << (64 - sh)); d.d[1] = (t.d[1] >> sh) | (s.d[0] << (64 - sh)); }
         else if (sh == 64) { d.d[0] = t.d[1]; d.d[1] = s.d[0]; }
@@ -185,22 +186,24 @@ static void mmi2(uint32_t op) {
         for (int i = 0; i < 2; i++) { int64_t q, r; div32(s.sw[2 * i], t.sw[2 * i], &q, &r); e->lo.sd[i] = q; e->hi.sd[i] = r; }
         return;
     case 14: d.d[0] = t.d[0]; d.d[1] = s.d[0]; break;   /* PCPYLD */
-    case 16: case 20: case 28:   /* PMADDH, PMSUBH, PMULTH */
+    case 16: case 20: case 28: {   /* PMADDH, PMSUBH, PMULTH: product i lands in LO.w0, LO.w1, HI.w0, HI.w1, LO.w2, LO.w3, HI.w2, HI.w3 */
+        uint32_t *acc[8] = { &e->lo.w[0], &e->lo.w[1], &e->hi.w[0], &e->hi.w[1], &e->lo.w[2], &e->lo.w[3], &e->hi.w[2], &e->hi.w[3] };
         for (int i = 0; i < 8; i++) {
             int32_t p = (int32_t)s.sh[i] * t.sh[i];
-            uint32_t *acc = (i & 1) ? &e->hi.w[i >> 1] : &e->lo.w[i >> 1];
-            if (sa == 16) *acc += (uint32_t)p; else if (sa == 20) *acc -= (uint32_t)p; else *acc = (uint32_t)p;
+            if (sa == 16) *acc[i] += (uint32_t)p; else if (sa == 20) *acc[i] -= (uint32_t)p; else *acc[i] = (uint32_t)p;
         }
         d.w[0] = e->lo.w[0]; d.w[1] = e->hi.w[0]; d.w[2] = e->lo.w[2]; d.w[3] = e->hi.w[2];
         break;
-    case 17: case 21:   /* PHMADH, PHMSBH */
+    }
+    case 17: case 21:   /* PHMADH, PHMSBH: pair sums S_i to rd and LO.w0, HI.w0, LO.w2, HI.w2; the odd products (inverted for PHMSBH) to LO.w1, HI.w1, LO.w3, HI.w3 */
         for (int i = 0; i < 4; i++) {
             int32_t p0 = (int32_t)s.sh[2 * i] * t.sh[2 * i], p1 = (int32_t)s.sh[2 * i + 1] * t.sh[2 * i + 1];
-            uint32_t v = (uint32_t)(sa == 17 ? p0 + p1 : p1 - p0);
-            e->lo.w[i] = v;
-            e->hi.w[i] = v;
+            uint32_t sum = (uint32_t)(sa == 17 ? p0 + p1 : p1 - p0), odd = sa == 17 ? (uint32_t)p1 : ~(uint32_t)p1;
+            d.w[i] = sum;
+            uint32_t *main_ = (i & 1) ? &e->hi.w[i - 1] : &e->lo.w[i], *side = (i & 1) ? &e->hi.w[i] : &e->lo.w[i + 1];
+            *main_ = sum;
+            *side = odd;
         }
-        d.w[0] = e->lo.w[0]; d.w[1] = e->lo.w[1]; d.w[2] = e->lo.w[2]; d.w[3] = e->lo.w[3];
         break;
     case 18: d.d[0] = s.d[0] & t.d[0]; d.d[1] = s.d[1] & t.d[1]; break;   /* PAND */
     case 19: d.d[0] = s.d[0] ^ t.d[0]; d.d[1] = s.d[1] ^ t.d[1]; break;   /* PXOR */
@@ -320,10 +323,20 @@ static void cop0(uint32_t op) {
     EE *e = &g_ee;
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31;
     switch (rs) {
-    case 0:   /* MFC0 */
+    case 0:   /* MFC0 (register 25: MFPS when bit 0 of the encoding is clear, else MFPC) */
+        if (rd == C0_PERF) { if (rt) R(rt) = SEXT32((op & 1) ? e->pcr[(op >> 1) & 1] : e->pccr); break; }
         if (rt) R(rt) = SEXT32(e->cop0[rd]);
         break;
     case 4:   /* MTC0 */
+        if (rd == C0_PERF) {
+            if (op & 1) e->pcr[(op >> 1) & 1] = (uint32_t)R(rt);
+            else if (((op >> 1) & 31) == 0) {   /* MTPS: only specifier 0 writes */
+                e->pccr = (uint32_t)R(rt) & 0x800FFBFEu;
+                int on0 = (e->pccr & 0x1E) && ((e->pccr >> 5) & 31) == 1, on1 = (e->pccr & 0x7800) && ((e->pccr >> 15) & 31) == 1;
+                e->perf_en = (e->pccr >> 31) ? (on0 | (on1 << 1)) : 0;
+            }
+            break;
+        }
         switch (rd) {
         case C0_CAUSE: e->cop0[rd] = (e->cop0[rd] & ~0x300u) | ((uint32_t)R(rt) & 0x300u); break;
         case C0_PRID: break;
@@ -437,7 +450,7 @@ static void exec(uint32_t op) {
         case 38: if (rd) R(rd) = R(rs) ^ R(rt); break;
         case 39: if (rd) R(rd) = ~(R(rs) | R(rt)); break;
         case 40: if (rd) R(rd) = e->sa; break;
-        case 41: e->sa = R(rs) & 0x1F; break;   /* MTSA */
+        case 41: e->sa = R(rs) & 0xF; break;   /* MTSA */
         case 42: if (rd) R(rd) = (int64_t)R(rs) < (int64_t)R(rt); break;
         case 43: if (rd) R(rd) = R(rs) < R(rt); break;
         case 44: { int64_t s; if (add64ov((int64_t)R(rs), (int64_t)R(rt), &s)) OVF(0); if (rd) R(rd) = (uint64_t)s; break; }
@@ -475,8 +488,8 @@ static void exec(uint32_t op) {
         case 17: { int c = (int64_t)R(rs) >= 0; LINK(31); BRA(c); break; }
         case 18: { int c = (int64_t)R(rs) < 0; LINK(31); BRL(c); break; }
         case 19: { int c = (int64_t)R(rs) >= 0; LINK(31); BRL(c); break; }
-        case 24: e->sa = ((R(rs) ^ (uint64_t)(op & 0xFFFF)) & 15) << 3; break;   /* MTSAB */
-        case 25: e->sa = ((R(rs) ^ (uint64_t)(op & 0xFFFF)) & 7) << 4; break;                                                           /* MTSAH */
+        case 24: e->sa = (R(rs) ^ (uint64_t)(op & 0xFFFF)) & 15; break;   /* MTSAB */
+        case 25: e->sa = ((R(rs) ^ (uint64_t)(op & 0xFFFF)) & 7) << 1; break;                                                           /* MTSAH */
         default: ee_exception(10, 0); e->exc = 1; break;
         }
         break;
@@ -579,7 +592,7 @@ void ee_run_slice(int n) {
         const char *s = getenv("PCX_EE_TRACE"), *k = getenv("PCX_EE_TRACE_SKIP");
         trace = s ? atol(s) : 0; trace_skip = k ? (uint64_t)atoll(k) : 0;
     }
-    while (n-- > 0 && !e->halted) {
+    while (n-- > 0 && !e->halted && !e->idle) {
         g_ipc = e->pc;
         uint32_t op = ee_fetch(g_ipc);
         e->in_delay = e->branch_next;
@@ -590,6 +603,8 @@ void ee_run_slice(int n) {
         if (trace > 0 && e->cycles >= trace_skip) { trace--; LOG("ee: %08X: %08X  v0=%llX a0=%llX ra=%llX", g_ipc, op, (unsigned long long)R(2), (unsigned long long)R(4), (unsigned long long)R(31)); }
         e->cycles++;
         e->cop0[C0_COUNT]++;
+        if (e->perf_en) { e->pcr[0] += e->perf_en & 1; e->pcr[1] += (e->perf_en >> 1) & 1; }
+        if (e->fcc_wait && --e->fcc_wait == 0) e->fcr31 = (e->fcr31 & ~0x00800000u) | (e->fcc_val ? 0x00800000u : 0);
         exec(op);
         e->r[0].d[0] = e->r[0].d[1] = 0;
         if (e->branch_next && e->npc == g_ipc && !e->in_delay) {   /*  .: nothing can ever change it (no interrupts yet) */

@@ -30,6 +30,10 @@ typedef struct EE {
     int exc;                  /* a memory access raised an exception: abandon the instruction */
     uint64_t cycles;
     int halted;
+    int idle;                 /* every thread is waiting: nothing to execute until a handler wakes one */
+    uint32_t pccr, pcr[2];    /* performance counters (COP0 register 25: MFPS/MTPS/MFPC/MTPC) */
+    int perf_en;              /* bit 0: counter 0 counts cycles, bit 1: counter 1 */
+    int fcc_wait, fcc_val;    /* a compare result on its way to FCR31 bit 23 */
 } EE;
 
 extern EE g_ee;
@@ -63,7 +67,8 @@ int ee_syscall(void);                           /* the SYSCALL instruction: HLE 
 void ee_kernel_exit(int code);
 uint32_t ee_kernel_load_elf(const char *path);  /* 0 on failure, else the entry point */
 int ee_kernel_ended(void);
-void ee_call_guest(uint32_t addr, uint32_t a0); /* run a guest callback to completion */
+uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2);   /* run a guest callback to completion, returns v0 */
+void ee_kernel_vblank(void);                    /* one video frame passed: VBLANK interrupt handlers */
 int ee_kernel_signal_sema(int id);              /* what an interrupt handler's iSignalSema does */
 int ee_kernel_tick(void);                       /* called between slices */
 
