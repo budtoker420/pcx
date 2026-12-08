@@ -21,7 +21,7 @@
 #define FIFO_SZ (128 * 1024)
 
 /* interrupt reasons (register 08) */
-enum { IR_DATA = 1, IR_DONE = 2, IR_ACK = 4, IR_END = 8, IR_ERR = 0x10 };
+enum { IR_DONE = 1, IR_DATA = 2, IR_ACK = 4, IR_END = 8 };   /* CDVDMAN's handler: bit 0 = command complete (register 05 bit 0 tells if it failed), bit 1 = a sector is ready */
 /* drive status (register 0A), as libcdvd's sceCdStatus reports it */
 enum { ST_STOP = 0, ST_OPEN = 1, ST_SPIN = 2, ST_READ = 6, ST_PAUSE = 0x0A, ST_SEEK = 0x12, ST_ERR = 0x20 };
 enum { PH_IDLE, PH_WORK, PH_READ };
@@ -32,6 +32,7 @@ static uint8_t g_ncmd, g_nparam[16], g_nparams;
 static uint8_t g_sin[16], g_sins, g_sout[32], g_souts, g_sread;
 static int g_intr, g_error, g_status, g_phase, g_cmd;
 static int g_sbusy, g_detect;
+static int g_pend;                       /* the complete interrupt waits for the data to reach the IOP (cycles left before it is raised anyway) */
 static int g_wait;                       /* IOP cycles until the current phase step happens */
 static uint32_t g_pos;                   /* LSN under the laser */
 static uint32_t g_lsn, g_left;           /* next sector to read, sectors still to read */
@@ -45,7 +46,7 @@ static uint8_t bcd(int v) { return (uint8_t)((v / 10 << 4) | (v % 10)); }
 
 void cdvd_reset(void) {
     g_ncmd = g_nparams = g_sins = g_souts = g_sread = 0;
-    g_intr = g_error = g_sbusy = g_wait = g_fh = g_ft = g_fn = 0;
+    g_intr = g_error = g_pend = g_sbusy = g_wait = g_fh = g_ft = g_fn = 0;
     g_phase = PH_IDLE; g_pos = g_lsn = g_left = 0;
     g_status = ps2_disc_is_open() ? ST_SPIN : ST_STOP;
     g_detect = ps2_disc_is_open() ? 100 * MS : 0;     /* the drive takes a moment to recognise the disc */
@@ -53,7 +54,7 @@ void cdvd_reset(void) {
 }
 
 static void irq(int reason) { g_intr |= reason; iop_intc_raise(2); }
-static void fifo_clear(void) { g_fh = g_ft = g_fn = 0; }
+static void fifo_clear(void) { g_fh = g_ft = g_fn = g_pend = 0; }
 static void fifo_put(const uint8_t *p, int n) {
     for (int i = 0; i < n; i++) { g_fifo[g_ft] = p[i]; g_ft = (g_ft + 1) % FIFO_SZ; }
     g_fn += n;
@@ -89,9 +90,10 @@ static int seek_cycles(uint32_t lsn) {
 /* ------------------------------------------------------------ N commands */
 static void finish(int err) {
     g_phase = PH_IDLE;
-    if (err) { g_error = err; g_status = ST_ERR; irq(IR_DONE | IR_ERR); return; }
+    if (err) { g_error = err; g_status = ST_ERR; irq(IR_DONE); return; }
     g_error = 0;
-    irq(IR_DONE);
+    if (g_fn > 0) g_pend = 100 * MS;                       /* the data goes first: the driver checks it when the interrupt comes */
+    else irq(IR_DONE);
 }
 
 static void toc_data(void) {
@@ -118,7 +120,6 @@ static void toc_data(void) {
         p[0] = 0x41; p[2] = 0x01; p[8] = 0x02;                   /* track 1 starts at 00:02:00 */
         fifo_put(t, 1024);
     }
-    irq(IR_DATA);
 }
 
 static void read_sector(void) {
@@ -148,7 +149,6 @@ static void read_sector(void) {
         fifo_put(out, g_ssize);
     }
     g_lsn++; g_pos = g_lsn; g_left--;
-    irq(IR_DATA);
     if (!g_left) { g_status = ST_SPIN; finish(0); }
 }
 
@@ -208,6 +208,7 @@ static void ncommand(int cmd) {
 void cdvd_run(int cyc) {
     if (g_detect > 0 && (g_detect -= cyc) < 0) g_detect = 0;
     if (g_sbusy > 0) g_sbusy -= cyc;
+    if (g_pend > 0 && (g_pend -= cyc) <= 0) { g_pend = 0; irq(IR_DONE); }    /* nobody took the data: finish anyway */
     while (g_phase != PH_IDLE) {
         if (cyc < g_wait) { g_wait -= cyc; return; }
         cyc -= g_wait; g_wait = 0;
@@ -261,7 +262,7 @@ static void scommand(int cmd) {
 uint8_t cdvd_io_rd(uint32_t a) {
     switch (a & 0xFF) {
     case 0x04: return g_ncmd;
-    case 0x05: return g_phase == PH_IDLE ? 0x40 : 0x80;
+    case 0x05: return (uint8_t)((g_phase == PH_IDLE ? 0x40 : 0x80) | (g_error ? 1 : 0));   /* bit 0: the last command failed */
     case 0x06: return (uint8_t)g_error;
     case 0x07: return g_phase == PH_IDLE ? 0 : 1;
     case 0x08: return (uint8_t)g_intr;
@@ -296,5 +297,6 @@ int cdvd_dma_read(uint8_t *out, uint32_t bytes) {
     int n = g_fn < (int)bytes ? g_fn : (int)bytes;
     for (int i = 0; i < n; i++) { out[i] = g_fifo[g_fh]; g_fh = (g_fh + 1) % FIFO_SZ; }
     g_fn -= n;
+    if (g_pend > 0 && !g_fn) { g_pend = 0; irq(IR_DONE); }
     return n;
 }
