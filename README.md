@@ -17,8 +17,9 @@ game's code into native x64 code on first launch is planned.
 PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
-boot, but games are not playable yet: the first test disc reaches its boot
-screen, with no controllers or sound.
+boot, but games are not playable yet: the first test disc shows its boot
+screen, loads its code, sound bank and game data, then stays black because its
+drawing does not reach the displayed picture yet (round R7); no sound plays yet.
 
 | Round | Part | Status |
 |---|---|---|
@@ -27,7 +28,7 @@ screen, with no controllers or sound.
 | R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
-| R6 | Controllers, memory cards, sound | next |
+| R6 | Controllers, memory cards, sound | in progress: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank but plays no sound yet |
 | R7-R8 | GS completeness, video decoding | planned |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
 
