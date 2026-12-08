@@ -395,13 +395,15 @@ Register map (offsets in a core; the register layout is that of the ps2sdk
   TSA registers). Manual writes land in sound RAM at once, so STATX bit 10
   (manual transfer in progress) never shows. IOP DMA channel 4 (core 0) and 7
   (core 1) call `spu2_dma_write/read`, which take everything at once and make
-  STATX bit 10 (busy) read 1 for a few IOP cycles after each transfer. STATX
-  follows the PS1 SPU's status: bits 0-5 are ATTR bits 0-5, bit 7 is ATTR bit 5
-  (DMA request), bit 8 / 9 is DMA write / read mode, bit 10 is busy. The
-  sound library's reset waits for STATX & 0x7FF to read zero after it writes
-  ATTR = 0x8000, and its DMA-done handler waits for bit 7 while it still has
-  the DMA mode set; a constant 0x80 (the R5 stand-in) made the reset time out.
-  The ATTR DMA mode bits are plain storage; the driver clears them itself.
+  STATX read 0x80 always (the R5 stand-in's value: ready, never busy). The
+  sound library's reset writes ATTR = 0x8000 and then waits for STATX & 0x7FF
+  to read zero; with 0x80 it times out ("SPU:T/O [wait (reset)]", harmless)
+  and goes on, and its DMA-done handler needs bit 7. Reporting the PS1-style
+  status (bits 0-5 from ATTR, 0 when idle) lets the reset succeed, but then the
+  test disc's sound threads stall waiting for a thread wake-up that the IOP
+  thread scheduler of that time lost (a thread switch while interrupts were
+  off), so the constant 0x80 stays until that is fixed; the real idle value
+  is unknown. The ATTR DMA mode bits are plain storage.
 - **AutoDMA.** While ADMAS has a core's bit set, DMA writes are 1024-byte
   blocks (256 left samples, then 256 right) into the two MEMIN buffers at
   0x2000 (core 0) or 0x2400 (core 1) halfwords (left at +0, +0x100; right at
@@ -421,6 +423,6 @@ Register map (offsets in a core; the register layout is that of the ps2sdk
 
 Known gaps: the 4-tap FIR resampler and the reverb's real 48 kHz
 down/up-sampling, the capture buffers, the external CD/SPDIF inputs and
-volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX has no other bits (the IRQ flag, capture half);
+volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX has no real bits;
 voices start at the next sample instead of the hardware's key-on delay;
 timing is approximate.

@@ -35,7 +35,6 @@ typedef struct SCore {
     uint32_t endx, tsa, rv_cur;
     int32_t noise, noise_t;
     int32_t mv[2], mvc[2];            /* master volume and its sweep counters */
-    int dma_busy;                     /* IOP cycles until the DMA FIFO reads ready again */
     int a_wb, a_rb, a_rpos;           /* ADMA: buffer being written, buffer being read, read position */
     uint8_t a_full[2];
     uint32_t a_wfill;                 /* halfwords written into the current block */
@@ -358,7 +357,6 @@ static void out_sample(int16_t l, int16_t r) {
 }
 
 void spu2_run(int iop_cycles) {
-    for (int c = 0; c < 2; c++) if (g_c[c].dma_busy > 0) g_c[c].dma_busy -= iop_cycles;
     g_acc += iop_cycles;
     if (g_acc > 768 * 4096) g_acc = 768 * 4096;
     while (g_acc >= 768) {
@@ -395,14 +393,7 @@ uint16_t spu2_io_rd(uint32_t a) {
         case 0x1AC: { irq_chk(c, k->tsa, 1); uint16_t v = g_ram[k->tsa]; k->tsa = (k->tsa + 1) & 0xFFFFF; return v; }   /* manual read */
         case 0x340: return (uint16_t)k->endx;
         case 0x342: return (uint16_t)(k->endx >> 16) & 0xFF;
-        case 0x344: {   /* STATX as on the PS1 SPU: ATTR bits 0-5, bit 7 DMA request (ATTR bit 5), 8/9 DMA write/read, 10 busy while a transfer moves data */
-            uint16_t at = ATTR(c), st = at & 0x3F, m = (at >> 4) & 3;
-            if (at & 0x20) st |= 0x80;
-            if (m == 2) st |= 0x100;
-            if (m == 3) st |= 0x200;
-            if (k->dma_busy > 0) st |= 0x400;
-            return st;
-        }
+        case 0x344: return 0x80;   /* STATX: always "ready" (bit 7), never busy, as the R5 stand-in did. The sound library's reset waits for STATX & 0x7FF to be zero and times out (harmlessly, it logs "SPU:T/O" and goes on); its DMA-done handler needs bit 7. See docs/ps2-hardware.md */
         }
     }
     if (a >= 0x770 && a < 0x7B0 && ((a - 0x760) % 0x28 == 0x10 || (a - 0x760) % 0x28 == 0x12))   /* MVOLXL/R: the current master volume */
@@ -435,7 +426,7 @@ void spu2_io_wr(uint32_t a, uint16_t v) {
 /* DMA: sound RAM from IOP RAM at the transfer start address, or, while
  * ADMAS has this core's bit set, AutoDMA blocks (512 halfwords: 256 left then
  * 256 right) that wait for a free buffer. Normal transfers are taken at
- * once; STATX shows busy (bit 10) for a short while after each. */
+ * once. */
 int spu2_dma_write(int core, const uint16_t *data, uint32_t hw) {
     SCore *k = &g_c[core];
     if (!hw) return 0;
@@ -455,7 +446,6 @@ int spu2_dma_write(int core, const uint16_t *data, uint32_t hw) {
     { static int n; if (n++ < 12) LOG("spu2: core %d DMA write %u halfwords to %05X", core, hw, k->tsa * 2); }
     for (uint32_t i = 0; i < hw; i++) { g_ram[k->tsa] = data[i]; k->tsa = (k->tsa + 1) & 0xFFFFF; }
     RG(core, 0x1A8) = (uint16_t)(k->tsa >> 16); RG(core, 0x1AA) = (uint16_t)k->tsa;
-    k->dma_busy = (int)(hw > 1024 ? 4096 : hw * 4);
     return (int)hw;
 }
 int spu2_dma_read(int core, uint16_t *out, uint32_t hw) {
@@ -463,6 +453,5 @@ int spu2_dma_read(int core, uint16_t *out, uint32_t hw) {
     irq_chk(core, k->tsa, hw);
     for (uint32_t i = 0; i < hw; i++) { out[i] = g_ram[k->tsa]; k->tsa = (k->tsa + 1) & 0xFFFFF; }
     RG(core, 0x1A8) = (uint16_t)(k->tsa >> 16); RG(core, 0x1AA) = (uint16_t)k->tsa;
-    k->dma_busy = (int)(hw > 1024 ? 4096 : hw * 4);
     return (int)hw;
 }
