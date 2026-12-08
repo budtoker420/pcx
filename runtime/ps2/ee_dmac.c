@@ -68,6 +68,8 @@ static void update_irq(void) {
     g_irq_prev = now;
 }
 
+static int step(int ch, int max);
+
 /* ---- register access */
 uint32_t dmac_io_rd(uint32_t a) {
     a &= 0xFFFF;
@@ -113,6 +115,8 @@ void dmac_io_wr(uint32_t a, uint32_t v) {
                 int id = (int)((c->chcr >> 28) & 7);
                 c->tag_end = ((c->chcr >> 2) & 3) == 1 && c->qwc && (id == 0 || id == 7);   /* QWC pending: the tag in CHCR was the last read */
             } else if (!(v & CHCR_STR)) c->active = 0;   /* clearing STR stops the transfer */
+            /* the VIF/GIF channels start moving at once: code that starts an upload and calls the VU a few cycles later (without polling) relies on it */
+            if ((v & CHCR_STR) && !(old & CHCR_STR) && ch <= 2 && (g_ctrl & 1) && !(g_enabler & 0x10000)) step(ch, 128);
             break;
         }
         case 0x10: c->madr = v & ((ch == 8 || ch == 9) ? 0x7FFFFFF0u : 0xFFFFFFF0u); break;   /* the scratchpad channels drop bit 31 (hardware tests) */
