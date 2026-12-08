@@ -531,3 +531,50 @@ VDEC, FDEC and BDEC with a small motion compensator written in the harness (half
 prediction, skipped macroblocks): ten-frame streams match the reference within 2 levels on every sample, with no
 parse error. A guest program run in PCX (hand-assembled, DMA through channels 4 and 3, FDEC, IDEC, an INTC check) produced
 the same bytes as the harness.
+
+## Performance (R7)
+
+Measured on the test disc with `--fast --frames 1500` (about 25 s of guest time; the start-up, the first scenes and
+the first minute of play). Where the time went at the start of R7, from the built-in sampler (`PSX_PROFILE=1`, summarised by
+`tools/profile.py` against `build\pcx.map`): the EE interpreter about 53%, `gs_mem_rd`/`gs_mem_wr` (a division-heavy block
+lookup per pixel) 22%, the rest of the rasteriser and the read-out 14%, the IOP scheduler tick 4%.
+Result: 105-141 s before, 36-51 s after (the machine was shared with other work, so each figure is a range of runs); in a
+window the test disc went from about 11 to about 36 frames per second. Everything below is output-identical: the screenshots (every 100 frames), the SPU2 WAV (`PCX_SPU2_WAV`) and the
+`--tty` output of the 1500-frame run are byte for byte the same as before, and so are the ps2autotests results.
+
+- **EE memory access** (`ee_cpu.c`): fetches, loads and stores to main RAM through kuseg/kseg0/kseg1 go straight to
+  the RAM array (the test is the same one `xlate()` in `ee_mem.c` makes); everything else takes the general path. The
+  access size is a switch with fixed-size copies (a run-time-length `memcpy` was a library call, and a load built in a
+  zeroed temporary stalled on store forwarding). `g_ee` is 64-byte aligned: the compiler merges the `branch_next` and
+  `exc` flags into one 8-byte store, and at the old address that store straddled a 4 KB page and was the hottest
+  instruction in the program.
+- **Loop skipping** (`ee_loop.c`, `loop_hit()` in `ee_cpu.c`): the guest spends most of its time in busy-waits (poll a
+  DMA channel with a timeout counter, a software `for (i = 0; i < 1000; i++);` delay, wait for the vertical blank in
+  INTC_STAT). While a slice runs nothing but the EE can change RAM or those registers (the DMAC, timers, IOP and kernel
+  run between slices), so such a loop is determined by its own state. When the same backward branch has been taken eight
+  times in a row, one more iteration is run while its instructions are recorded, and the recording is executed
+  symbolically with every register and memory word as an affine function of the iteration number. The skip is applied
+  only if it is proven that (1) the instructions are of the kinds that can be expressed (add and subtract, compares,
+  loads and stores of words and doublewords at fixed addresses, branches, logic and shifts on constants), (2) after
+  one iteration each register and each word read before being written holds exactly what the next iteration starts with,
+  (3) for the iterations skipped every branch goes the same way, every compare gives the same answer and no 32-bit
+  result wraps, (4) every load outside main RAM is of INTC_STAT/MASK, a DMAC register or scratchpad (plain state), and
+  no store goes outside main RAM or into the loop's own code. Then up to as many iterations as the slice has left are
+  applied at once: registers become `c0 + c1 * k`, the stored words get the value of iteration `k - 1`, and the cycle
+  count, COP0 Count and the performance counters advance by `k` times the iteration length, so the guest cannot tell.
+  The slice still ends after the same number of instructions. A loop that cannot be proven is left to the interpreter
+  and remembered, so it is not analysed again. `PCX_NO_SPIN_SKIP=1` turns it off (a `PCX_EE_TRACE` run never skips).
+  This took the interpreted instructions of the 1500-frame run from 3.6 billion to 0.9 billion.
+- **GS** (`gs_mem.c`, `gs_draw.c`, `pcrtc.c`): the block lookup uses shifts instead of six divisions, and the
+  32-bit-per-pixel formats (CT32, CT24, Z32, Z24, nearly every pixel drawn) have a short path with constant page and block
+  sizes; the PCRTC reads the displayed row block by block (`gs_read_row`); a fragment only reads the old frame buffer
+  pixel when something uses it; sprites build the fixed part of the fragment once and compute texture coordinates per
+  column and per row; triangles step the integer edge functions and interpolate only the attributes they use;
+  `log2` is skipped when Q is exactly 1.
+
+Not done and what is next: the EE interpreter is still a switch-dispatch interpreter at roughly 10 ns per instruction
+on non-loop code (an indirect jump per instruction; a decoded-instruction cache or threaded dispatch would be the next
+step, a JIT is R9+); the rasteriser still handles each fragment through the general `frag()` (a span-based path for
+textured Z-tested alpha-blended sprites, the main load of this disc, would give the next 2x there);
+`hle_tick()` (IOP thread scheduler, `iop_thread.c`) scans every thread and alarm every 32 IOP cycles and now takes
+about 10% of the run: a cached next-wake time would remove it.
