@@ -151,8 +151,7 @@ static void texel(const Tex *t, int lvl, int iu, int iv, int o[4]) {
 }
 
 static void sample_level(const Tex *t, int lvl, double u, double v, int bilinear, int o[4]) {
-    double sc = 1.0 / (double)(1 << lvl);
-    u *= sc; v *= sc;
+    if (lvl) { double sc = 1.0 / (double)(1 << lvl); u *= sc; v *= sc; }   /* level 0: sc is 1.0, multiplying changes nothing */
     if (!bilinear) {
         texel(t, lvl, (int)floor(u), (int)floor(v), o);
     } else {

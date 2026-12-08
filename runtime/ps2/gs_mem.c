@@ -97,10 +97,30 @@ static inline int sub_word(int bx, int by, int *sub) {
     return w;
 }
 
+/* Byte offset of pixel (x, y) in the 32-bit-per-pixel formats (CT32, CT24, Z32, Z24: 64 x 32 pixel pages of 8 x 8
+ * pixel blocks, tab = the block order). The same as locate() followed by the word position inside the block, with
+ * the page and block sizes as constants: this is the path nearly every drawn pixel takes. */
+static inline uint32_t addr32(const uint8_t *tab, uint32_t bp, int bw, int x, int y) {
+    int ppr = bw < 1 ? 1 : bw;                     /* pages per row: bw * 64 pixels / 64 */
+    int page, blk;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    page = (y >> 5) * ppr + (x >> 6);
+    blk = tab[((y & 31) >> 3) * 8 + ((x & 63) >> 3)];
+    return (((bp + (uint32_t)page * 32 + (uint32_t)blk) & 0x3FFF) << 8) + (uint32_t)(((y & 7) >> 1) * 16 + k_col32[y & 1][x & 7]) * 4;
+}
+
 uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y) {
     const Fmt *f; int bx, by, w, sub; uint32_t base;
     if (!g_gs_mem) return 0;
-    mem_init();
+    if (!g_init) mem_init();     /* tested here so the per-pixel path makes no call */
+    switch (psm) {               /* the 32-bit formats take the short path above */
+    case GS_PSMCT32: return *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y));
+    case GS_PSMCT24: return *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y)) & 0xFFFFFF;
+    case GS_PSMZ32: return *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y));
+    case GS_PSMZ24: return *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y)) & 0xFFFFFF;
+    default: break;
+    }
     if (psm < 0 || psm >= 64 || !g_valid[psm]) return 0;
     f = &g_fmt[psm];
     base = locate(f, bp, bw, x, y, &bx, &by);
@@ -129,7 +149,17 @@ uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y) {
 void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v) {
     const Fmt *f; int bx, by, w, sub; uint32_t base;
     if (!g_gs_mem) return;
-    mem_init();
+    if (!g_init) mem_init();
+    switch (psm) {               /* the 32-bit formats take the short path (see addr32) */
+    case GS_PSMCT32: *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y)) = v; return;
+    case GS_PSMZ32: *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y)) = v; return;
+    case GS_PSMCT24: case GS_PSMZ24: {
+        uint32_t *p = (uint32_t *)(g_gs_mem + addr32(psm == GS_PSMCT24 ? &k_blk32[0][0] : &g_blk32z[0][0], bp, bw, x, y));
+        *p = (*p & 0xFF000000u) | (v & 0xFFFFFF);
+        return;
+    }
+    default: break;
+    }
     if (psm < 0 || psm >= 64 || !g_valid[psm]) return;
     f = &g_fmt[psm];
     base = locate(f, bp, bw, x, y, &bx, &by);
