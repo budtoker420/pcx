@@ -62,7 +62,8 @@ not included in this repository).
 | Destination chain (channel 8: cnt, cnts, end) | implemented | the tag comes from the scratchpad stream |
 | GIF (channel 2) | partial | quadwords go to gif_path3_write while gif_path3_ready; GIF-side timing is the GIF's |
 | VIF0, VIF1 (including VIF1 to memory, DIR 0) | implemented | R4: one quadword at a time to `vif_dma_write`, which returns 0 when the VIF's queue (4 quadwords VIF0, 8 VIF1) is full; the channel retries |
-| IPU, SIF0/1/2 channels | partial | transfers complete and consume memory but the data is dropped (logged once) until those units exist |
+| IPU_FROM (3), IPU_TO (4) | implemented | R8: one quadword at a time through `ipu_fifo_read` / `ipu_fifo_write`; an empty output FIFO or a full input FIFO stalls the channel (retried). While a command runs, the IPU also calls `dmac_ipu_pump` so the two 8-quadword FIFOs do not limit throughput to one slice per 8 quadwords. Chain mode works on channel 4; channel 3 is normal mode only |
+| SIF0/1/2 channels | implemented | see the IOP section |
 | MFIFO, stall control, cycle stealing, channel priority | missing | registers stored only |
 | Timing | approximate | one quadword per bus cycle (147.456 MHz), bursts of 8 per channel in turn; tag read 1 cycle; real memory latency is not modelled |
 
@@ -486,3 +487,47 @@ down/up-sampling, the capture buffers, the external CD/SPDIF inputs and
 volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX models bit 7 only;
 voices start at the next sample instead of the hardware's key-on delay;
 timing is approximate.
+
+## IPU (R8: runtime/ps2/ipu.c)
+
+The Image Processing Unit decodes MPEG-1/2 video for the FMV libraries. Files: `ipu.c` (registers, FIFOs, bit reader,
+commands), `ipu_vlc.c` (the variable length code tables), `ipu_dct.c` (scans, quantisation, IDCT, colour conversion),
+`ipu.h` and `ipu_dec.h`. Sources are in `docs/SOURCES.md`.
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| IPU_CMD (0x10002000), IPU_CTRL (+0x10), IPU_BP (+0x20), IPU_TOP (+0x30) | implemented | CTRL: IFC, OFC, CBP (set by BDEC/IDEC), ECD (invalid code), SCD (IDEC met a start code), IDP, AS, IVF, QST, MP1, PCT (writable), RST (writing 1 resets and raises the IPU interrupt if a command ran), BUSY. CMD reads the result of the last FDEC/VDEC, or the next 32 bits when data is in the FIFO and no command was sent yet (ps2tek). Bit 63 of CMD and TOP (word at +4) is BUSY; TOP's is also set when fewer than 32 bits are available. BP: bit position, IFC, FP (the 2-quadword internal buffer) |
+| Input FIFO (8 quadwords): DMA channel 4 and 128-bit writes to 0x10007010 | implemented | the bit reader keeps what a unit has read until the unit finishes, so a macroblock larger than the FIFO decodes; a unit that runs out of data is undone and retried when more arrives. A CPU write to a full FIFO runs the IPU until there is room (the real bus would stall) |
+| Output FIFO (8 quadwords): DMA channel 3 and 128-bit reads of 0x10007000 | implemented | a macroblock's output waits in an internal buffer and moves into the FIFO as it drains; the command ends when everything is in the FIFO. A CPU read of an empty FIFO runs the IPU until data appears, else reads zero |
+| BCLR | implemented | clears the FIFO and the buffer, sets BP |
+| IDEC | implemented | one slice: macroblock address increment, intra macroblock type (table B-2), optional DCT type bit (DTD), quantiser_scale_code, six blocks, IDCT, colour conversion to RGB32 or RGB16 (OFM), DTE dithering (RGB16), SGN; QSC from the command, updated by macroblock_quant; DC predictors reset at the start of the command; ends when the next 23 bits are zero (SCD set) |
+| BDEC | implemented | one macroblock: intra (MBI) or non-intra (reads the coded_block_pattern code, table B-9, and decodes only the coded blocks); DCR resets the DC predictors; DT (field DCT) puts the luma lines back in frame order; output is 6 blocks of 64 signed 16-bit samples (Y0 Y1 Y2 Y3 Cb Cr, 48 quadwords), intra samples clipped to 0..255, non-intra residuals to -256..255 |
+| VDEC | implemented | tables: macroblock address increment (34 = escape, add 33), macroblock type for I/P/B/D pictures (PCT), motion code (signed, sign bit read), DMV. Result bits: see "approximate" below |
+| FDEC | implemented | skips FB bits, result = next 32 bits (not consumed) |
+| SETIQ | implemented | 64 bytes in zigzag order into the intra (IQM 0) or non-intra matrix; defaults are the MPEG-2 default matrices |
+| SETVQ, PACK | approximate | SETVQ reads the 16-entry RGB16 palette (32 bytes). PACK takes RGB32 macroblocks and writes RGB16 (DTE dither) or INDX4 (nearest palette entry by squared RGB distance, low nibble first) |
+| CSC | implemented | reads MBC macroblocks of 4:2:0 bytes (Y 256, Cb 64, Cr 64) and writes RGB32 or RGB16 |
+| SETTH | implemented | TH0 (bits 0-8) and TH1 (bits 16-24); alpha = 0x00 if Y < TH0, 0x40 if Y < TH1, else 0x80 |
+| Decoding | implemented | MPEG-2 and MPEG-1 (MP1): zigzag and alternate scan (AS), intra VLC format (IVF, table B-15), linear and non-linear quantiser scale (QST), intra DC precision 8/9/10/11 bits, the first-coefficient rule for non-intra blocks, escape codes (MPEG-2 12-bit level, MPEG-1 8/16-bit), inverse quantisation with saturation, MPEG-2 mismatch control and the MPEG-1 oddification |
+| IDCT | implemented | separable, 13-bit constants, 64-bit second pass; against a double-precision reference over 1.28 million samples (dense and sparse blocks, coefficients up to +-2047) the largest error was 1 (a rounding tie) |
+| Interrupt | implemented | every command that finishes raises INTC bit 8 and calls the INTC handlers at the end of the slice |
+| Timing | approximate | IDEC 900 EE cycles a macroblock, BDEC 600, CSC and PACK 350, SETIQ 100, others at once; the output and input DMA beats cost 2 EE cycles each. Register reads while BUSY advance the IPU by the EE cycles that passed |
+
+Approximate or unverified against hardware (ps2tek does not give them): the bit layout of the VDEC macroblock-type
+result (this implementation returns flags: 1 intra, 2 pattern, 4 backward, 8 forward, 16 quant) and the value
+returned for the macroblock address escape; whether BDEC outputs field-DCT luma in frame order; the dither matrix
+({-4,0,-3,1},{2,-2,3,-1},{-3,1,-4,0},{3,-1,2,-2}); the RGB16 alpha bit (taken from alpha bit 6); the PACK nearest-colour
+rule; the CSC rounding (BT.601 with 7-bit coefficients, chroma replicated); that IPU_CTRL.RST keeps the quantiser
+matrices and thresholds; the busy times. Not implemented: D (DC-only) pictures beyond the one-bit macroblock type,
+4:2:2 and 4:4:4 chroma, IDEC macroblocks that skip addresses (the increment is decoded and ignored), the error
+conditions the hardware reports in ECD beyond an undecodable code.
+
+Verification (tests are throwaway programs in a scratch folder, not in the repository): the IPU files are compiled
+into a harness that feeds bitstreams made by an MPEG-2/MPEG-1 encoder and compares with an independent decoder.
+Intra pictures through IDEC (default and custom matrices, 8/9/10/11-bit DC, IVF, alternate scan, non-linear
+quantiser, field DCT, high bit rates with escapes, MPEG-1): all 16x16 macroblock rows decode with a largest RGB
+difference of 3 against the reference YCbCr converted by the same colour conversion. I, P and B pictures through
+VDEC, FDEC and BDEC with a small motion compensator written in the harness (half-sample vectors, bidirectional
+prediction, skipped macroblocks): ten-frame streams match the reference within 2 levels on every sample, with no
+parse error. A guest program run in PCX (hand-assembled, DMA through channels 4 and 3, FDEC, IDEC, an INTC check) produced
+the same bytes as the harness.

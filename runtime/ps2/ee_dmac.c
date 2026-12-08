@@ -1,6 +1,7 @@
 /* EE DMAC: the ten channels, D_CTRL/D_STAT/D_PCR/D_SQWC/D_RBSR/D_RBOR/D_STADR,
  * D_ENABLER/D_ENABLEW, normal, chain and interleave transfers, the scratchpad
- * channels with real data movement, GIF (channel 2) delivery, and the DMAC
+ * channels with real data movement, GIF (channel 2) delivery, the IPU channels (3 and 4, ipu.c; an
+ * 8-quadword FIFO each way, a full or empty FIFO stalls), and the DMAC
  * interrupt (INTC bit 1).
  *
  * Sources: ps2tek "DMAC" (registers, tag IDs, CPCOND, D_STAT semantics),
@@ -15,12 +16,12 @@
  *
  * Not implemented: MFIFO (D_RBSR/D_RBOR are stored only), stall control
  * (D_CTRL STS/STD, D_STADR stored only), cycle stealing/release period,
- * channel priority (D_PCR), IPU channel targets (data is consumed and
- * dropped, logged once), and the DMAC's bus-error conditions other than an
+ * channel priority (D_PCR), and the DMAC's bus-error conditions other than an
  * unmapped address. */
 #include <string.h>
 #include "ee.h"
 #include "ps2_hw.h"
+#include "ipu.h"
 
 typedef struct DCh {
     uint32_t chcr, madr, qwc, tadr, asr[2], sadr;
@@ -195,6 +196,10 @@ static int xfer(int ch, DCh *c, int nmax) {
             if (from ? !sif_ee_fifo_push(ch == 6 ? 1 : 3, (const uint32_t *)p) : !sif_ee_fifo_pop(ch == 5 ? 0 : 2, (uint32_t *)p)) break;
         } else if (ch <= 1 && (from || ch == 1)) {      /* VIF0/VIF1 (R4): the VIF may stall */
             if (!(from ? vif_dma_write(ch, (const uint64_t *)p, 1) : vif_dma_read((uint64_t *)p, 1))) break;
+        } else if (ch == 4) {                    /* IPU_TO: the IPU's input FIFO (8 quadwords); a full FIFO stalls */
+            if (!ipu_fifo_write(p)) break;
+        } else if (ch == 3) {                    /* IPU_FROM: the output FIFO; an empty one stalls */
+            if (!ipu_fifo_read(p)) break;
         } else if (from) {
             if (ch == 2) gif_path3_write((const uint64_t *)p, k);
             else if (ch == 9) for (int i = 0; i < k; i++) memcpy(g_ee_spr + ((c->sadr + (uint32_t)i * 16) & 0x3FFF), p + i * 16, 16);
@@ -282,6 +287,14 @@ static int step(int ch, int max) {
         cost += n;
     }
     return cost;
+}
+
+/* the IPU asks for its two channels to run now (its FIFOs are only 8 quadwords): bus cycles used */
+int dmac_ipu_pump(void) {
+    int n = 0;
+    if (!(g_ctrl & 1) || (g_enabler & 0x10000)) return 0;
+    for (int ch = 4; ch >= 3; ch--) if (g_ch[ch].active) n += step(ch, 8);
+    return n;
 }
 
 void dmac_run(int ee_cycles) {

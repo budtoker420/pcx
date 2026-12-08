@@ -11,6 +11,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "ipu.h"
 
 static const char *g_elf;
 static GameInfo g_elf_game;
@@ -102,7 +103,7 @@ static int ps2_boot(const char *disc_path) {
     ee_mem_init();
     int pal = 0;
     if (g_elf) {   /* homebrew: no disc */
-        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); spu2_reset(); iop_reset();
+        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); ipu_reset(); cdvd_reset(); spu2_reset(); iop_reset();
         ee_cpu_reset(0);
         ee_kernel_init();
         g_entry = ee_kernel_load_elf(g_elf);
@@ -110,7 +111,7 @@ static int ps2_boot(const char *disc_path) {
     } else {
         /* the disc is opened first so the drive starts with it; the console's video mode is set before the program runs */
         if (!ps2_disc_open(disc_path)) { host_fatal("The disc image could not be opened."); return 0; }
-        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); spu2_reset(); iop_reset();
+        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); ipu_reset(); cdvd_reset(); spu2_reset(); iop_reset();
         ee_cpu_reset(0);
         ee_kernel_init();
         g_entry = boot_disc(&pal);
@@ -132,7 +133,7 @@ static void ps2_run(void) {
         gs_vblank(0); timer_vblank(0); iop_vblank(0);
         for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
             if (!g_ee.idle) ee_run_slice(slice);
-            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice); ee_kernel_run(slice); iop_run(slice);
+            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice); ipu_run(slice); ee_kernel_run(slice); iop_run(slice);
         }
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);

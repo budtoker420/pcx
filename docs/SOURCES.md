@@ -258,3 +258,12 @@ psx-spx.
 ### PS2 SIO2 and controllers (`sio2.c`)
 
 - **ps2tek** (SIO2 registers, controller protocol) and the public **ps2sdk** pad headers and library sources (command numbers, pad id bytes, button order). The RECV1 values and the pad answers to the config commands follow the PS1 DualShock behaviour already in `sio.c`. No emulator source was read or copied.
+
+### PS2 IPU (`ipu.c`, `ipu_vlc.c`, `ipu_dct.c`)
+
+- **ps2tek** (psi-rockin.github.io/ps2tek, public): the IPU register layout (IPU_CMD, IPU_CTRL, IPU_BP, IPU_TOP and their bit fields), the command codes (BCLR, IDEC, BDEC, VDEC, FDEC, SETIQ, SETVQ, CSC, PACK, SETTH) and their option bits, the FIFO addresses and the DMA channels 3 and 4.
+- **ISO/IEC 13818-2 (MPEG-2 video) and ISO/IEC 11172-2 (MPEG-1 video)**: the syntax of slices and macroblocks, the variable length code tables B-1, B-2, B-3, B-4, B-9, B-10, B-11, B-12, B-13, B-14, B-15 and B-16 (the code values were read from the MPEG Software Simulation Group's published reference encoder tables, the standard's data reproduced as numbers, and checked by decoding encoder output; no program code was copied), the zigzag and alternate scans, the default quantiser matrices, the non-linear quantiser scale table, inverse quantisation (with the MPEG-2 mismatch control and the MPEG-1 oddification), the DC predictor and precision rules, and the IDCT definition (verified against a double-precision evaluation of it).
+- **ITU-R BT.601**: the YCbCr to RGB coefficients (rounded to 7 bits).
+- The dither matrix, the alpha thresholds rule, the RGB16 and PACK output details and the busy times are marked approximate in `docs/ps2-hardware.md`.
+- Verification used FFmpeg only as an external encoder and decoder program run on generated test pictures; none of its source was read or used. No emulator source (GPL or otherwise) was read or copied.
+

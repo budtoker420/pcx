@@ -5,6 +5,7 @@
 #include <string.h>
 #include "ee.h"
 #include "ps2_hw.h"
+#include "ipu.h"
 
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
@@ -55,6 +56,7 @@ void ee_tty_putc(int ch) {
 }
 
 void ee_intc_raise(uint32_t bits) { g_intc_stat |= bits; }
+uint64_t ipu_ee_clock(void) { return g_ee.cycles; }
 
 /* ---- I/O registers */
 uint32_t ee_io_rd(uint32_t pa, int size) {
@@ -67,6 +69,7 @@ uint32_t ee_io_rd(uint32_t pa, int size) {
     }
     if (a >= 0xF200 && a < 0xF300) return ee_sif_reg_rd((int)(a - 0xF200));
     if (a < 0x2000) return timer_io_rd(a);                                         /* timers */
+    if (a >= 0x2000 && a < 0x2040) return ipu_io_rd(a);                           /* IPU */
     if (a >= 0x3000 && a < 0x3800) return gif_io_rd(a);                            /* GIF */
     if (a >= 0x3800 && a < 0x4000) return vif_io_rd(a);                            /* VIF0, VIF1 */
     if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) return dmac_io_rd(a);   /* DMAC */
@@ -82,6 +85,7 @@ void ee_io_wr(uint32_t pa, int size, uint32_t v) {
     }
     if (a >= 0xF200 && a < 0xF300) { ee_sif_reg_wr((int)(a - 0xF200), v); return; }
     if (a < 0x2000) { timer_io_wr(a, v); return; }
+    if (a >= 0x2000 && a < 0x2040) { ipu_io_wr(a, v); return; }
     if (a >= 0x3000 && a < 0x3800) { gif_io_wr(a, v); return; }
     if (a >= 0x3800 && a < 0x4000) { vif_io_wr(a, v); return; }
     if ((a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590) { dmac_io_wr(a, v); return; }
@@ -177,6 +181,7 @@ void ee_wr(uint32_t va, int size, uint64_t v) {
 void ee_rd128(uint32_t va, Reg128 *out) {
     uint32_t o;
     MemKind k = xlate(va, &o);
+    if (k == M_IO && (o & 0xFFF0) == 0x7000) { ipu_cpu_read(out->b); return; }   /* IPU output FIFO */
     if (k == M_IO && ((o & 0xF000) == 0x4000 || (o & 0xF000) == 0x5000)) { vif_fifo_read((o >> 12) & 1, out->d); return; }   /* VIF FIFOs */
     if (k == M_IO) { for (int i = 0; i < 4; i++) out->w[i] = ee_io_rd(o + 4 * i, 4); return; }
     uint8_t *p = backing(k, o, 16);
@@ -186,6 +191,7 @@ void ee_rd128(uint32_t va, Reg128 *out) {
 void ee_wr128(uint32_t va, const Reg128 *v) {
     uint32_t o;
     MemKind k = xlate(va, &o);
+    if (k == M_IO && (o & 0xFFF0) == 0x7010) { ipu_cpu_write(v->b); return; }   /* IPU input FIFO */
     if (k == M_IO && (o & 0xF000) == 0x6000) { gif_path3_write(v->d, 1); return; }   /* GIF FIFO */
     if (k == M_IO && ((o & 0xF000) == 0x4000 || (o & 0xF000) == 0x5000)) { vif_fifo_write((o >> 12) & 1, v->d); return; }   /* VIF FIFOs */
     if (k == M_IO) { for (int i = 0; i < 4; i++) ee_io_wr(o + 4 * i, 4, v->w[i]); return; }
