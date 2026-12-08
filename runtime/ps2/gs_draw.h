@@ -16,6 +16,8 @@ int gs_psm_valid(int psm);
  * index byte/nibble, ...). bp is in 64-word blocks, bw in 64-pixel units. */
 uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y);
 void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v);
+/* n pixels of a row as gs_read_pixel (ps2_hw.h) gives them: the PCRTC read-out */
+void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out);
 
 /* transfer registers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53) */
 void gs_trx_reg(int reg, uint64_t v);

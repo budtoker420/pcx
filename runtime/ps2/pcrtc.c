@@ -18,6 +18,7 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "gs_draw.h"
 
 typedef struct Circuit {
     int en;
@@ -63,8 +64,13 @@ void gs_present(HostFrame *f) {
     }
     int alp = (int)(pmode >> 8 & 0xFF), mmod = (int)(pmode >> 5 & 1), slbg = (int)(pmode >> 7 & 1);
     int rdx = c[ref].dx, rdy = c[ref].dy, rmh = c[ref].magh + 1, rmv = c[ref].magv + 1;
+    static uint32_t refrow[4096];   /* the reference circuit's source row, read in one go (w <= 4096 here) */
     for (int y = 0; y < h; y++) {
         uint32_t *row = f->px + (size_t)y * w;
+        if (c[ref].en) {   /* the same pixels sample() would read one by one for n == ref */
+            const Circuit *r = &c[ref];
+            gs_read_row((int)r->psm, r->fbp * 32u, (int)r->fbw, (int)r->dbx, (int)r->dby + (frame_rep ? y >> 1 : y), w, refrow);
+        }
         for (int x = 0; x < w; x++) {
             uint32_t col[2]; int have[2] = { 0, 0 }, a1 = 0x80;
             int px = rdx + x * rmh, py = rdy + y * rmv;                /* the position in display (VCK/line) units */
@@ -78,7 +84,7 @@ void gs_present(HostFrame *f) {
                     sx = dx / (c[n].magh + 1); sy = dy / (c[n].magv + 1);
                     if (sx >= (c[n].dw + 1) / (c[n].magh + 1) || sy >= (c[n].dh + 1) / (c[n].magv + 1)) continue;
                 }
-                uint32_t p = sample(&c[n], sx, sy, frame_rep);
+                uint32_t p = n == ref ? refrow[x] : sample(&c[n], sx, sy, frame_rep);
                 have[n] = 1;
                 col[n] = (p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF);
                 if (n == 0) a1 = (int)(p >> 24);

@@ -30,16 +30,21 @@ static uint8_t g_blk32z[4][8], g_blk16z[8][4];
 static const uint8_t k_col32[2][8] = { {0,1,4,5,8,9,12,13}, {2,3,6,7,10,11,14,15} };
 
 enum { K32, K16, K8, K4 };
-typedef struct { int kind, pw, ph, bwid, bhei; const uint8_t *tab; } Fmt;
+/* page and block sizes are powers of two: the *_sh fields are their log2 so locate() shifts instead of dividing */
+typedef struct { int kind, pw, ph, bwid, bhei; int pw_sh, ph_sh, bwid_sh, bhei_sh, bcols_sh; const uint8_t *tab; } Fmt;
 static Fmt g_fmt[64];
 static uint8_t g_valid[64];
 static int g_init;
+
+static int ilog2(int v) { int n = 0; while (v > 1) { v >>= 1; n++; } return n; }
 
 static void fmt_set(int psm, int kind, const uint8_t *tab) {
     static const int dim[4][4] = { {64,32,8,8}, {64,64,16,8}, {128,64,16,16}, {128,128,32,16} };
     Fmt *f = &g_fmt[psm];
     f->kind = kind; f->pw = dim[kind][0]; f->ph = dim[kind][1];
     f->bwid = dim[kind][2]; f->bhei = dim[kind][3]; f->tab = tab;
+    f->pw_sh = ilog2(f->pw); f->ph_sh = ilog2(f->ph); f->bwid_sh = ilog2(f->bwid); f->bhei_sh = ilog2(f->bhei);
+    f->bcols_sh = f->pw_sh - f->bwid_sh;
     g_valid[psm] = 1;
 }
 
@@ -70,15 +75,15 @@ int gs_psm_valid(int psm) { mem_init(); return psm >= 0 && psm < 64 && g_valid[p
 
 /* Byte offset of the block holding pixel (x, y), and the position inside it. */
 static uint32_t locate(const Fmt *f, uint32_t bp, int bw, int x, int y, int *bx, int *by) {
-    int ppr = (bw * 64) / f->pw;
+    int ppr = (bw * 64) >> f->pw_sh;      /* pages per row (x, y >= 0 here, so shifts equal the divisions) */
     int page, px, py, blk;
     if (ppr < 1) ppr = 1;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    page = (y / f->ph) * ppr + x / f->pw;
-    px = x % f->pw; py = y % f->ph;
-    blk = f->tab[(py / f->bhei) * (f->pw / f->bwid) + px / f->bwid];
-    *bx = px % f->bwid; *by = py % f->bhei;
+    page = (y >> f->ph_sh) * ppr + (x >> f->pw_sh);
+    px = x & (f->pw - 1); py = y & (f->ph - 1);
+    blk = f->tab[(py >> f->bhei_sh << f->bcols_sh) + (px >> f->bwid_sh)];
+    *bx = px & (f->bwid - 1); *by = py & (f->bhei - 1);
     return ((bp + (uint32_t)page * 32 + (uint32_t)blk) & 0x3FFF) * 256;
 }
 
@@ -169,6 +174,44 @@ uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) {
     case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
         return ((v & 0x8000) ? 0x80000000u : 0) | ((v & 0x7C00) << 9) | ((v & 0x3E0) << 6) | ((v & 0x1F) << 3);
     default: return v;
+    }
+}
+
+/* n pixels of one row starting at (x, y), each as gs_read_pixel gives it. The formats a display uses (CT32, CT24, CT16, CT16S) work block by block:
+ * the block is located once for the (up to 16) pixels of the row that fall in it. The other formats, and negative coordinates, take the per-pixel path, so the result is always the same. */
+void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out) {
+    const Fmt *f; int i = 0;
+    mem_init();
+    f = (psm >= 0 && psm < 64) ? &g_fmt[psm] : NULL;
+    if (!g_gs_mem || !f || !g_valid[psm] || x < 0 || y < 0 ||
+        (psm != GS_PSMCT32 && psm != GS_PSMCT24 && psm != GS_PSMCT16 && psm != GS_PSMCT16S)) {
+        for (; i < n; i++) out[i] = gs_read_pixel(psm, bp, bw, x + i, y);
+        return;
+    }
+    while (i < n) {
+        int bx, by, run, j;
+        uint32_t base = locate(f, bp, bw, x + i, y, &bx, &by);
+        const uint8_t *col = k_col32[by & 1];
+        run = f->bwid - bx;
+        if (run > n - i) run = n - i;
+        if (f->kind == K32) {
+            const uint8_t *rb = g_gs_mem + base + (by >> 1) * 64;
+            for (j = 0; j < run; j++) out[i + j] = *(const uint32_t *)(rb + col[bx + j] * 4);
+        } else {
+            const uint8_t *rb = g_gs_mem + base + (by >> 1) * 32 * 2;
+            for (j = 0; j < run; j++) { int b = bx + j; out[i + j] = *(const uint16_t *)(rb + (col[b & 7] * 2 + (b >> 3)) * 2); }
+        }
+        i += run;
+    }
+    for (i = 0; i < n; i++) {   /* the same conversions as gs_read_pixel (the per-pixel path above already did them) */
+        uint32_t v = out[i];
+        switch (psm) {
+        case GS_PSMCT24: case GS_PSMZ24: v = 0x80000000u | (v & 0xFFFFFF); break;
+        case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
+            v = ((v & 0x8000) ? 0x80000000u : 0) | ((v & 0x7C00) << 9) | ((v & 0x3E0) << 6) | ((v & 0x1F) << 3); break;
+        default: break;
+        }
+        out[i] = v;
     }
 }
 
