@@ -251,6 +251,10 @@ psx-spx.
   relocations, as publicly documented.
 - No emulator source (GPL or otherwise) was read or copied.
 
+### PS2 memory cards (`memcard.c`)
+
+- **ps2tek** (memory card command list: probe, page set, read, write, erase, specs, terminator, the F-series auth names; packet lengths) and the public **ps2sdk** MCMAN/SECRMAN headers and library descriptions (page and block sizes, the SECRMAN export names). The raw image layout (512 + 16 bytes a page, 8,650,752 bytes) and the 3-byte-per-128-byte Hamming ECC follow the public memory card file-system and tool descriptions. SECRMAN's card authentication is replaced by HLE that reports success; no key or MagicGate material is used. No emulator source was read or copied.
+
 ### PS2 SIO2 and controllers (`sio2.c`)
 
 - **ps2tek** (SIO2 registers, controller protocol) and the public **ps2sdk** pad headers and library sources (command numbers, pad id bytes, button order). The RECV1 values and the pad answers to the config commands follow the PS1 DualShock behaviour already in `sio.c`. No emulator source was read or copied.

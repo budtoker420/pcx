@@ -165,7 +165,11 @@ static HleExp g_dmacman[] = { { 4, h_dm_set_madr }, { 5, h_dm_get_madr }, { 6, h
     { 14, h_dm_set_dpcr }, { 15, h_dm_get_dpcr }, { 16, h_dm_set_dpcr2 }, { 17, h_dm_get_dpcr2 }, { 20, h_dm_set_dicr }, { 21, h_dm_get_dicr }, { 22, h_dm_set_dicr2 }, { 23, h_dm_get_dicr2 },
     { 28, h_dm_set_slice }, { 32, h_dm_start }, { 33, h_noop }, { 34, h_dm_enable }, { 35, h_dm_disable }, { 0, NULL } };
 void init_dmacman(void) { hle_lib("dmacman", 0x101, g_dmacman); }
-static HleExp g_secrman[] = { { 4, h_noop }, { 5, h_noop }, { 6, h_lc_failure }, { 7, h_noop }, { 0, NULL } };
+/* SECRMAN: on a console it runs the MagicGate handshake with the card, which needs Sony keys. Here the
+ * card is not a MagicGate card at all: SecrAuthCard (6) and SecrResetAuthCard (7) just report success, so
+ * MCMAN accepts the card without any key or crypto; the handlers MCMAN registers (4, 5) are never called. */
+static uint32_t h_secr_ok(void) { return 1; }
+static HleExp g_secrman[] = { { 4, h_noop }, { 5, h_noop }, { 6, h_secr_ok }, { 7, h_secr_ok }, { 0, NULL } };
 void init_secrman(void) { hle_lib("secrman", 0x104, g_secrman); }
 
 /* ---- SYSCLIB: the C library over guest memory */

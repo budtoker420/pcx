@@ -23,8 +23,6 @@
 
 void iop_intc_raise(int bit);
 int sio_pad2_poll(PadState *p);   /* sio.c: XInput user 2, 1 if connected */
-int mc_xfer(int port, const uint8_t *tx, int txn, uint8_t *rx, int rxn);   /* memcard.c */
-void mc_reset(void);
 
 #define IRQ_SIO2 17
 #define FIFO_SIZE 0x4000
@@ -203,6 +201,7 @@ static int run_command(void) {
 }
 
 void sio2_run(int cycles) {
+    mc_tick(cycles);
     if (!g_busy) return;
     g_wait -= cycles;
     while (g_wait <= 0) {

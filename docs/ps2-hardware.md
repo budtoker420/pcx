@@ -251,7 +251,7 @@ for real on the emulated IOP.
 | SPU2 (0x1F900000), DEV9 (0x1F802000) | stand-ins | plain storage; any other unknown register is logged once |
 | SIO2 (0x1F808200, `sio2.c`) | implemented | SEND3 (16 commands: port in bits 0-1, bytes out in 8-16, bytes in in 18-26), port settings, FIFO_OUT (0x260) and FIFO_IN (0x264) by register or DMA 11/12, CTRL bit 0 starts, interrupt on INTC bit 17 after about 33 us per byte; RECV1 is 0x1D100 for a connected device, 0x1F000 otherwise. First byte 01h = controller, 81h = memory card |
 | Controllers (`sio2.c`) | implemented | DualShock 2 in port 1 (keyboard and XInput 1; arrow keys also move the left stick when no gamepad is present), port 2 is XInput 2 when connected. Commands 40-4F: poll (id 41h digital, 73h analog, 79h with 12 pressure bytes, F3h in config mode), enter/leave config, set mode, model, act, comb, mode queries, motor mapping (rumble goes to XInput) and native mode. Pressures are 0 or FFh. Only the poll was exercised by the test disc |
-| Memory cards (`memcard.c`) | missing | no card is inserted: every answer is FFh with RECV1 0x1F000 |
+| Memory cards (`memcard.c`) | implemented (R6) | an 8 MB card in each port, RECV1 0x1D100; see "Memory cards" below |
 | SIF: MSCOM, SMCOM, MSFLG, SMFLG, CTRL, BD6 | implemented | MSFLG and SMFLG set bits from their own side and clear from the other; CTRL is stored |
 | SIF0 (IOP DMA 9 to EE DMAC channel 5) | implemented | the IOP's tag is four words (address, end/IRQ in bits 31/30, word count, then the EE's 64-bit DMAtag); the EE side reads the tag from the FIFO (destination chain) |
 | SIF1 (EE DMAC channel 6 to IOP DMA 10) | implemented | the EE's tag is sent with TTE; its upper 64 bits are the IOP's tag (address, IRQ and end flags, word count); the channel stops on the end flag, raises its DMA interrupt on the IRQ flag |
@@ -338,6 +338,52 @@ registers; the memories repeat every 4 KB (VU0) in the EE window.
 | Control registers (CFC2/CTC2 0-31) | implemented | status 0xFC0 writable (sticky bits), MAC read-only, clip 24 bits, R 23 bits, I/Q 32, TPC, CMSAR0/CMSAR1 (writing CMSAR1 starts VU1), FBRST (force break and reset per unit; reads 0), VPU_STAT (busy, D, T per unit), reserved registers read the values the test shows |
 | VU0 macro mode (COP2) | implemented | QMFC2/QMTC2/CFC2/CTC2, all upper operations and VIADD/VISUB/VIADDI/VIAND/VIOR/VMOVE/VMR32/VLQI/VSQI/VLQD/VSQD/VDIV/VSQRT/VRSQRT/VWAITQ/VMTIR/VMFIR/VILWR/VISWR/VRNEXT/VRGET/VRINIT/VRXOR, VCALLMS/VCALLMSR, BC2F/BC2T/BC2FL/BC2TL (taken while VU0 runs), LQC2/SQC2. An access without the I bit first lets a running VU0 program finish (the interlock); macro operations take effect completely at once |
 | Timing | approximate | one pair per VU cycle plus stalls; two EE-side cycles per VU cycle; a program started by the EE runs during the next `vu_run` |
+
+## Memory cards (R6: runtime/ps2/memcard.c)
+
+SIO2 hands every packet that starts with 81h to `mc_xfer`. Both ports hold a card (port 2 is a second, separate card).
+A card answers RECV1 0x1D100 ("connected"); a command it does not know (the PS1-style 52h/53h/57h) is not answered and
+RECV1 becomes 0x1F000.
+
+**Packet.** 81h, command, parameters. The answer is FFh FFh and then N bytes, so the packet is N + 2 bytes. The card keeps a
+terminator byte (55h after reset, changed by 27h) that ends most answers.
+
+| Command | Packet bytes | Answer from byte 2 |
+|---|---|---|
+| 11h, 12h probe | 4 | 2Bh, terminator |
+| 21h, 22h, 23h set page for erase, write, read | 9: page (4 bytes, low first), XOR of them, pad | at byte 7: 2Bh, terminator |
+| 26h specs | 13 | 2Bh, page size 0200h, block size 16 (both 16-bit, low first), page count 16384 (32-bit), XOR of those 8 bytes, terminator |
+| 27h / 28h set / get terminator | 5 | old / current terminator |
+| 42h write | 134: size (1..128), data, XOR of the data | 2Bh, terminator, pads, terminator |
+| 43h read | 134: size | 2Bh, terminator, data, XOR of the data, terminator |
+| 81h end of read or write | 4 | 2Bh, terminator |
+| 82h erase | 4 | 2Bh, terminator; erases the 16-page block holding the page set by 21h to FFh |
+| BFh, F0h-F3h, F7h | any | fixed "accepted" (see Authentication) |
+
+A page is 512 data bytes plus 16 ECC bytes (528 raw), moved as four 128-byte chunks and a 16-byte chunk; the write position
+inside the page advances with every chunk and is reset by 21h/22h/23h. A write whose XOR does not match is ignored.
+
+**Geometry.** 16384 pages, 16 pages per block (1024 blocks), 8,650,752 bytes.
+
+**Image.** `saves\<serial>\Mcd001.ps2` (port 2: `Mcd002.ps2`), the raw page-with-ECC format other PS2 tools read. A new card
+is all FFh (unformatted); the game's MCMAN formats it. A file is created on the first write; later changes are written as the
+changed byte range about 1/60 s after the last change (at most ~0.5 s of continuous changes), so a crash loses little. Programs
+run without a game profile (`--ps2-elf`) keep the card in the exe folder.
+
+**ECC.** `mc_ecc` gives 3 bytes for 128 data bytes: column parity of the bits (the SmartMedia-style code, XOR 77h) and the line
+parity of the byte positions that have odd parity, with its complement. The card does not check ECC (MCMAN computes it and writes
+it as the 16-byte chunk); `mc_page_ecc` is provided for tools and tests. The exact masks were written from the public
+description of the code and have not been compared with a real card image.
+
+**Authentication.** A console's MCMAN asks SECRMAN to run the MagicGate handshake (F0h, F1h, F2h, F3h, F7h), which needs Sony's
+keys. PCX replaces SECRMAN with HLE: `SecrAuthCard` and `SecrResetAuthCard` (exports 6, 7) simply return 1 (success) and the
+handlers MCMAN registers with SECRMAN are never called, so no handshake bytes go to the card at all. The card is therefore a
+plain card with no secret in it; nothing from Sony (keys, tables, cryptography) is in the repository. If a title ever sends
+the F-series itself, the card answers a fixed, key-independent acknowledgement. Saves written this way are ordinary files and
+not tied to any console.
+
+Not done: MagicGate-protected PS2 saves cannot be verified (a title that needs the card's MagicGate identity would fail), PS1
+cards in the PS2 ports, card removal and swapping at run time, bad-block reporting.
 
 ## SPU2 (R6: runtime/ps2/spu2.c)
 

@@ -43,6 +43,14 @@ void iop_intc_ack(int bit);
 uint32_t iop_intc_stat(void);
 void iop_timer_setup_hook(void);
 
+/* memcard.c */
+void mc_reset(void);
+void mc_tick(int iop_cycles);                    /* writes changed card data to disk soon after a change */
+void mc_flush(void);
+void mc_ecc(const uint8_t *d128, uint8_t *e3);   /* ECC of 128 bytes */
+void mc_page_ecc(const uint8_t *page512, uint8_t *e16);
+int mc_xfer(int port, const uint8_t *tx, int txn, uint8_t *rx, int rxn);
+
 /* sio2.c: the controller and memory card port */
 void sio2_reset(void);
 void sio2_run(int iop_cycles);
