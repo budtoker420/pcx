@@ -215,10 +215,17 @@ CDVD and shows the first boot screen (the publisher text on black). It then load
 reads above RAM were two emulation faults, now fixed: the IOP switched threads
 inside interrupt-off sections (a SIF packet was lost), and an answer from the
 IOP could land in an EE packet buffer before the deferred SIF DMA had read it.
-Next blocker: after the sound bank read (10 sectors) the streaming module
-cycles single-sector DVD reads of three sectors for ever and the sound driver
-logs "cause 14"; likely the SPU2 (stub in this branch). The screen stays on
-the publisher text.
+R6 part C: the sound bank (about 590 KB) now loads into SPU2 RAM, the
+streaming module reads the rest of the first code file (about 11 MB) and the
+game goes on to a black screen (the publisher text is on screen at frame 300 and
+gone by frame 700). Three faults were behind the old stall: the CDVD interrupt reason bits
+were swapped, the complete interrupt came before the data had left the FIFO
+(the driver checks each sector's ID when it arrives), and the disc type read
+"detecting" for 100 ms after each IOP reboot. Next blocker: from about frame
+1000 the game draws thousands of 32x224 sprites per second into a 64-wide
+buffer at FBP 255, while the displayed buffer (FBP 384) stays black, and some
+GS registers it writes read as garbage (FRAME_2 and the like); no IPU access
+is made. Likely a GIF or GS fault (R7). No sound is played yet.
 
 ## IOP (R5: runtime/ps2/iop*.c)
 
