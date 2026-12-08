@@ -329,3 +329,98 @@ registers; the memories repeat every 4 KB (VU0) in the EE window.
 | Control registers (CFC2/CTC2 0-31) | implemented | status 0xFC0 writable (sticky bits), MAC read-only, clip 24 bits, R 23 bits, I/Q 32, TPC, CMSAR0/CMSAR1 (writing CMSAR1 starts VU1), FBRST (force break and reset per unit; reads 0), VPU_STAT (busy, D, T per unit), reserved registers read the values the test shows |
 | VU0 macro mode (COP2) | implemented | QMFC2/QMTC2/CFC2/CTC2, all upper operations and VIADD/VISUB/VIADDI/VIAND/VIOR/VMOVE/VMR32/VLQI/VSQI/VLQD/VSQD/VDIV/VSQRT/VRSQRT/VWAITQ/VMTIR/VMFIR/VILWR/VISWR/VRNEXT/VRGET/VRINIT/VRXOR, VCALLMS/VCALLMSR, BC2F/BC2T/BC2FL/BC2TL (taken while VU0 runs), LQC2/SQC2. An access without the I bit first lets a running VU0 program finish (the interlock); macro operations take effect completely at once |
 | Timing | approximate | one pair per VU cycle plus stalls; two EE-side cycles per VU cycle; a program started by the EE runs during the next `vu_run` |
+
+## SPU2 (R6: runtime/ps2/spu2.c)
+
+Two cores (core 1 registers at +0x400), 24 voices each, 2 MB sound RAM (kept as
+1M halfwords; every address below is a halfword address unless it says bytes).
+Registers are at IOP 0x1F900000. `spu2_run` gets IOP cycles and makes one
+48 kHz sample per 768 of them (both cores, core 0 first); the output is
+resampled to 44.1 kHz by linear interpolation and pushed to the host in
+512-frame chunks. This replaces the R5 stand-in described in the IOP section
+(STATX always 0x80).
+
+Register map (offsets in a core; the register layout is that of the ps2sdk
+`spu2regs.h` and `spu2_mmio_hwport.h`):
+
+| Offset | Register |
+| --- | --- |
+| 0x000 + 0x10 * voice | VOLL, VOLR, PITCH, ADSR1, ADSR2, ENVX, VOLXL, VOLXR |
+| 0x180, 0x184, 0x188, 0x18C, 0x190, 0x194 | PMON, NON, VMIXL (dry left), VMIXEL (wet left), VMIXR (dry right), VMIXER (wet right): first halfword voices 0-15, second 16-23 |
+| 0x198 / 0x19A / 0x19C | MMIX / ATTR / IRQA (two halfwords, high first) |
+| 0x1A0 / 0x1A4 | KON / KOFF (two halfwords, voices 0-15 then 16-23) |
+| 0x1A8, 0x1AC, 0x1B0 | TSA (two halfwords), the data port, ADMAS |
+| 0x1C0 + 12 * voice | SSA, LSAX, NAX (each two halfwords, high first) |
+| 0x2E0, 0x2E4-0x338, 0x33C | ESA, the reverb offsets (two halfwords each), EEA (high part only) |
+| 0x340, 0x344 | ENDX (two halfwords), STATX |
+| 0x760 + 0x28 * core | MVOLL/R, EVOLL/R, AVOLL/R, BVOLL/R, MVOLXL/R (current master volume, read-only), then the reverb volumes IIR_ALPHA, ACC_COEF_A-D, IIR_COEF, FB_ALPHA, FB_X, IN_COEF_L/R |
+| 0x7C0, 0x7C2 | SPDIF_OUT; SPDIF_IRQINFO |
+
+- **Voices.** ADPCM blocks of 8 halfwords decode with the PS1 filters; the
+  flags are loop end (1), repeat (2) and loop start (4). Loop start writes
+  LSAX; loop end sets the ENDX bit and jumps to LSAX, and a block without the
+  repeat flag ends the voice. KON loads NAX from SSA, sets LSAX to SSA, clears
+  the ENDX bit and starts the attack; KOFF starts the release. Pitch 0x1000 is
+  48 kHz, 4-point Gaussian interpolation (the PS1 table), pitch modulation
+  from the voice below, a noise generator clocked by ATTR bits 8-13. ENVX,
+  VOLXL/R and NAX read live. ADSR1/2 and the volume and sweep formats are the
+  PS1 SPU's (ADSR1 bit 15 exponential attack, 14-10 shift, 9-8 step, 7-4 decay
+  shift, 3-0 sustain level; ADSR2 15 exp, 14 decrease, 12-8 shift, 7-6 step,
+  5 release exp, 4-0 release shift; voice and master volumes: bit 15 sweep,
+  else value * 2 with bit 14 the sign).
+- **Mixing.** Each voice goes to dry (VMIXL/VMIXR) and wet (VMIXEL/VMIXER);
+  MMIX gates the groups: bits 11/10 voice dry L/R, 9/8 voice wet L/R, 7/6 ADMA
+  dry L/R, 5/4 ADMA wet L/R, 3/2 external input dry L/R, 1/0 external input
+  wet L/R. This assignment is inferred from the defaults the sound library
+  writes (0xFF0 on core 0, 0xFFC on core 1) and from the library clearing
+  bits 7-6 when an AutoDMA stream ends; the left/right order inside each pair
+  is a guess. Core 1's external input is core 0's output (after core 0's
+  master volume), scaled by core 1's AVOL; the AutoDMA input is scaled by
+  BVOL; EVOL, AVOL and BVOL are plain signed 16-bit values (the library
+  writes 0x7FFF to core 1's AVOL for full level). ATTR bit 15 off silences
+  the core; bit 14 (mute) is ignored.
+- **Reverb.** ATTR bit 7 runs the PS1 reverb network (same-side and
+  different-side reflections, four comb taps, two all-pass filters) at 24 kHz
+  inside ESA..EEA (EEA is (EEA high << 16) | 0xFFFF), with the offsets from
+  ESA: FB_SRC_A/B are the two all-pass sizes, the 20 address registers 0x2EC-
+  0x338 follow the PS1 order (same L/R, comb 1, comb 2, same source, diff
+  destination, comb 3, comb 4, diff source, all-pass 1, all-pass 2), the
+  volumes are IIR_ALPHA = wall-IIR, ACC_COEF = combs, IIR_COEF = wall,
+  FB_ALPHA/FB_X = all-pass, IN_COEF = input. The mapping of the SPU2 names to
+  the PS1 network is positional (the register blocks are laid out in the same
+  order), not taken from a document, so the reverb is approximate. The reverb
+  output times EVOL is added to the dry mix before the master volume.
+- **Transfers.** TSA is a 20-bit halfword address that every manual write or
+  read of the data port (0x1AC) and every DMA advances (and writes back to the
+  TSA registers). Manual writes land in sound RAM at once, so STATX bit 10
+  (manual transfer in progress) never shows. IOP DMA channel 4 (core 0) and 7
+  (core 1) call `spu2_dma_write/read`, which take everything at once and make
+  STATX bit 10 (busy) read 1 for a few IOP cycles after each transfer. STATX
+  follows the PS1 SPU's status: bits 0-5 are ATTR bits 0-5, bit 7 is ATTR bit 5
+  (DMA request), bit 8 / 9 is DMA write / read mode, bit 10 is busy. The
+  sound library's reset waits for STATX & 0x7FF to read zero after it writes
+  ATTR = 0x8000, and its DMA-done handler waits for bit 7 while it still has
+  the DMA mode set; a constant 0x80 (the R5 stand-in) made the reset time out.
+  The ATTR DMA mode bits are plain storage; the driver clears them itself.
+- **AutoDMA.** While ADMAS has a core's bit set, DMA writes are 1024-byte
+  blocks (256 left samples, then 256 right) into the two MEMIN buffers at
+  0x2000 (core 0) or 0x2400 (core 1) halfwords (left at +0, +0x100; right at
+  +0x200, +0x300). `spu2_dma_write` returns 0 (the DMA retries) while the
+  buffer it needs is still unread; the mixer reads a buffer sample by sample
+  once the whole block has arrived and plays silence while the next block is
+  late. Clearing the core's ADMAS bit resets the stream.
+- **IRQ.** With ATTR bit 6 set, an access of the IRQA address by a voice's
+  block fetch, a data port or DMA transfer, or a reverb write raises IOP
+  INTC bit 9 and sets SPDIF_IRQINFO bit 2 (core 0) or 3 (core 1). The flag
+  stays until the driver clears that core's ATTR bit 6, which is what the
+  library's interrupt handler does.
+- **Testing.** `PCX_SPU2_WAV=<path>` records the 48 kHz stereo output to a
+  WAV file (the header is kept valid while the file grows). With logging on,
+  the first key-ons of each core and the first audible output sample are
+  logged.
+
+Known gaps: the 4-tap FIR resampler and the reverb's real 48 kHz
+down/up-sampling, the capture buffers, the external CD/SPDIF inputs and
+volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX has no other bits (the IRQ flag, capture half);
+voices start at the next sample instead of the hardware's key-on delay;
+timing is approximate.

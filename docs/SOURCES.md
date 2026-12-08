@@ -215,6 +215,20 @@ psx-spx.
   fields. Where a number was not in the headers (the OSD
   configuration and ROM name calls), it was identified from how a program
   uses the call, never from emulator source.
+- **SPU2** (R6, `runtime/ps2/spu2.c`): the SPU2 register layout (voice
+  parameter, core, voice-address, effect-address and volume registers, ENDX,
+  STATX, the IRQ info register at 0x7C2 and the ADMAS register) from the
+  public ps2sdk headers `iop/sound/libsd/include/spu2regs.h`,
+  `common/include/spu2_mmio_hwport.h` and `common/include/libsd-common.h`
+  (ADSR macros, core attribute bits, transfer modes); how a library uses the
+  registers (initialisation, DMA and AutoDMA block transfers, interrupt
+  acknowledge, effect modes) from the ps2sdk `libsd` sources (`freesd.c`,
+  `block.c`, `voice.c`, `effect.c`); AutoDMA, the MEMIN buffer layout and the
+  SPU2 interrupt number from ps2tek (psi-rockin.github.io/ps2tek). The ADPCM
+  filters, ADSR, volume sweep, Gaussian table, noise generator and reverb
+  network are the public PS1 SPU documentation. The MMIX bit assignment and
+  the reverb register mapping are inferred (see docs/ps2-hardware.md). No
+  emulator source was read or copied.
 - No emulator source (GPL or otherwise) was read or copied.
 
 ### PS2 IOP, SIF and the IOP's ROM modules (`iop*.c`, `ee_sif.c`)
