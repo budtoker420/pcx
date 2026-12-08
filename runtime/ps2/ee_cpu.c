@@ -59,17 +59,35 @@ static inline uint8_t *ram_ptr(uint32_t va, int size) {
     if ((va & 0x5E000000u) == 0 && (va & 0x01FFFFFFu) <= 0x02000000u - (uint32_t)size) return g_ee_ram + (va & 0x01FFFFFFu);
     return NULL;
 }
-static inline int rd_ok(uint32_t a, int size, uint64_t *v) {
+/* The access size is a switch, not a memcpy of a variable length: that was a library call, and building the
+ * value in a zeroed temporary and loading it back stalled on store forwarding. */
+static __forceinline int rd_ok(uint32_t a, int size, uint64_t *v) {
     uint8_t *p;
     if (a & (size - 1)) { ee_exception(4, a); g_ee.exc = 1; return 0; }
-    if ((p = ram_ptr(a, size)) != NULL) { uint64_t t = 0; memcpy(&t, p, size); *v = t; return 1; }
+    if ((p = ram_ptr(a, size)) != NULL) {
+        switch (size) {
+        case 1: *v = *p; break;
+        case 2: { uint16_t t; memcpy(&t, p, 2); *v = t; break; }
+        case 4: { uint32_t t; memcpy(&t, p, 4); *v = t; break; }
+        default: { uint64_t t; memcpy(&t, p, 8); *v = t; break; }
+        }
+        return 1;
+    }
     *v = rd_slow(a, size);
     return 1;
 }
-static inline int wr_ok(uint32_t a, int size, uint64_t v) {
+static __forceinline int wr_ok(uint32_t a, int size, uint64_t v) {
     uint8_t *p;
     if (a & (size - 1)) { ee_exception(5, a); g_ee.exc = 1; return 0; }
-    if ((p = ram_ptr(a, size)) != NULL) { memcpy(p, &v, size); return 1; }
+    if ((p = ram_ptr(a, size)) != NULL) {
+        switch (size) {
+        case 1: *p = (uint8_t)v; break;
+        case 2: { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); break; }
+        case 4: { uint32_t t = (uint32_t)v; memcpy(p, &t, 4); break; }
+        default: memcpy(p, &v, 8); break;
+        }
+        return 1;
+    }
     ee_wr(a, size, v);
     return 1;
 }
