@@ -171,6 +171,7 @@ static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
     double lod;
     int mmin = t->mmin, lvl;
     if (t->lcm) lod = t->k / 16.0;
+    else if (q == 1.0) lod = t->k / 16.0;   /* log2(1) is 0, so this is exactly what the line below gives (every ST-less and most sprite fragments) */
     else lod = (q != 0.0 ? -log2(fabs(q)) * (double)(1 << t->l) : 0.0) + t->k / 16.0;
     if (lod < 0.0) { sample_level(t, 0, u, v, t->mmag, o); return; }
     if (mmin < 2) { sample_level(t, 0, u, v, mmin == 1, o); return; }
@@ -307,8 +308,12 @@ static void frag(const Draw *d, int x, int y, uint32_t z, int r, int g, int b, i
             }
         }
     }
-    oldraw = gs_mem_rd(d->fpsm, d->fbp, d->fbw, x, y);
-    fb_decode(d->fpsm, oldraw, dest);
+    /* The old pixel is only used by the destination alpha test, blending, the frame mask and RGB-only writes
+     * (the last needs the mask too), so a plain write skips the read; dest[] is then unused. */
+    if (d->date || d->abe || d->fbmsk || rgbonly) {
+        oldraw = gs_mem_rd(d->fpsm, d->fbp, d->fbw, x, y);
+        fb_decode(d->fpsm, oldraw, dest);
+    } else { oldraw = 0; dest[0] = dest[1] = dest[2] = dest[3] = 0; }
     if (d->date && d->fpsm != GS_PSMCT24 && d->fpsm != GS_PSMZ24) {
         int bit = (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32) ? (int)((oldraw >> 31) & 1) : (int)((oldraw >> 15) & 1);
         if (bit != d->datm) return;
@@ -427,23 +432,33 @@ static void draw_tri(const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
     if (maxx > d->sx1) maxx = d->sx1;
     if (miny < d->sy0) miny = d->sy0;
     if (maxy > d->sy1) maxy = d->sy1;
-    for (py = miny; py <= maxy; py++) {
-        int64_t Py = (int64_t)py * 16 + 8;
-        for (px = minx; px <= maxx; px++) {
-            int64_t Px = (int64_t)px * 16 + 8;
-            int64_t w0 = (int64_t)(v2->x - v1->x) * (Py - v1->y) - (int64_t)(v2->y - v1->y) * (Px - v1->x);
-            int64_t w1 = (int64_t)(v0->x - v2->x) * (Py - v2->y) - (int64_t)(v0->y - v2->y) * (Px - v2->x);
-            int64_t w2 = (int64_t)(v1->x - v0->x) * (Py - v0->y) - (int64_t)(v1->y - v0->y) * (Px - v0->x);
-            double b0, b1, b2;
-            Attr A;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-            if ((w0 == 0 && !tl[0]) || (w1 == 0 && !tl[1]) || (w2 == 0 && !tl[2])) continue;
-            b0 = (double)w0 * inv; b1 = (double)w1 * inv; b2 = (double)w2 * inv;
+    /* The edge functions are integers and move by a fixed step per pixel, so each row computes them once at
+     * its first pixel and then adds the step (the same values as evaluating them at every pixel). Attributes
+     * that this primitive does not use (colour unless Gouraud, fog unless enabled, texture coordinates unless
+     * textured) are left out: frag/emit never read them. */
+    {
+        int64_t s0 = (int64_t)(v2->y - v1->y) * 16, s1 = (int64_t)(v0->y - v2->y) * 16, s2 = (int64_t)(v1->y - v0->y) * 16;
+        int need_col = d->iip, need_f = d->fge, need_tex = d->tme;
+        for (py = miny; py <= maxy; py++) {
+            int64_t Py = (int64_t)py * 16 + 8, Px0 = (int64_t)minx * 16 + 8;
+            int64_t w0 = (int64_t)(v2->x - v1->x) * (Py - v1->y) - (int64_t)(v2->y - v1->y) * (Px0 - v1->x);
+            int64_t w1 = (int64_t)(v0->x - v2->x) * (Py - v2->y) - (int64_t)(v0->y - v2->y) * (Px0 - v2->x);
+            int64_t w2 = (int64_t)(v1->x - v0->x) * (Py - v0->y) - (int64_t)(v1->y - v0->y) * (Px0 - v0->x);
+            for (px = minx; px <= maxx; px++, w0 -= s0, w1 -= s1, w2 -= s2) {
+                double b0, b1, b2;
+                Attr A;
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                if ((w0 == 0 && !tl[0]) || (w1 == 0 && !tl[1]) || (w2 == 0 && !tl[2])) continue;
+                b0 = (double)w0 * inv; b1 = (double)w1 * inv; b2 = (double)w2 * inv;
 #define I3(F) (b0 * v0->F + b1 * v1->F + b2 * v2->F)
-            A.r = I3(r); A.g = I3(g); A.b = I3(b); A.a = I3(a); A.f = I3(f); A.z = I3(z);
-            A.s = I3(s); A.t = I3(t); A.q = I3(q); A.u = I3(u) / 16.0; A.v = I3(v) / 16.0;
+                A.z = I3(z);
+                if (need_col) { A.r = I3(r); A.g = I3(g); A.b = I3(b); A.a = I3(a); } else A.r = A.g = A.b = A.a = 0.0;
+                A.f = need_f ? I3(f) : 0.0;
+                if (need_tex) { A.s = I3(s); A.t = I3(t); A.q = I3(q); A.u = I3(u) / 16.0; A.v = I3(v) / 16.0; }
+                else A.s = A.t = A.q = A.u = A.v = 0.0;
 #undef I3
-            emit(d, px, py, &A, c, d->iip);
+                emit(d, px, py, &A, c, d->iip);
+            }
         }
     }
 }
@@ -457,16 +472,29 @@ static void draw_sprite(const Draw *d, const Vtx *a, const Vtx *b) {
     if (x1 > d->sx1) x1 = d->sx1;
     if (y0 < d->sy0) y0 = d->sy0;
     if (y1 > d->sy1) y1 = d->sy1;
-    for (py = y0; py <= y1; py++) {
-        double ty = b->y != a->y ? ((double)(py * 16 + 8 - a->y)) / (double)(b->y - a->y) : 0.0;
+    /* Sprites are flat (the second vertex's colour) and every fragment has the same Z and fog, so the
+     * fragment's fixed parts are built once; the texture coordinates only depend on the column (s, u) or on
+     * the row (t, v), so they are computed once per column and per row (the same expressions as per pixel). */
+    {
+        static double cs[2048], cu[2048];
+        double z = b->z;
+        uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
+        int f = clamp255((int)(double)b->f);
+        if (x1 - x0 >= 2048) return;    /* cannot happen: the scissor is 11 bits wide */
+        if (!d->tme) {   /* the texture coordinates are not used */
+            for (py = y0; py <= y1; py++)
+                for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0);
+            return;
+        }
         for (px = x0; px <= x1; px++) {
             double tx = b->x != a->x ? ((double)(px * 16 + 8 - a->x)) / (double)(b->x - a->x) : 0.0;
-            Attr A;
-            A.r = b->r; A.g = b->g; A.b = b->b; A.a = b->a; A.f = b->f; A.z = b->z;
-            A.s = a->s + (b->s - a->s) * tx; A.t = a->t + (b->t - a->t) * ty;
-            A.q = b->q;
-            A.u = (a->u + (b->u - a->u) * tx) / 16.0; A.v = (a->v + (b->v - a->v) * ty) / 16.0;
-            emit(d, px, py, &A, b, 0);     /* sprites are flat: the second vertex's colour */
+            cs[px - x0] = a->s + (b->s - a->s) * tx;
+            cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
+        }
+        for (py = y0; py <= y1; py++) {
+            double ty = b->y != a->y ? ((double)(py * 16 + 8 - a->y)) / (double)(b->y - a->y) : 0.0;
+            double st = a->t + (b->t - a->t) * ty, sv = (a->v + (b->v - a->v) * ty) / 16.0;
+            for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, cs[px - x0], st, b->q, cu[px - x0], sv);
         }
     }
 }
