@@ -213,15 +213,24 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProc(h, m, wp, lp);
 }
 
+/* The large icon (taskbar, Alt+Tab) is icon 1, the logo as in Explorer; the
+ * small one (title bar) is icon 2, the dark-lettered version that stays
+ * readable on a light title bar. Both come from pcx.rc. */
+void host_window_icons(HINSTANCE inst, HICON *big, HICON *sm) {
+    *big = (HICON)LoadImageA(inst, MAKEINTRESOURCEA(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    *sm = (HICON)LoadImageA(inst, MAKEINTRESOURCEA(2), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+}
+
 static void create_window(void) {
-    WNDCLASSA wc;
+    WNDCLASSEXA wc;
     memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandle(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(2));   /* runtime/pcx_app.ico, from pcx.rc */
+    host_window_icons(wc.hInstance, &wc.hIcon, &wc.hIconSm);
     wc.lpszClassName = "PCX";
-    RegisterClassA(&wc);
+    RegisterClassExA(&wc);
     RECT r = { 0, 0, 960, 720 };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     char caption[300];

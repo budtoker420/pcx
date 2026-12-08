@@ -477,13 +477,16 @@ static int picker(int preselect) {
 
 /* A list of discs (indices into discs[]) in a small window; returns the
  * chosen index, or -1 if the window was closed or Esc pressed. */
+void host_window_icons(HINSTANCE inst, HICON *big, HICON *sm);   /* host.c: taskbar and title-bar icons */
+
 static int picker_list(const int *idx, int count, int preselect, const char *caption) {
-    WNDCLASSA wc;
+    WNDCLASSEXA wc;
     memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
     wc.lpfnWndProc = pick_proc; wc.hInstance = GetModuleHandleA(NULL);
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(2));
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW); host_window_icons(wc.hInstance, &wc.hIcon, &wc.hIconSm);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1); wc.lpszClassName = "PCXPicker";
-    RegisterClassA(&wc);
+    RegisterClassExA(&wc);
     DWORD style = (WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX) | WS_VISIBLE;
     RECT r = { 0, 0, 560, 340 };
     AdjustWindowRect(&r, style, FALSE);
