@@ -18,8 +18,8 @@ PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
 boot, but games are not playable yet: the first test disc shows its boot
-screen, loads its code, sound bank and game data, then stays black because its
-drawing does not reach the displayed picture yet (round R7); no sound plays yet.
+screen and loads its code, sound bank and game data, then stays on a black
+screen with no sound.
 
 | Round | Part | Status |
 |---|---|---|
@@ -28,9 +28,24 @@ drawing does not reach the displayed picture yet (round R7); no sound plays yet.
 | R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
-| R6 | Controllers, memory cards, sound | in progress: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank but plays no sound yet |
-| R7-R8 | GS completeness, video decoding | planned |
+| R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
+| R7 | GS completeness: the test disc in game | in progress: GIF and DMA fixes; the game draws, but only a black fade so far |
+| R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
+
+### Current roadblocks
+
+- **Black screen after the boot screen.** Once the test disc has loaded its
+  data, the game's streaming module on the I/O processor stops answering the
+  requests the game keeps sending it. The game appears to wait for those
+  answers (likely its next load) and draws only a fade to black meanwhile.
+- **No sound.** The sound chip works in isolated tests, but the game never
+  gets far enough to play anything.
+- **Speed.** The test disc runs at about 11 frames per second; where the time
+  goes has not been measured yet. Playable speed is planned with the
+  translator (R9+).
+- **Untested by a game.** Memory cards and video decoding work in their own
+  tests, but no game has reached its save or video code yet.
 
 ps2autotests (real-console results): 53 of 55 programs match. The other two
 differ only in the last bit of a few results (one FPU square-root row and some
