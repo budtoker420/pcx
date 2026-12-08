@@ -65,6 +65,7 @@ static void switch_to(int next) {
     else g_iop.idle = 1;
 }
 void thr_resched(void) {
+    if (g_cur && !(g_iop.sr & 1)) return;   /* interrupts off: the dispatch waits until they are back on (CpuEnableIntr and CpuResumeIntr call this again) */
     g_want = 0;
     if (g_disp_off) return;
     int best = pick();
