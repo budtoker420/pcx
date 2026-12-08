@@ -1,10 +1,12 @@
 // File version (Properties > Details). No company or author fields: the
-// release audit refuses them. Icon 1 is the program's icon (docs/logo.png at
-// the sizes Windows uses); the windows load it by that number.
+// release audit refuses them. Icon 1 is the file's icon in Explorer (the logo,
+// as in docs/logo.png); icon 2 is the dark-lettered version the open windows
+// use (title bar and taskbar), which stays readable on a light title bar.
 #include <winver.h>
 #include "version.h"
 
 1 ICON "pcx.ico"
+2 ICON "pcx_app.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION PCX_VERSION_MAJOR, PCX_VERSION_MINOR, PCX_VERSION_PATCH, 0
