@@ -1,6 +1,4 @@
-<p align="center"><img src="docs/logo.png" alt="PCX logo" width="240"></p>
-
-# PCX
+<p align="center"><img src="docs/logo.png" alt="PCX" width="240"></p>
 
 One Windows 11 program that plays PlayStation games from **your own disc
 images**. Put your `.cue`/`.bin` images in your game folder and start
