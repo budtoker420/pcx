@@ -472,7 +472,7 @@ static int picker(int preselect) {
     int order[MAX_DISCS];
     for (int i = 0; i < ndiscs; i++) order[i] = i;
     qsort(order, ndiscs, sizeof order[0], cmp_disc);
-    return picker_list(order, ndiscs, preselect, "PCX v" PCX_VERSION " - choose a game");
+    return picker_list(order, ndiscs, preselect, "v" PCX_VERSION " - choose a game");
 }
 
 /* A list of discs (indices into discs[]) in a small window; returns the
@@ -659,12 +659,12 @@ int library_pick_disc(const char *current, const char *extra, int show, char *ou
         if (show)
             MessageBoxA(NULL, "No other disc of this game was found.\n\n"
                         "Keep all discs of a game in one folder (or in folders named like \"Game (Disc 2)\"), "
-                        "or start with --disc2 <disc image>.", "PCX v" PCX_VERSION " - change disc", MB_ICONINFORMATION);
+                        "or start with --disc2 <disc image>.", "v" PCX_VERSION " - change disc", MB_ICONINFORMATION);
         return 0;
     }
     int k = 0;
     if (show) {
-        int c = picker_list(cand, nc, cand[0], "PCX v" PCX_VERSION " - insert which disc?");
+        int c = picker_list(cand, nc, cand[0], "v" PCX_VERSION " - insert which disc?");
         if (c < 0) return 0;
         k = -1;
         for (int i = 0; i < nc; i++) if (cand[i] == c) k = i;

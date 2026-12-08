@@ -225,7 +225,7 @@ static void create_window(void) {
     RECT r = { 0, 0, 960, 720 };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     char caption[300];
-    snprintf(caption, sizeof caption, "PCX v" PCX_VERSION " - %s", g_game_title);
+    snprintf(caption, sizeof caption, "v" PCX_VERSION " - %s", g_game_title);
     g_hwnd = CreateWindowA("PCX", caption, WS_OVERLAPPEDWINDOW | (g_turbo ? 0 : WS_VISIBLE),
                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
 }
@@ -305,7 +305,7 @@ void host_frame_pace(void) {
         double secs = (double)(now.QuadPart - g_title_t.QuadPart) / qpf.QuadPart;
         char t[256];
         char ov[160];
-        snprintf(t, sizeof t, "PCX v" PCX_VERSION " - %s - %.0f Hz%s - audio: %s, peak %d%s", g_game_title, g_real_frames / secs,
+        snprintf(t, sizeof t, "v" PCX_VERSION " - %s - %.0f Hz%s - audio: %s, peak %d%s", g_game_title, g_real_frames / secs,
                  (g_fast_forward || g_turbo) ? " [FAST-FORWARD]" : "",
                  g_audio_ok ? "on" : "NO DEVICE", g_audio_peak, g_audio_drops ? " (drops)" : "");
         SetWindowTextA(g_hwnd, t);
