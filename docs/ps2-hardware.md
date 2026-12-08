@@ -222,11 +222,19 @@ game goes on to a black screen (the publisher text is on screen at frame 300 and
 gone by frame 700). Three faults were behind the old stall: the CDVD interrupt reason bits
 were swapped, the complete interrupt came before the data had left the FIFO
 (the driver checks each sector's ID when it arrives), and the disc type read
-"detecting" for 100 ms after each IOP reboot. Next blocker: from about frame
-1000 the game draws thousands of 32x224 sprites per second into a 64-wide
-buffer at FBP 255, while the displayed buffer (FBP 384) stays black, and some
-GS registers it writes read as garbage (FRAME_2 and the like); no IPU access
-is made. Likely a GIF or GS fault (R7). No sound is played yet.
+"detecting" for 100 ms after each IOP reboot.
+
+R7 part B (IOP): the streaming module does not stop answering. Traced on the IOP, every
+RPC the EE sends (sound commands to server DEB1 about once a frame, the memory card server
+every 1.7 s) is queued by the real SIFCMD and answered with a SIF0 end packet; the
+module's threads are asleep because nothing is left to do. The disc reads end because the
+level's data (about 11 MB of DGO, streamed 24 sectors at a time) is complete at about 15 s
+of run time. The memory card ports were broken (see "Memory cards": the SIO2 mixed up the
+command blocks), so MCMAN's probe failed; it now passes. Next blocker: the EE runs its
+frame loop and prints that the level loaded, but VU1 only ever runs two short programs
+(about 10 starts per frame, no XGKICK), so no 3D geometry reaches the GS; the screen shows
+a fade over black. The disc's sound bank for that level is never requested and no sound is
+played.
 
 ## IOP (R5: runtime/ps2/iop*.c)
 
