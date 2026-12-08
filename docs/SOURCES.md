@@ -251,3 +251,6 @@ psx-spx.
   relocations, as publicly documented.
 - No emulator source (GPL or otherwise) was read or copied.
 
+### PS2 SIO2 and controllers (`sio2.c`)
+
+- **ps2tek** (SIO2 registers, controller protocol) and the public **ps2sdk** pad headers and library sources (command numbers, pad id bytes, button order). The RECV1 values and the pad answers to the config commands follow the PS1 DualShock behaviour already in `sio.c`. No emulator source was read or copied.

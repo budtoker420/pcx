@@ -210,9 +210,15 @@ patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, requests the
 IOP reboot with the disc's module image (the IOP section below), binds the
 modules' RPC servers, initialises LOADFILE (see below), loads its IOP modules
 (sound, pad, memory card, streaming) from the disc, reads its files through
-CDVD and shows the first boot screen (the publisher text on black). Beyond
-that it reads EE addresses above the 32 MB of RAM in a long loop; not yet
-investigated.
+CDVD and shows the first boot screen (the publisher text on black). It then loads the rest of its first code file through the streaming module
+(the EE links each object as it arrives) and asks for a sound bank. The wild
+reads above RAM were two emulation faults, now fixed: the IOP switched threads
+inside interrupt-off sections (a SIF packet was lost), and an answer from the
+IOP could land in an EE packet buffer before the deferred SIF DMA had read it.
+Next blocker: after the sound bank read (10 sectors) the streaming module
+cycles single-sector DVD reads of three sectors for ever and the sound driver
+logs "cause 14"; likely the SPU2 (stub in this branch). The screen stays on
+the publisher text.
 
 ## IOP (R5: runtime/ps2/iop*.c)
 
@@ -238,11 +244,14 @@ for real on the emulated IOP.
 | --- | --- | --- |
 | R3000A: all MIPS I integer instructions, load delay slots, delay slots, overflow traps, LWL/LWR/SWL/SWR, isolated cache stores ignored | implemented | exceptions other than interrupts end the faulting thread (there is no ROM exception code) |
 | Interrupts | implemented | taken between instructions when SR.IEc is set; INTC I_STAT/I_MASK/I_CTRL (reading I_CTRL clears it, as in the PS1 documentation); the HLE INTRMAN acknowledges a source, then runs its handler (a guest function or C) nested with interrupts off |
-| DMA channels 0-13, DPCR/DICR, DPCR2/DICR2 | partial | channel 3 pulls from `cdvd_dma_read` and retries until all bytes came; 2, 9, 10 are the SIF channels; OTC (6) is real; the others (SPU2, SIO2, DEV9, MDEC, PIO) finish at once without moving data (R6). DICR2 has one slot per channel above 6 in a field: the SIF1 driver's enable bit is 18, so channels 8-13 use bits 0-5 and channel 7 bit 6 (inferred from the real SIFMAN's writes, not documented) |
+| DMA channels 0-13, DPCR/DICR, DPCR2/DICR2 | partial | channel 3 pulls from `cdvd_dma_read` and retries until all bytes came; 2, 9, 10 are the SIF channels; OTC (6) is real; SIO2 moves bytes through its FIFOs, the others (SPU2, DEV9, MDEC, PIO) finish at once without moving data (R6). DICR2 has one slot per channel above 6 in a field: the SIF1 driver's enable bit is 18, so channels 8-13 use bits 0-5 and channel 7 bit 6 (inferred from the real SIFMAN's writes, not documented) |
 | Root counters 0-5 | implemented | 16 and 32 bit counters, target and overflow flags and interrupts, prescalers; the pixel clock and HBLANK sources run at fixed NTSC rates; gating (mode bits 0-2) is ignored |
 | VBLANK, EVBLANK | implemented | INTC bits 0 and 11 at the start and end of the blanking interval; the VBLANK module's waits and handlers |
 | CDVD registers (0x1F402000) | forwarded | to `cdvd_io_rd/wr` |
-| SPU2 (0x1F900000), SIO2 (0x1F808200), DEV9 (0x1F802000) | stand-ins | plain storage; any other unknown register is logged once |
+| SPU2 (0x1F900000), DEV9 (0x1F802000) | stand-ins | plain storage; any other unknown register is logged once |
+| SIO2 (0x1F808200, `sio2.c`) | implemented | SEND3 (16 commands: port in bits 0-1, bytes out in 8-16, bytes in in 18-26), port settings, FIFO_OUT (0x260) and FIFO_IN (0x264) by register or DMA 11/12, CTRL bit 0 starts, interrupt on INTC bit 17 after about 33 us per byte; RECV1 is 0x1D100 for a connected device, 0x1F000 otherwise. First byte 01h = controller, 81h = memory card |
+| Controllers (`sio2.c`) | implemented | DualShock 2 in port 1 (keyboard and XInput 1; arrow keys also move the left stick when no gamepad is present), port 2 is XInput 2 when connected. Commands 40-4F: poll (id 41h digital, 73h analog, 79h with 12 pressure bytes, F3h in config mode), enter/leave config, set mode, model, act, comb, mode queries, motor mapping (rumble goes to XInput) and native mode. Pressures are 0 or FFh. Only the poll was exercised by the test disc |
+| Memory cards (`memcard.c`) | missing | no card is inserted: every answer is FFh with RECV1 0x1F000 |
 | SIF: MSCOM, SMCOM, MSFLG, SMFLG, CTRL, BD6 | implemented | MSFLG and SMFLG set bits from their own side and clear from the other; CTRL is stored |
 | SIF0 (IOP DMA 9 to EE DMAC channel 5) | implemented | the IOP's tag is four words (address, end/IRQ in bits 31/30, word count, then the EE's 64-bit DMAtag); the EE side reads the tag from the FIFO (destination chain) |
 | SIF1 (EE DMAC channel 6 to IOP DMA 10) | implemented | the EE's tag is sent with TTE; its upper 64 bits are the IOP's tag (address, IRQ and end flags, word count); the channel stops on the end flag, raises its DMA interrupt on the IRQ flag |
@@ -279,7 +288,7 @@ Thread switches save the branch target (a thread cut off in a delay slot goes on
 to it) and complete a load that is still in its delay slot; without that a thread
 ran into zeroed memory.
 
-Known gaps: SPU2, SIO2, pads and memory cards are R6; `sceSifGetOtherData`
+Known gaps: SPU2 and memory cards are R6, the multitap is not modelled; `sceSifGetOtherData`
 copies from EE memory at once instead of through the EE; the reply to
 INIT_CMD with option 1 is a SET_SREG(0, 1) as the test programs need it, not
 checked against hardware; the thread scheduler has no time slicing and

@@ -43,6 +43,14 @@ void iop_intc_ack(int bit);
 uint32_t iop_intc_stat(void);
 void iop_timer_setup_hook(void);
 
+/* sio2.c: the controller and memory card port */
+void sio2_reset(void);
+void sio2_run(int iop_cycles);
+uint32_t sio2_rd(uint32_t off);                   /* off = address - 0x1F808200 */
+void sio2_wr(uint32_t off, int size, uint32_t v);
+int sio2_dma_in(const uint8_t *p, int n);          /* IOP DMA 11: bytes into the transmit FIFO */
+int sio2_dma_out(uint8_t *p, int n);               /* IOP DMA 12: bytes from the receive FIFO (0 until the answer is there) */
+
 /* iop_sif.c: SIF FIFOs, SBUS registers, IOP DMA channels 2, 9, 10 */
 void sif_reset(void);
 uint32_t sif_reg_rd(int iop_side, uint32_t off);
