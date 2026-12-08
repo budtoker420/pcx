@@ -115,3 +115,16 @@ void iop_run(int ee_cycles);                /* run the IOP and its devices for t
 void iop_vblank(int start);                 /* IOP INTC VBLANK (bit 0) and EVBLANK (bit 11) */
 void iop_intc_raise(int bit);               /* raise an IOP INTC source (CDVD 2, DMA 3, ...) */
 uint8_t *iop_ram(void);                     /* 2 MB IOP RAM (the EE also sees it at 0x1C000000) */
+
+/* ==== Round R6: SPU2 sound (docs/ps2-plan.md) ====
+ * The SPU2 on the IOP bus: spu2.c (the sound agent). Registers at IOP
+ * physical 0x1F900000-0x1F900FFF, a = offset, 16-bit. IOP DMA channel 4
+ * feeds core 0 and channel 7 core 1. Output runs at 48 kHz (768 IOP cycles
+ * a sample); host_audio_push takes 44.1 kHz stereo. The SPU2 interrupt is
+ * IOP INTC bit 9. */
+void spu2_reset(void);
+uint16_t spu2_io_rd(uint32_t a);
+void spu2_io_wr(uint32_t a, uint16_t v);
+int spu2_dma_write(int core, const uint16_t *data, uint32_t halfwords);   /* RAM to SPU2: halfwords taken now (0 = retry) */
+int spu2_dma_read(int core, uint16_t *out, uint32_t halfwords);           /* SPU2 to RAM: halfwords delivered now */
+void spu2_run(int iop_cycles);              /* voices, mixing, effects, output, interrupts */

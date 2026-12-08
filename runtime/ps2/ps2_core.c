@@ -102,7 +102,7 @@ static int ps2_boot(const char *disc_path) {
     ee_mem_init();
     int pal = 0;
     if (g_elf) {   /* homebrew: no disc */
-        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); iop_reset();
+        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); spu2_reset(); iop_reset();
         ee_cpu_reset(0);
         ee_kernel_init();
         g_entry = ee_kernel_load_elf(g_elf);
@@ -110,7 +110,7 @@ static int ps2_boot(const char *disc_path) {
     } else {
         /* the disc is opened first so the drive starts with it; the console's video mode is set before the program runs */
         if (!ps2_disc_open(disc_path)) { host_fatal("The disc image could not be opened."); return 0; }
-        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); iop_reset();
+        dmac_reset(); timer_reset(); gif_reset(); gs_priv_reset(); gs_reset(); vu_reset(); vif_reset(); cdvd_reset(); spu2_reset(); iop_reset();
         ee_cpu_reset(0);
         ee_kernel_init();
         g_entry = boot_disc(&pal);

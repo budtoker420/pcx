@@ -19,7 +19,7 @@ static int g_dma_irq_prev;
 
 typedef struct ITimer { uint32_t count, mode, target; uint64_t frac; int wide, fired; } ITimer;
 static ITimer g_tm[6];
-static uint32_t g_spu2[0x400], g_sio2[0x40], g_dev9[0x40], g_io[0x800];
+static uint32_t g_sio2[0x40], g_dev9[0x40], g_io[0x800];
 static uint32_t g_warned_pa[64]; static int g_warned_n;
 
 void iop_intc_raise(int bit) { g_istat |= 1u << bit; }
@@ -35,7 +35,7 @@ void iop_dev_reset(void) {
     memset(g_tm, 0, sizeof g_tm);
     for (int i = 3; i < 6; i++) g_tm[i].wide = 1;
     for (int i = 0; i < 6; i++) g_tm[i].mode = 0x400;
-    memset(g_spu2, 0, sizeof g_spu2); memset(g_sio2, 0, sizeof g_sio2); memset(g_dev9, 0, sizeof g_dev9); memset(g_io, 0, sizeof g_io);
+    memset(g_sio2, 0, sizeof g_sio2); memset(g_dev9, 0, sizeof g_dev9); memset(g_io, 0, sizeof g_io);
     g_warned_n = 0;
 }
 
@@ -95,7 +95,14 @@ static void dma_step(void) {
             int n = cdvd_dma_read(p, d->left);
             if (n > 0) { d->madr += (uint32_t)n; d->left -= (uint32_t)n; }
             if (!d->left) dma_done(3);
-        } else dma_done(ch);   /* SPU2, DEV9, SIO2, MDEC, PIO: complete at once (R6) */
+        } else if (ch == 4 || ch == 7) {   /* SPU2 core 0 / core 1 */
+            uint8_t *p = iop_ptr(d->madr, d->left);
+            if (!p) { LOG("iop: SPU2 DMA at %08X is not RAM", d->madr); dma_done(ch); continue; }
+            uint32_t hw = d->left / 2;
+            int n = (d->chcr & 1) ? spu2_dma_write(ch == 7, (const uint16_t *)p, hw) : spu2_dma_read(ch == 7, (uint16_t *)p, hw);
+            if (n > 0) { d->madr += (uint32_t)n * 2; d->left -= (uint32_t)n * 2; }
+            if (d->left < 2) { d->left = 0; dma_done(ch); }
+        } else dma_done(ch);   /* DEV9, SIO2, MDEC, PIO: complete at once (R6) */
     }
 }
 
@@ -185,8 +192,9 @@ uint32_t iop_io_rd(uint32_t pa, int size) {
         return v;
     }
     if (pa >= 0x1F900000u && pa < 0x1F901000u) {
-        if ((pa & 0x3FC) == 0x344 && pa < 0x1F900800u) return 0x80;   /* each core's STATX: always ready for data, never busy (a sound DMA completes at once), so the driver's polling ends */
-        v = g_spu2[(pa & 0xFFF) >> 2] >> ((pa & 2) * 8); return size == 2 ? v & 0xFFFF : v;
+        v = spu2_io_rd(pa & 0xFFF);
+        if (size == 4) v |= (uint32_t)spu2_io_rd((pa + 2) & 0xFFF) << 16;
+        return v;
     }
     if (pa >= 0x1F808200u && pa < 0x1F808300u) return g_sio2[(pa - 0x1F808200u) >> 2];
     if (pa >= 0x1F802000u && pa < 0x1F802100u) return g_dev9[(pa - 0x1F802000u) >> 2];
@@ -219,8 +227,8 @@ void iop_io_wr(uint32_t pa, int size, uint32_t v) {
     if (pa >= 0x1D000000u && pa < 0x1D010000u) { sif_reg_wr(1, pa & 0xFFFF, v); return; }
     if (pa >= 0x1F402000u && pa < 0x1F402100u) { for (int i = 0; i < size; i++) cdvd_io_wr(pa - 0x1F402000u + (uint32_t)i, (uint8_t)(v >> (8 * i))); return; }
     if (pa >= 0x1F900000u && pa < 0x1F901000u) {
-        uint32_t *p = &g_spu2[(pa & 0xFFF) >> 2];
-        if (size == 2) { int sh = (pa & 2) * 8; *p = (*p & ~(0xFFFFu << sh)) | ((v & 0xFFFF) << sh); } else *p = v;
+        spu2_io_wr(pa & 0xFFF, (uint16_t)v);
+        if (size == 4) spu2_io_wr((pa + 2) & 0xFFF, (uint16_t)(v >> 16));
         return;
     }
     if (pa >= 0x1F808200u && pa < 0x1F808300u) { g_sio2[(pa - 0x1F808200u) >> 2] = v; return; }
@@ -253,4 +261,5 @@ void iop_dev_run(int cycles) {
     tm_run(cycles);
     dma_step();
     cdvd_run(cycles);
+    spu2_run(cycles);
 }
