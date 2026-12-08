@@ -31,7 +31,7 @@ enum { X_NODISC = 0x100, X_RANGE, X_BADCMD };
 static uint8_t g_ncmd, g_nparam[16], g_nparams;
 static uint8_t g_sin[16], g_sins, g_sout[32], g_souts, g_sread;
 static int g_intr, g_error, g_status, g_phase, g_cmd;
-static int g_sbusy, g_detect;
+static int g_sbusy;
 static int g_pend;                       /* the complete interrupt waits for the data to reach the IOP (cycles left before it is raised anyway) */
 static int g_wait;                       /* IOP cycles until the current phase step happens */
 static uint32_t g_pos;                   /* LSN under the laser */
@@ -49,7 +49,6 @@ void cdvd_reset(void) {
     g_intr = g_error = g_pend = g_sbusy = g_wait = g_fh = g_ft = g_fn = 0;
     g_phase = PH_IDLE; g_pos = g_lsn = g_left = 0;
     g_status = ps2_disc_is_open() ? ST_SPIN : ST_STOP;
-    g_detect = ps2_disc_is_open() ? 100 * MS : 0;     /* the drive takes a moment to recognise the disc */
     memset(g_nvm, 0, sizeof g_nvm);
 }
 
@@ -61,9 +60,9 @@ static void fifo_put(const uint8_t *p, int n) {
 }
 
 /* the disc type register: libcdvd's sceCdGetDiskType values */
+/* The disc is already recognised: the console's boot code did that before the game ran. Reporting "detecting" (0x01) for a while after every IOP reboot left the test disc's streaming module asleep in its wait-for-detection loop. */
 static int disc_type(void) {
     if (!ps2_disc_is_open()) return 0x00;                   /* no disc */
-    if (g_detect > 0) return 0x01;                           /* detecting */
     return ps2_disc_is_dvd() ? 0x14 : 0x12;                  /* PS2 DVD, PS2 CD */
 }
 
@@ -206,7 +205,6 @@ static void ncommand(int cmd) {
 }
 
 void cdvd_run(int cyc) {
-    if (g_detect > 0 && (g_detect -= cyc) < 0) g_detect = 0;
     if (g_sbusy > 0) g_sbusy -= cyc;
     if (g_pend > 0 && (g_pend -= cyc) <= 0) { g_pend = 0; irq(IR_DONE); }    /* nobody took the data: finish anyway */
     while (g_phase != PH_IDLE) {
