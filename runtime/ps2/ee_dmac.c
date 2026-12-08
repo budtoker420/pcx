@@ -242,7 +242,6 @@ static int chain_tag(int ch, DCh *c) {
         c->madr = addr;
         c->tag_end = id != 0 && id != 1;          /* cnt, cnts continue; end (and anything else) stops */
     } else {
-        if ((c->chcr & CHCR_TTE) && ch == 2 && gif_path3_ready()) { uint64_t q[2] = { t[1], 0 }; gif_path3_write(q, 1); }   /* approximation: the tag's data half as one quadword */
         uint32_t ta = c->tadr, asp = (c->chcr >> 4) & 3;
         c->tag_end = 0;
         switch (id) {
