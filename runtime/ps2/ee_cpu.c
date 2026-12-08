@@ -8,7 +8,9 @@
 #include "ps2_hw.h"
 #include "vu.h"
 
-EE g_ee;
+/* 64-byte aligned so the hot fields stay in one cache line and one page: the compiler merges the two
+ * neighbouring flags branch_next and exc into one 8-byte store, which was slow when the pair straddled a 4 KB page */
+__declspec(align(64)) EE g_ee;
 static uint32_t g_ipc;      /* address of the instruction being executed */
 
 #define R(n) (g_ee.r[n].d[0])
@@ -43,13 +45,24 @@ void ee_exception(int code, uint32_t badva) {
 }
 
 /* ---------------------------------------------------------- memory helpers */
-static int rd_ok(uint32_t a, int size, uint64_t *v) {
+/* Fast path for main RAM. It applies when the address is in kuseg, kseg0 or kseg1 (top nibble 0, 2, 8 or A:
+ * bits 30, 28 and 27-25 clear) and the access lies inside the 32 MB: that is exactly what ee_mem.c's address
+ * translation gives for M_RAM, so the result is the same as the general path (ee_rd, ee_wr, ee_fetch). */
+static inline uint8_t *ram_ptr(uint32_t va, int size) {
+    if ((va & 0x5E000000u) == 0 && (va & 0x01FFFFFFu) <= 0x02000000u - (uint32_t)size) return g_ee_ram + (va & 0x01FFFFFFu);
+    return NULL;
+}
+static inline int rd_ok(uint32_t a, int size, uint64_t *v) {
+    uint8_t *p;
     if (a & (size - 1)) { ee_exception(4, a); g_ee.exc = 1; return 0; }
+    if ((p = ram_ptr(a, size)) != NULL) { uint64_t t = 0; memcpy(&t, p, size); *v = t; return 1; }
     *v = ee_rd(a, size);
     return 1;
 }
-static int wr_ok(uint32_t a, int size, uint64_t v) {
+static inline int wr_ok(uint32_t a, int size, uint64_t v) {
+    uint8_t *p;
     if (a & (size - 1)) { ee_exception(5, a); g_ee.exc = 1; return 0; }
+    if ((p = ram_ptr(a, size)) != NULL) { memcpy(p, &v, size); return 1; }
     ee_wr(a, size, v);
     return 1;
 }
@@ -538,8 +551,16 @@ static void exec(uint32_t op) {
         break;
     }
     case 28: mmi(op); break;
-    case 30: if (rt) ee_rd128(ADDR() & ~15u, &e->r[rt]); break;
-    case 31: ee_wr128(ADDR() & ~15u, &e->r[rt]); break;
+    case 30: {   /* LQ */
+        uint32_t a = ADDR() & ~15u; uint8_t *p = ram_ptr(a, 16);
+        if (p) { if (rt) memcpy(&e->r[rt], p, 16); } else if (rt) ee_rd128(a, &e->r[rt]);
+        break;
+    }
+    case 31: {   /* SQ */
+        uint32_t a = ADDR() & ~15u; uint8_t *p = ram_ptr(a, 16);
+        if (p) memcpy(p, &e->r[rt], 16); else ee_wr128(a, &e->r[rt]);
+        break;
+    }
     case 32: LD(1, (uint64_t)(int64_t)(int8_t)v); break;
     case 33: LD(2, (uint64_t)(int64_t)(int16_t)v); break;
     case 34: {   /* LWL */
@@ -604,7 +625,9 @@ void ee_run_slice(int n) {
     }
     while (n-- > 0 && !e->halted && !e->idle) {
         g_ipc = e->pc;
-        uint32_t op = ee_fetch(g_ipc);
+        uint8_t *ip = ram_ptr(g_ipc, 4);
+        uint32_t op;
+        if (ip) memcpy(&op, ip, 4); else op = ee_fetch(g_ipc);
         e->in_delay = e->branch_next;
         e->branch_next = 0;
         e->pc = e->npc;
