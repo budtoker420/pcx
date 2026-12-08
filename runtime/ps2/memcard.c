@@ -132,8 +132,8 @@ static int mc_cmd(Card *c, const uint8_t *tx, int txn, uint8_t *rx, int rxn) {
             rx[11] = x; rx[12] = t;
         }
         return 1;
-    case 0x27:                                /* set terminator: answers with the old one */
-        if (n >= 5 && txn >= 3) { rx[2] = 0xFF; rx[3] = 0x2B; rx[4] = t; c->term = tx[2]; }
+    case 0x27:                                /* set terminator: the answer ends with the new one */
+        if (n >= 5 && txn >= 3) { c->term = tx[2]; rx[2] = 0xFF; rx[3] = 0x2B; rx[4] = c->term; }   /* MCMAN checks that the answer carries the terminator it just set (5Ah) */
         return 1;
     case 0x28:
         if (n >= 5) { rx[2] = 0x2B; rx[3] = t; rx[4] = 0x55; }

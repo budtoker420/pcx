@@ -30,6 +30,7 @@ int sio_pad2_poll(PadState *p);   /* sio.c: XInput user 2, 1 if connected */
 static uint32_t g_send3[16], g_port1[4], g_port2[4], g_ctrl, g_recv1, g_recv2, g_recv3, g_stat78;
 static uint8_t g_tx[FIFO_SIZE], g_rx[FIFO_SIZE];
 static int g_txn, g_txr, g_rxn, g_rxr;
+static int g_txblk, g_rxblk;   /* DMA 11/12 in blocks (one block per command): the block size in bytes, 0 = plain bytes */
 static int g_busy, g_cmd;
 static int64_t g_wait;
 
@@ -181,12 +182,13 @@ static int run_command(void) {
     if (tx_avail() < txn) return 0;
     uint8_t tx[0x200], rx[0x200];
     memcpy(tx, g_tx + g_txr, (size_t)txn);
-    g_txr += txn;
+    g_txr = g_txblk && g_txblk >= txn ? g_txr + g_txblk : g_txr + txn;   /* a DMA block holds one command: its unused tail is skipped */
+    if (g_txr > g_txn) g_txr = g_txn;
     if (g_txr == g_txn) g_txr = g_txn = 0;
     memset(rx, 0xFF, sizeof rx);
     int ok = 0;
     if (txn > 0 && tx[0] == 0x01 && port < 2) ok = pad_xfer(port, tx, txn, rx, rxn);
-    else if (txn > 0 && tx[0] == 0x81 && port < 2) ok = mc_xfer(port, tx, txn, rx, rxn);
+    else if (txn > 0 && tx[0] == 0x81 && port >= 2) ok = mc_xfer(port - 2, tx, txn, rx, rxn);   /* the memory cards are SIO2 ports 2 and 3 */
     {   /* each kind of command is logged once (debugging aid) */
         static uint32_t seen[64]; static int n;
         uint32_t key = (uint32_t)(tx[0] << 24 | (txn > 1 ? tx[1] : 0) << 16 | txn << 4 | port);
@@ -194,8 +196,9 @@ static int run_command(void) {
         while (i < n && seen[i] != key) i++;
         if (i == n && n < 64) { seen[n++] = key; LOG("sio2: port %d device %02X command %02X, %d bytes out, %d in%s", port, tx[0], txn > 1 ? tx[1] : 0, txn, rxn, ok ? "" : " (nothing connected)"); }
     }
-    g_recv1 = ok ? 0x1D100 : 0x1F000;
+    g_recv1 = ok ? (tx[0] == 0x81 ? 0x11100 : 0x1D100) : 0x1F000;   /* MCMAN accepts an answer when bits 12-15 of RECV1 are 1; a pad's 0x1D100 is for PADMAN */
     rx_push(rx, rxn);
+    if (g_rxblk > rxn) { uint8_t z[0x200]; memset(z, 0, sizeof z); rx_push(z, g_rxblk - rxn); }   /* and the receive block is as big as the transmit block */
     g_cmd++;
     return txn + rxn;
 }
@@ -209,6 +212,7 @@ void sio2_run(int cycles) {
         if (n == 0) { g_wait = 0; return; }   /* the DMA has not delivered the rest of the bytes yet */
         if (n < 0) {
             g_busy = 0; g_ctrl &= ~1u;
+            g_txn = g_txr = 0;   /* transmit bytes the commands did not use are gone: the driver's DMA block is bigger than the commands (0x24 words for a 4-byte command), and the next transaction must not start in the middle of it */
             iop_intc_raise(IRQ_SIO2);
             return;
         }
@@ -221,7 +225,7 @@ uint32_t sio2_rd(uint32_t off) {
     if (off < 0x40) return g_send3[off >> 2 & 15];
     if (off < 0x60) return (off & 4) ? g_port2[(off - 0x40) >> 3] : g_port1[(off - 0x40) >> 3];
     switch (off) {
-    case 0x64: if (g_rxr < g_rxn) return g_rx[g_rxr++]; return 0;
+    case 0x64: g_rxblk = 0; if (g_rxr < g_rxn) return g_rx[g_rxr++]; return 0;
     case 0x68: return g_ctrl;
     case 0x6C: return g_recv1;
     case 0x70: return g_recv2;
@@ -235,7 +239,7 @@ void sio2_wr(uint32_t off, int size, uint32_t v) {
     if (off < 0x40) { g_send3[off >> 2 & 15] = v; return; }
     if (off < 0x60) { if (off & 4) g_port2[(off - 0x40) >> 3] = v; else g_port1[(off - 0x40) >> 3] = v; return; }
     switch (off) {
-    case 0x60: if (g_txn < FIFO_SIZE) g_tx[g_txn++] = (uint8_t)v; (void)size; return;
+    case 0x60: g_txblk = 0; if (g_txn < FIFO_SIZE) g_tx[g_txn++] = (uint8_t)v; (void)size; return;
     case 0x68:
         g_ctrl = v;
         if (v & 1) { g_busy = 1; g_cmd = 0; g_wait = 0; g_rxn = g_rxr = 0; }
@@ -255,3 +259,9 @@ int sio2_dma_out(uint8_t *p, int n) {
     return k;
 }
 int sio2_busy(void) { return g_busy; }
+
+/* a DMA channel 11 or 12 transfer starts: bcr = words per block | block count << 16. With more than one block every command gets its own block */
+void sio2_dma_setup(int ch, uint32_t bcr) {
+    int blk = (bcr >> 16) > 1 ? (int)(bcr & 0xFFFF) * 4 : 0;
+    if (ch == 11) g_txblk = blk; else g_rxblk = blk;
+}

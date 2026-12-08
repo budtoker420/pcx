@@ -141,6 +141,7 @@ static void dma_wr(uint32_t a, uint32_t v) {
     case 1: d->bcr = v; break;
     case 2:
         d->chcr = v;
+        if ((ch == 11 || ch == 12) && (v & (1u << 24))) sio2_dma_setup(ch, d->bcr);
         if (v & (1u << 24)) dma_start(ch); else d->active = 0;
         break;
     case 3: d->tadr = v & 0xFFFFFFu; break;

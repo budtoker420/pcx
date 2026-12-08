@@ -349,9 +349,17 @@ registers; the memories repeat every 4 KB (VU0) in the EE window.
 
 ## Memory cards (R6: runtime/ps2/memcard.c)
 
-SIO2 hands every packet that starts with 81h to `mc_xfer`. Both ports hold a card (port 2 is a second, separate card).
-A card answers RECV1 0x1D100 ("connected"); a command it does not know (the PS1-style 52h/53h/57h) is not answered and
-RECV1 becomes 0x1F000.
+SIO2 hands every packet that starts with 81h on SIO2 port 2 or 3 to `mc_xfer` (the cards are SIO2 ports 2 and 3, the pads ports 0
+and 1; the disc's MCMAN sends only these). Each slot holds a card. A card answers RECV1 0x11100 (MCMAN accepts an answer when bits
+12-15 are 1; a pad's is 0x1D100); a command it does not know (the PS1-style 52h/53h/57h) is not answered and RECV1 becomes
+0x1F000.
+
+**DMA blocks.** MCMAN fills the transmit buffer with one 0x24-word (144-byte) block per command and starts DMA 11 (and 12 for
+the answers) with that block size and one block per command (BCR = count << 16 | 0x24). The SIO2 takes each command's bytes
+from the start of its block and the rest of the block is dropped; the answers are padded to the same block size. Without that,
+every command after the first one in a batch read from the wrong place. Bytes left in the transmit FIFO when a batch ends are
+dropped too. The probe MCMAN runs (public ps2sdk mcman source: 11h up to five times with bit 12-15 of RECV1 = 1 and byte 3 not
+66h, F3h, SECRMAN, 28h with byte 4 not 66h, 27h with 5Ah and byte 4 = 5Ah, then 26h, 23h and 43h reads) now succeeds.
 
 **Packet.** 81h, command, parameters. The answer is FFh FFh and then N bytes, so the packet is N + 2 bytes. The card keeps a
 terminator byte (55h after reset, changed by 27h) that ends most answers.
@@ -361,7 +369,7 @@ terminator byte (55h after reset, changed by 27h) that ends most answers.
 | 11h, 12h probe | 4 | 2Bh, terminator |
 | 21h, 22h, 23h set page for erase, write, read | 9: page (4 bytes, low first), XOR of them, pad | at byte 7: 2Bh, terminator |
 | 26h specs | 13 | 2Bh, page size 0200h, block size 16 (both 16-bit, low first), page count 16384 (32-bit), XOR of those 8 bytes, terminator |
-| 27h / 28h set / get terminator | 5 | old / current terminator |
+| 27h / 28h set / get terminator | 5 | new / current terminator (27h: the answer ends with the terminator just set) |
 | 42h write | 134: size (1..128), data, XOR of the data | 2Bh, terminator, pads, terminator |
 | 43h read | 134: size | 2Bh, terminator, data, XOR of the data, terminator |
 | 81h end of read or write | 4 | 2Bh, terminator |

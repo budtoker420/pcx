@@ -267,3 +267,6 @@ psx-spx.
 - The dither matrix, the alpha thresholds rule, the RGB16 and PACK output details and the busy times are marked approximate in `docs/ps2-hardware.md`.
 - Verification used FFmpeg only as an external encoder and decoder program run on generated test pictures; none of its source was read or used. No emulator source (GPL or otherwise) was read or copied.
 
+- **ps2sdk MCMAN source** (ps2dev, AFL 2.0; `iop/memorycard/mcman/src/mcsio2.c`): read as a public description of the card probe
+  sequence (commands 11h, F3h, 28h, 27h, 52h, which reply bytes MCMAN checks, and the bits of the SIO2 status word it tests).
+  No code was copied.
