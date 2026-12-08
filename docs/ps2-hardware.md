@@ -193,9 +193,9 @@ of ROMVER is documented publicly; the contents are plausible, not from a dump.
 | N commands 0x05, 0x07, 0x0C, 0x0E (CDDA, read key) | stubs | complete at once without data |
 | Break (register 07) | implemented | ends the command with a "complete" interrupt |
 | S commands | partial | version (3.6.2), tray request (no change), read clock (host time), NVM read/write (volatile, zeros), media mode, power off, i.Link ID, model name, config block (zeros); every other number is logged once and answered with one status byte of 0 |
-| Registers: ready (05), error (06), interrupt reason (08, write 1 to clear), drive status (0A), disc type (0F: 0x01 for the first 100 ms, then 0x12 CD / 0x14 DVD), S status (17) | implemented | the key registers 38-3A only store what is written |
-| IOP INTC bit 2 | implemented | raised for every new reason bit: data ready (1) per sector, complete (2), error (0x10) |
-| Data to the IOP | implemented | a 128 KB FIFO, drained by `cdvd_dma_read` (IOP DMA channel 3); reading pauses while it is full |
+| Registers: ready (05), error (06), interrupt reason (08, write 1 to clear), drive status (0A), disc type (0F: 0x12 CD / 0x14 DVD at once), S status (17) | implemented | ready: 0x40 idle, 0x80 busy, bit 0 set when the last command failed; the key registers 38-3A only store what is written. The disc type never reads "detecting" (0x01): the console's boot code has recognised the disc before a game runs, and a 100 ms detection window after each IOP reboot left the test disc's streaming module asleep in its wait loop |
+| IOP INTC bit 2 | implemented | reason bit 0 = command complete (the driver's handler reads the failure from bit 0 of the ready register), bit 1 = sector ready (never raised: the driver does not need it). The complete interrupt comes only once the data FIFO has been emptied by IOP DMA channel 3 (or 100 ms after the last sector if no DMA takes it): the driver checks each sector's ID in its buffer when the interrupt arrives. The bit order is from the driver's own interrupt handler; an earlier version had the two swapped |
+| Data to the IOP | implemented | a 128 KB FIFO, drained by `cdvd_dma_read` (IOP DMA channel 3, which the driver programs before it issues the command); reading pauses while it is full. A DVD read with command 0x06 gives 2048-byte sectors, with 0x08 2064-byte ones (the driver sets the DMA size per command; it checks the PSN in each 2064-byte header) |
 | Timing | approximate | seek 6 ms + up to 80 ms by distance (DVD), 10 + 110 ms (CD), +30 ms across the layer break; sectors every 1/2028 s (DVD) or 1/1200 s (CD) at full speed, slower for the spindle byte settings 1x, 2x, 4x, 12x |
 | Not modelled | missing | CDDA audio, subchannel data, disc swap and tray, DVD copy-protection (key registers), media-mode switching, read retries |
 
@@ -393,7 +393,7 @@ Registers are at IOP 0x1F900000. `spu2_run` gets IOP cycles and makes one
 48 kHz sample per 768 of them (both cores, core 0 first); the output is
 resampled to 44.1 kHz by linear interpolation and pushed to the host in
 512-frame chunks. This replaces the R5 stand-in described in the IOP section
-(STATX always 0x80).
+(STATX always 0x80, now a real bit 7, see Transfers).
 
 Register map (offsets in a core; the register layout is that of the ps2sdk
 `spu2regs.h` and `spu2_mmio_hwport.h`):
@@ -449,16 +449,14 @@ Register map (offsets in a core; the register layout is that of the ps2sdk
   read of the data port (0x1AC) and every DMA advances (and writes back to the
   TSA registers). Manual writes land in sound RAM at once, so STATX bit 10
   (manual transfer in progress) never shows. IOP DMA channel 4 (core 0) and 7
-  (core 1) call `spu2_dma_write/read`, which take everything at once and make
-  STATX read 0x80 always (the R5 stand-in's value: ready, never busy). The
-  sound library's reset writes ATTR = 0x8000 and then waits for STATX & 0x7FF
-  to read zero; with 0x80 it times out ("SPU:T/O [wait (reset)]", harmless)
-  and goes on, and its DMA-done handler needs bit 7. Reporting the PS1-style
-  status (bits 0-5 from ATTR, 0 when idle) lets the reset succeed, but then the
-  test disc's sound threads stall waiting for a thread wake-up that the IOP
-  thread scheduler of that time lost (a thread switch while interrupts were
-  off), so the constant 0x80 stays until that is fixed; the real idle value
-  is unknown. The ATTR DMA mode bits are plain storage.
+  (core 1) call `spu2_dma_write/read`, which take everything at once. STATX (offset 0x344,
+  per core) has one modelled bit: bit 7, set when a DMA transfer ends and
+  cleared by the next ATTR write; bit 10 (busy) and the rest read 0. This is
+  what the sound library needs: its reset writes ATTR = 0x8000 and waits for
+  STATX & 0x7FF to read zero, and its DMA-done handler waits for bit 7. The
+  values are inferred from that library's code, not from a document. (Before
+  R6 part C STATX was a constant 0x80, so the reset always timed out with
+  "SPU:T/O [wait (reset)]".) The ATTR DMA mode bits are plain storage.
 - **AutoDMA.** While ADMAS has a core's bit set, DMA writes are 1024-byte
   blocks (256 left samples, then 256 right) into the two MEMIN buffers at
   0x2000 (core 0) or 0x2400 (core 1) halfwords (left at +0, +0x100; right at
@@ -478,6 +476,6 @@ Register map (offsets in a core; the register layout is that of the ps2sdk
 
 Known gaps: the 4-tap FIR resampler and the reverb's real 48 kHz
 down/up-sampling, the capture buffers, the external CD/SPDIF inputs and
-volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX has no real bits;
+volume sweeps of EVOL/AVOL/BVOL are not modelled; STATX models bit 7 only;
 voices start at the next sample instead of the hardware's key-on delay;
 timing is approximate.

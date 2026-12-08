@@ -40,6 +40,7 @@ typedef struct SCore {
     uint32_t a_wfill;                 /* halfwords written into the current block */
     int32_t rev_in[2], rev_out[2], rev_ph;
     int32_t out[2];
+    uint16_t statx;                   /* STATX: bit 7 is set when a DMA ends and cleared by the next ATTR write */
 } SCore;
 static SCore g_c[2];
 static int g_acc;                     /* IOP cycles not yet turned into samples */
@@ -393,7 +394,7 @@ uint16_t spu2_io_rd(uint32_t a) {
         case 0x1AC: { irq_chk(c, k->tsa, 1); uint16_t v = g_ram[k->tsa]; k->tsa = (k->tsa + 1) & 0xFFFFF; return v; }   /* manual read */
         case 0x340: return (uint16_t)k->endx;
         case 0x342: return (uint16_t)(k->endx >> 16) & 0xFF;
-        case 0x344: return 0x80;   /* STATX: always "ready" (bit 7), never busy, as the R5 stand-in did. The sound library's reset waits for STATX & 0x7FF to be zero and times out (harmlessly, it logs "SPU:T/O" and goes on); its DMA-done handler needs bit 7. See docs/ps2-hardware.md */
+        case 0x344: return k->statx;
         }
     }
     if (a >= 0x770 && a < 0x7B0 && ((a - 0x760) % 0x28 == 0x10 || (a - 0x760) % 0x28 == 0x12))   /* MVOLXL/R: the current master volume */
@@ -409,7 +410,7 @@ void spu2_io_wr(uint32_t a, uint16_t v) {
     uint32_t o = a - c * 0x400;
     SCore *k = &g_c[c];
     switch (o) {
-    case 0x19A: if (!(v & 0x40)) IRQINFO &= (uint16_t)~(4 << c); break;      /* ATTR: clearing the IRQ enable acknowledges the interrupt */
+    case 0x19A: k->statx = 0; if (!(v & 0x40)) IRQINFO &= (uint16_t)~(4 << c); break;      /* ATTR: clearing the IRQ enable acknowledges the interrupt */
     case 0x1A0: for (int n = 0; n < 16; n++) if (v >> n & 1) key_on(c, n); break;
     case 0x1A2: for (int n = 0; n < 8; n++) if (v >> n & 1) key_on(c, 16 + n); break;
     case 0x1A4: for (int n = 0; n < 16; n++) if (v >> n & 1) key_off(c, n); break;
@@ -439,12 +440,14 @@ int spu2_dma_write(int core, const uint16_t *data, uint32_t hw) {
             g_ram[memin_base(core, k->a_wb) + (f < 256 ? f : 0x200 + f - 256)] = data[i];
         }
         k->a_wfill += n;
+        k->statx |= 0x80;
         if (k->a_wfill >= 512) { k->a_wfill = 0; k->a_full[k->a_wb] = 1; k->a_wb ^= 1; }
         return (int)n;
     }
     irq_chk(core, k->tsa, hw);
     { static int n; if (n++ < 12) LOG("spu2: core %d DMA write %u halfwords to %05X", core, hw, k->tsa * 2); }
     for (uint32_t i = 0; i < hw; i++) { g_ram[k->tsa] = data[i]; k->tsa = (k->tsa + 1) & 0xFFFFF; }
+    k->statx |= 0x80;
     RG(core, 0x1A8) = (uint16_t)(k->tsa >> 16); RG(core, 0x1AA) = (uint16_t)k->tsa;
     return (int)hw;
 }
@@ -452,6 +455,7 @@ int spu2_dma_read(int core, uint16_t *out, uint32_t hw) {
     SCore *k = &g_c[core];
     irq_chk(core, k->tsa, hw);
     for (uint32_t i = 0; i < hw; i++) { out[i] = g_ram[k->tsa]; k->tsa = (k->tsa + 1) & 0xFFFFF; }
+    k->statx |= 0x80;
     RG(core, 0x1A8) = (uint16_t)(k->tsa >> 16); RG(core, 0x1AA) = (uint16_t)k->tsa;
     return (int)hw;
 }
