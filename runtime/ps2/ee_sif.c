@@ -13,16 +13,19 @@
 #define TAG_RING 0x00004000u        /* kernel scratch in the BIOS area of EE RAM: tag chains */
 #define TAG_RING_SIZE 0x2000u
 #define MAX_Q 32
+#define COPY_RING 0x00008000u        /* small packets are copied here when SifSetDma is called (the real DMA starts at once; ours waits for the next slice) */
+#define COPY_RING_SIZE 0x8000u
+#define COPY_MAX 0x400u
 
 static uint32_t g_sreg[32];
 typedef struct Batch { uint32_t tags; int id; } Batch;
 static Batch g_q[MAX_Q];
 static int g_qn, g_next_id, g_done_id, g_cur_id, g_running;
-static uint32_t g_ring_pos;
+static uint32_t g_ring_pos, g_copy_pos;
 
 void ee_sif_init(void) {
     memset(g_sreg, 0, sizeof g_sreg);
-    g_qn = 0; g_next_id = 0; g_done_id = 0; g_cur_id = 0; g_running = 0; g_ring_pos = 0;
+    g_qn = 0; g_next_id = 0; g_done_id = 0; g_cur_id = 0; g_running = 0; g_ring_pos = 0; g_copy_pos = 0;
 }
 
 static void start_batch(void) {
@@ -50,6 +53,12 @@ uint32_t ee_sif_set_dma(uint32_t list, int count) {
         uint32_t src = (uint32_t)ee_rd(list + 16 * (uint32_t)i, 4), dst = (uint32_t)ee_rd(list + 16 * (uint32_t)i + 4, 4);
         uint32_t size = (uint32_t)ee_rd(list + 16 * (uint32_t)i + 8, 4), attr = (uint32_t)ee_rd(list + 16 * (uint32_t)i + 12, 4);
         uint32_t qwc = (size + 15) / 16;
+        if (size && size <= COPY_MAX && !(attr & 8)) {   /* the program may reuse a small packet buffer (or the IOP's answer may land in it) before the DMA reads it: keep a copy as it is now */
+            uint32_t n = qwc * 16;
+            uint8_t *sp = ee_ptr(src, size);
+            if (g_copy_pos + n > COPY_RING_SIZE) g_copy_pos = 0;
+            if (sp) { uint8_t *dp = ee_ptr(COPY_RING + g_copy_pos, n); if (dp) { memcpy(dp, sp, size); src = COPY_RING + g_copy_pos; g_copy_pos += n; } }
+        }
         uint64_t lo = qwc | ((uint64_t)(i == count - 1 ? 0 : 3) << 28) | ((uint64_t)((attr & 2) ? 1 : 0) << 31) | ((uint64_t)(src | ((attr & 8) ? 0x80000000u : 0)) << 32);
         uint64_t hi = (uint64_t)((dst & 0xFFFFFFu) | ((attr & 4) ? 1u << 30 : 0) | ((attr & 0x40) ? 1u << 31 : 0)) | ((uint64_t)((size + 3) / 4) << 32);
         ee_wr(tags + 16 * (uint32_t)i, 8, lo);
