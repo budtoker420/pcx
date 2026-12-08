@@ -1,7 +1,10 @@
 // File version (Properties > Details). No company or author fields: the
-// release audit refuses them. PCX has no icon of its own.
+// release audit refuses them. Icon 1 is the program's icon (docs/logo.png at
+// the sizes Windows uses); the windows load it by that number.
 #include <winver.h>
 #include "version.h"
+
+1 ICON "pcx.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION PCX_VERSION_MAJOR, PCX_VERSION_MINOR, PCX_VERSION_PATCH, 0

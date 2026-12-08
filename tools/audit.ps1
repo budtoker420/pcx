@@ -18,6 +18,9 @@ $forbiddenExt = @('.bin','.cue','.iso','.img','.chd','.pbp','.ecm','.sbi','.sub'
     '.png','.jpg','.wav','.raw','.dmp',
     # PlayStation 2: executables and modules from a disc or BIOS, NVRAM, MEC
     '.elf','.irx','.nvm','.mec')
+# The project's own artwork, exempt from the type check above (still searched
+# for personal text below). Anything else with those extensions is refused.
+$allowedAssets = @('docs/logo.png')
 # Executables are allowed only in a release zip, and only pcx.exe.
 $maxBytes = 5MB
 
@@ -48,7 +51,7 @@ function Add-Problem([string]$name, [string]$why) { $problems.Add("${name}: $why
 
 function Test-Entry([string]$name, [byte[]]$bytes, [bool]$inZip) {
     $ext = [IO.Path]::GetExtension($name).ToLowerInvariant()
-    if ($forbiddenExt -contains $ext) { Add-Problem $name "forbidden file type $ext" }
+    if ($forbiddenExt -contains $ext -and -not ($allowedAssets -contains $name.Replace([char]92, [char]47))) { Add-Problem $name "forbidden file type $ext" }
     if ($ext -eq '.exe' -and -not ($inZip -and $name -eq 'pcx.exe')) {
         Add-Problem $name 'executable outside a release zip'
     }

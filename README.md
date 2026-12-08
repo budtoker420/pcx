@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="PCX logo" width="240"></p>
+
 # PCX
 
 One Windows 11 program that plays PlayStation games from **your own disc

@@ -219,7 +219,7 @@ static void create_window(void) {
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandle(NULL);
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(1));   /* runtime/pcx.ico, from pcx.rc */
     wc.lpszClassName = "PCX";
     RegisterClassA(&wc);
     RECT r = { 0, 0, 960, 720 };
