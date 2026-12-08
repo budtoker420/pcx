@@ -54,6 +54,7 @@ void ee_io_wr(uint32_t pa, int size, uint32_t v);
 void ee_tty_putc(int ch);
 void ee_tty_open(const char *path);
 void ee_tty_flush(void);
+int ee_read_is_pure(uint32_t va);               /* 1 if reading va has no side effect and only changes when something else runs: RAM, scratchpad, INTC_STAT/MASK */
 
 /* ee_cpu.c */
 void ee_cpu_reset(uint32_t pc);

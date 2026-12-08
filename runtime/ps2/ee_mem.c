@@ -116,6 +116,15 @@ static MemKind xlate(uint32_t va, uint32_t *off) {
     return M_BAD;
 }
 
+int ee_read_is_pure(uint32_t va) {
+    uint32_t o;
+    switch (xlate(va, &o)) {
+    case M_RAM: case M_SPR: return 1;
+    case M_IO: return (o & 0xFFFF) == 0xF000 || (o & 0xFFFF) == 0xF010;   /* INTC_STAT, INTC_MASK: plain registers */
+    default: return 0;
+    }
+}
+
 uint8_t *ee_ptr(uint32_t va, uint32_t len) {
     uint32_t o;
     switch (xlate(va, &o)) {
