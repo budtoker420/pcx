@@ -7,6 +7,7 @@
 #include "ee_fpu.h"
 #include "ps2_hw.h"
 #include "vu.h"
+#include "ee_loop.h"
 
 /* 64-byte aligned so the hot fields stay in one cache line and one page: the compiler merges the two
  * neighbouring flags branch_next and exc into one 8-byte store, which was slow when the pair straddled a 4 KB page */
@@ -48,13 +49,6 @@ void ee_exception(int code, uint32_t badva) {
 /* Fast path for main RAM. It applies when the address is in kuseg, kseg0 or kseg1 (top nibble 0, 2, 8 or A:
  * bits 30, 28 and 27-25 clear) and the access lies inside the 32 MB: that is exactly what ee_mem.c's address
  * translation gives for M_RAM, so the result is the same as the general path (ee_rd, ee_wr, ee_fetch). */
-static uint32_t g_slow_va[4];   /* addresses of the first loads that did not go to main RAM (see spin_check) */
-static int g_slow_n;            /* how many such loads happened */
-static __declspec(noinline) uint64_t rd_slow(uint32_t a, int size) {
-    if (g_slow_n < 4) g_slow_va[g_slow_n] = a;
-    g_slow_n++;
-    return ee_rd(a, size);
-}
 static inline uint8_t *ram_ptr(uint32_t va, int size) {
     if ((va & 0x5E000000u) == 0 && (va & 0x01FFFFFFu) <= 0x02000000u - (uint32_t)size) return g_ee_ram + (va & 0x01FFFFFFu);
     return NULL;
@@ -73,7 +67,7 @@ static __forceinline int rd_ok(uint32_t a, int size, uint64_t *v) {
         }
         return 1;
     }
-    *v = rd_slow(a, size);
+    *v = ee_rd(a, size);
     return 1;
 }
 static __forceinline int wr_ok(uint32_t a, int size, uint64_t v) {
@@ -640,70 +634,77 @@ static void exec(uint32_t op) {
     }
 }
 
-/* ---------------------------------------------------------------- spin loops
- * A guest busy-wait such as "lui v0,0x1001; lw v0,-0x1000(v0); andi v0,v0,4; nop; beqz v0,loop; nop" (wait
- * for the vertical blank in INTC_STAT) runs the same iteration over and over until a slice ends, because
- * nothing but the EE itself can change RAM or INTC_STAT while a slice runs (the DMAC, timers, IOP and kernel
- * run between slices). spin_check() proves that for one loop and then skips the remaining whole iterations of
- * the slice in one step, advancing the cycle count, COP0 Count and the performance counters exactly as
- * executing them would. The proof, made when a backward branch is taken for the 9th, 17th, 33rd... time in a
- * row (branch B back to T, no other backward branch in between):
- *  - the code from T to B is straight line (no other branch or jump) and made only of instructions that
- *    change nothing but general registers: ALU, shifts, LUI, and loads (no stores, SYSCALL, COP, HI/LO, multiply);
- *  - every load in the last iteration read RAM, scratchpad or INTC_STAT/MASK (g_slow_va lists the others);
- *  - the general registers are identical to what they were one iteration earlier (the snapshot).
- * Then the next iteration starts from the same state, reads the same values, and so on. Setting
- * PCX_NO_SPIN_SKIP=1 turns this off (to compare against plain interpretation). */
-static struct { uint32_t t, b; int streak; Reg128 snap[32]; } g_spin;
+/* ------------------------------------------------------------- the run loop
+ * Loop skipping (ee_loop.c): when the same backward branch has been taken eight times in a row, one more
+ * iteration is run while its instructions are recorded, and ee_loop_skip() may then apply many further
+ * iterations at once, exactly. A loop that cannot be skipped is remembered (g_nope) so it is not analysed again
+ * and again. PCX_NO_SPIN_SKIP=1 turns this off; a PCX_EE_TRACE run never skips, so traces stay complete. */
+static struct { uint32_t t, b; int hits; } g_loop;
+static struct { uint32_t t, b; int fails; } g_nope[32];
 
-static int spin_op_ok(uint32_t op) {
-    switch (op >> 26) {
-    case 0: {   /* SPECIAL: shifts, ALU, conditional moves */
-        int f = op & 63;
-        return f == 0 || f == 2 || f == 3 || f == 4 || f == 6 || f == 7 || f == 10 || f == 11 || (f >= 33 && f <= 39 && f != 34) ||
-               f == 42 || f == 43 || f == 45 || f == 47 || f == 20 || f == 22 || f == 23 || f == 56 || f == 58 || f == 59 || f == 60 || f == 62 || f == 63;
+static inline uint32_t begin_instr(EE *e) {   /* fetch the next instruction and advance pc/npc */
+    uint8_t *ip;
+    uint32_t op;
+    g_ipc = e->pc;
+    ip = ram_ptr(g_ipc, 4);
+    if (ip) memcpy(&op, ip, 4); else op = ee_fetch(g_ipc);
+    e->in_delay = e->branch_next;
+    e->branch_next = 0;
+    e->pc = e->npc;
+    e->npc += 4;
+    e->exc = 0;
+    return op;
+}
+static inline void run_instr(EE *e, uint32_t op) {   /* the cycle bookkeeping and the instruction itself */
+    e->cycles++;
+    e->cop0[C0_COUNT]++;
+    if (e->perf_en) { e->pcr[0] += e->perf_en & 1; e->pcr[1] += (e->perf_en >> 1) & 1; }
+    if (e->fcc_wait && --e->fcc_wait == 0) e->fcr31 = (e->fcr31 & ~0x00800000u) | (e->fcc_val ? 0x00800000u : 0);
+    exec(op);
+    e->r[0].d[0] = e->r[0].d[1] = 0;
+}
+
+/* The backward branch from b to t has just been executed (its delay slot is next); n instructions are left in
+ * the slice. Returns the new n. */
+static int loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
+    static EELoopPath path;
+    Reg128 s0[32];
+    int used = 0, k = (int)((b * 31u + t) & 31);
+    if (g_loop.t != t || g_loop.b != b) { g_loop.t = t; g_loop.b = b; g_loop.hits = 1; return n; }
+    if (++g_loop.hits != 8) return n;
+    if (g_nope[k].t == t && g_nope[k].b == b && g_nope[k].fails >= 3) return n;
+    if (e->fcc_wait || n < 64) return n;
+    memcpy(s0, e->r, sizeof s0);
+    path.len = 0;
+    for (;;) {   /* one more iteration, recorded; it ends when the same branch is taken again */
+        uint32_t op;
+        if (n <= used || e->halted || e->idle || path.len == EE_LOOP_MAXPATH) { path.len = 0; break; }
+        op = begin_instr(e);
+        path.pc[path.len] = g_ipc; path.op[path.len++] = op;
+        run_instr(e, op);
+        used++;
+        if (e->branch_next && !e->in_delay) {
+            if (e->npc == g_ipc) { LOG("ee: infinite loop at %08X: stopping", g_ipc); e->halted = 1; path.len = 0; break; }
+            if (e->npc < g_ipc) { if (g_ipc != b || e->npc != t) path.len = 0; break; }
+        }
     }
-    case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 25: return 1;     /* ADDIU, SLTI(U), ANDI, ORI, XORI, LUI, DADDIU */
-    case 32: case 33: case 35: case 36: case 37: case 39: case 55: return 1;              /* LB, LH, LW, LBU, LHU, LWU, LD */
-    default: return 0;
-    }
-}
-static int spin_branch_ok(uint32_t op) {   /* the closing branch: BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ */
-    uint32_t c = op >> 26;
-    return c == 4 || c == 5 || c == 6 || c == 7 || (c == 1 && ((op >> 16) & 31) <= 1);
-}
-static int spin_body_ok(uint32_t t, uint32_t b) {
-    if ((b - t) / 4 > 64) return 0;
-    for (uint32_t a = t; a < b; a += 4) { uint8_t *p = ram_ptr(a, 4); uint32_t op; if (!p) return 0; memcpy(&op, p, 4); if (!spin_op_ok(op)) return 0; }
-    uint8_t *pb = ram_ptr(b, 4), *ps = ram_ptr(b + 4, 4);
-    uint32_t ob, os;
-    if (!pb || !ps) return 0;
-    memcpy(&ob, pb, 4); memcpy(&os, ps, 4);
-    return spin_branch_ok(ob) && spin_op_ok(os);
-}
-
-static int spin_loads_ok(void) {   /* every load of the last iteration that left main RAM read a plain register */
-    for (int i = 0; i < g_slow_n; i++) if (!ee_read_is_pure(g_slow_va[i])) return 0;
-    return 1;
-}
-
-/* Called right after a backward branch from b to t was executed (its delay slot is next); n instructions are
- * left in the slice. Returns the new n. */
-static int spin_check(EE *e, uint32_t b, uint32_t t, int n) {
-    if (g_spin.t != t || g_spin.b != b) { g_spin.t = t; g_spin.b = b; g_spin.streak = 1; return n; }
-    int k = ++g_spin.streak;
-    if (k >= 8 && (k & (k - 1)) == 0) { memcpy(g_spin.snap, e->r, sizeof g_spin.snap); g_slow_n = 0; return n; }
-    if (k >= 9 && ((k - 1) & (k - 2)) == 0 && g_slow_n <= 4 && !e->fcc_wait && !memcmp(g_spin.snap, e->r, sizeof g_spin.snap) && spin_body_ok(t, b) && spin_loads_ok()) {
-        int len = (int)((b - t) / 4) + 2;   /* instructions per iteration: T..B and the delay slot */
-        int iters = n / len;
+    n -= used;
+    g_loop.hits = 0;   /* count afresh: the next time this loop is entered (back to back with this one, no other backward branch between) it is looked at again */
+    if (path.len < 3 || n / path.len < 2) return n;   /* the loop ended during the recorded iteration, or the slice is nearly over: nothing learnt */
+    {
+        int iters = ee_loop_skip(&path, s0, n / path.len);
         if (iters > 0) {
-            uint64_t d = (uint64_t)iters * (uint64_t)len;
+            uint64_t d = (uint64_t)iters * (uint64_t)path.len;
             e->cycles += d;
             e->cop0[C0_COUNT] += (uint32_t)d;
             if (e->perf_en) { e->pcr[0] += (uint32_t)((e->perf_en & 1) * d); e->pcr[1] += (uint32_t)(((e->perf_en >> 1) & 1) * d); }
             n -= (int)d;
+            return n;
         }
+        if (iters < 0) return n;   /* understood, just about to leave the loop: not a reason to give up on it */
     }
+    if (g_nope[k].t != t || g_nope[k].b != b) { g_nope[k].t = t; g_nope[k].b = b; g_nope[k].fails = 0; }
+    g_nope[k].fails++;
     return n;
 }
 
@@ -717,26 +718,13 @@ void ee_run_slice(int n) {
         trace = s ? atol(s) : 0; trace_skip = k ? (uint64_t)atoll(k) : 0;
         spin_on = !(ns && *ns == '1') && !s;
     }
-    g_spin.t = g_spin.b = 0; g_spin.streak = 0;   /* a slice starts a fresh proof */
+    g_loop.t = g_loop.b = 0; g_loop.hits = 0;   /* a slice starts counting afresh */
     while (n-- > 0 && !e->halted && !e->idle) {
-        g_ipc = e->pc;
-        uint8_t *ip = ram_ptr(g_ipc, 4);
-        uint32_t op;
-        if (ip) memcpy(&op, ip, 4); else op = ee_fetch(g_ipc);
-        e->in_delay = e->branch_next;
-        e->branch_next = 0;
-        e->pc = e->npc;
-        e->npc += 4;
-        e->exc = 0;
+        uint32_t op = begin_instr(e);
         if (trace > 0 && e->cycles >= trace_skip) { trace--; LOG("ee: %08X: %08X  v0=%llX a0=%llX ra=%llX", g_ipc, op, (unsigned long long)R(2), (unsigned long long)R(4), (unsigned long long)R(31)); }
-        e->cycles++;
-        e->cop0[C0_COUNT]++;
-        if (e->perf_en) { e->pcr[0] += e->perf_en & 1; e->pcr[1] += (e->perf_en >> 1) & 1; }
-        if (e->fcc_wait && --e->fcc_wait == 0) e->fcr31 = (e->fcr31 & ~0x00800000u) | (e->fcc_val ? 0x00800000u : 0);
-        exec(op);
-        e->r[0].d[0] = e->r[0].d[1] = 0;
-        if (e->branch_next && !e->in_delay && e->npc < g_ipc && spin_on) n = spin_check(e, g_ipc, e->npc, n);
-        if (e->branch_next && e->npc == g_ipc && !e->in_delay) {   /*  .: nothing can ever change it (no interrupts yet) */
+        run_instr(e, op);
+        if (e->branch_next && !e->in_delay && e->npc < g_ipc && spin_on) n = loop_hit(e, g_ipc, e->npc, n);
+        if (e->branch_next && e->npc == g_ipc && !e->in_delay) {   /* ".": nothing can ever change it (no interrupts yet) */
             LOG("ee: infinite loop at %08X: stopping", g_ipc);
             e->halted = 1;
         }

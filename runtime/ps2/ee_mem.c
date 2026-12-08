@@ -120,7 +120,10 @@ int ee_read_is_pure(uint32_t va) {
     uint32_t o;
     switch (xlate(va, &o)) {
     case M_RAM: case M_SPR: return 1;
-    case M_IO: return (o & 0xFFFF) == 0xF000 || (o & 0xFFFF) == 0xF010;   /* INTC_STAT, INTC_MASK: plain registers */
+    case M_IO: {   /* INTC_STAT/MASK and the DMAC registers: plain state that only changes when the DMAC, a timer or an event runs, i.e. between slices */
+        uint32_t a = o & 0xFFFF;
+        return a == 0xF000 || a == 0xF010 || (a >= 0x8000 && a < 0xF000) || a == 0xF520 || a == 0xF590;
+    }
     default: return 0;
     }
 }
