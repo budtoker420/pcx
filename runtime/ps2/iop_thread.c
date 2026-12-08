@@ -221,7 +221,7 @@ static uint32_t h_SleepThread(void) {
 static uint32_t h_WakeupThread(void) {
     int t = (int)ARG(0);
     if (!VALID(t)) return (uint32_t)KE_UNKNOWN_THID;
-    if (t == g_cur) return (uint32_t)KE_ILLEGAL_THID;
+    if (t == g_cur && !iop_in_nested()) return (uint32_t)KE_ILLEGAL_THID;   /* iWakeupThread from a handler may name the thread it interrupted: that thread is running, so the wakeup is counted */
     if (g_t[t].state == TS_DORMANT) return (uint32_t)KE_DORMANT;
     if ((g_t[t].state & TS_WAIT) && g_t[t].wtype == TSW_SLEEP) thr_release(t, 0);
     else g_t[t].wakeups++;
