@@ -51,7 +51,7 @@ PS1 games: no game code in the program, no BIOS file to supply.
 | R4 | **Done.** VU0 and VU1 (micro mode, VU0 macro mode through COP2), VIF0 and VIF1, GIF PATH1 and PATH2. 53 of 55 ps2autotests programs pass; the two others differ in the last bit of a few results. |
 | R5 | **Done.** IOP, SIF, IRX loader, ROM-module HLE and CDVD. The first commercial PS2 test disc boots from its own SYSTEM.CNF, reboots the IOP with its IOPRP image, loads its own IRX modules and reaches its boot screen. Next blocker: the EE reads above 32 MB after that screen. |
 | R6 | SIO2 pads, memory cards and SPU2 sound. |
-| R7 | GS completeness: the test disc in game (slow). **In progress:** GIF tag and DMA start fixes; the game draws, but only a fade to black, because its streaming module on the IOP stops answering after the first loads. |
+| R7 | GS completeness: the test disc in game (slow). **In progress:** GIF tag and DMA start fixes; memory card ports fixed (MCMAN's probe passes); exact EE loop skipping and GS/EE fast paths, about 3x faster. The IOP answers every call; the game loads its level but draws only a fade to black, because VU1 runs only two short programs and never sends geometry (XGKICK). |
 | R8 | IPU (video decoding) and streaming. **IPU done:** MPEG-1/2 decoding checked against a reference decoder; not yet used by a game. |
 | R9+ | EE and VU1 JIT; a Direct3D 11 GS renderer. |
 
