@@ -18,8 +18,8 @@ PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
 boot, but games are not playable yet: the first test disc shows its boot
-screen, loads its first level and reports it loaded, then shows only a black
-screen with no sound.
+screen, plays its 3D intro with sound and reaches its title screen, but
+does not react to Start yet.
 
 | Round | Part | Status |
 |---|---|---|
@@ -29,19 +29,18 @@ screen with no sound.
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
-| R7 | GS completeness: the test disc in game | in progress: GIF and DMA fixes, memory card probe fixed, about 3x faster (36 fps); the game draws only a black fade so far |
+| R7 | GS completeness: the test disc in game | in progress: the test disc plays its 3D intro with sound and reaches its title screen; about 3x faster (36 fps) |
 | R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
 
 ### Current roadblocks
 
-- **Black screen after the boot screen.** The test disc loads its first level
-  and runs its frame loop, but its 3D drawing never starts: the vector unit
-  that builds the geometry (VU1) runs only two short programs and never hands
-  anything to the graphics chip, so only a fade to black is drawn. The next
-  round looks for why (the game side or the VU1/VIF emulation).
-- **No sound.** The sound chip works in isolated tests, but the game never
-  asks for the level's sound bank, so nothing plays yet.
+- **Start does nothing at the title screen.** The game polls the controller
+  only once, in its simplest mode, and then ignores the buttons. The next
+  round looks at the controller handshake and how pad state reaches the game.
+- **Not checked in detail yet.** The intro and title are drawn in 3D with
+  sound, but the picture has not been compared with a real console; some
+  textures and edges may be wrong.
 - **Speed.** The test disc runs at about 36 frames per second in a window
   (real speed is 60), up from 11 after R7's speed work. Full speed is planned
   with the translator (R9+).
