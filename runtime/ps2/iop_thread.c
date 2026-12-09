@@ -250,9 +250,11 @@ static uint32_t h_ResumeThread(void) {
     else g_t[t].state = TS_WAIT;
     return 0;
 }
+static uint64_t g_next_due;   /* see hle_tick */
 static uint32_t h_DelayThread(void) {
     if (!g_cur) return (uint32_t)KE_CAN_NOT_WAIT;
     g_t[g_cur].wake_at = g_iop.cycles + (uint64_t)((double)ARG(0) * USEC_TICKS);
+    g_next_due = 0;
     return (uint32_t)thr_wait_cur(TSW_DELAY, 0);
 }
 static uint32_t h_GetSystemTime(void) { uint32_t o = ARG(0); WR32(o, (uint32_t)g_iop.cycles); WR32(o + 4, (uint32_t)(g_iop.cycles >> 32)); return 0; }
@@ -271,7 +273,7 @@ static Alarm g_al[32];
 static uint32_t h_SetAlarm(void) {
     uint32_t c = ARG(0);
     for (int i = 0; i < 32; i++) if (!g_al[i].on) {
-        g_al[i].on = 1; g_al[i].when = g_iop.cycles + RD32(c); g_al[i].fn = ARG(1); g_al[i].arg = ARG(2);
+        g_next_due = 0; g_al[i].on = 1; g_al[i].when = g_iop.cycles + RD32(c); g_al[i].fn = ARG(1); g_al[i].arg = ARG(2);
         return 0;
     }
     return (uint32_t)KE_NO_MEMORY;
@@ -523,7 +525,7 @@ void thr_register_libs(void) {
     hle_lib("thevent", 0x101, g_thevent);
     hle_lib("thmsgbx", 0x101, g_thmbx);
     hle_lib("thfpool", 0x101, g_thfpl);
-    memset(g_sem, 0, sizeof g_sem); memset(g_evf, 0, sizeof g_evf); memset(g_mbx, 0, sizeof g_mbx); memset(g_fpl, 0, sizeof g_fpl); memset(g_al, 0, sizeof g_al);
+    memset(g_sem, 0, sizeof g_sem); memset(g_evf, 0, sizeof g_evf); memset(g_mbx, 0, sizeof g_mbx); memset(g_fpl, 0, sizeof g_fpl); memset(g_al, 0, sizeof g_al); g_next_due = 0;
 }
 
 void thr_set_gp(int tid, uint32_t gp) { if (VALID(tid)) g_t[tid].gp = gp; }
@@ -552,7 +554,17 @@ void thr_delete(int tid) { if (VALID(tid)) { sys_free(g_t[tid].stack); g_t[tid].
 void thr_post(void) { if (g_want && !iop_in_nested()) thr_resched(); }
 int hle_runnable(void) { return g_cur != 0 || pick() != 0; }
 
+/* the earliest cycle at which a delayed thread or an alarm is due (0: not known). Anything that starts a delay or an alarm
+ * clears it; the tick only scans when the clock has reached it, so a tick before then does exactly what the scan would
+ * have done: nothing. */
+static uint64_t earliest_due(void) {
+    uint64_t n = ~0ull;
+    for (int i = 1; i < MAXT; i++) if (g_t[i].used && (g_t[i].state & TS_WAIT) && g_t[i].wtype == TSW_DELAY && g_t[i].wake_at < n) n = g_t[i].wake_at;
+    for (int i = 0; i < 32; i++) if (g_al[i].on && g_al[i].when < n) n = g_al[i].when;
+    return n;
+}
 void hle_tick(void) {
+    if (!g_want && g_next_due && g_iop.cycles < g_next_due) return;
     for (int i = 1; i < MAXT; i++)
         if (g_t[i].used && (g_t[i].state & TS_WAIT) && g_t[i].wtype == TSW_DELAY && g_t[i].wake_at <= g_iop.cycles) thr_release(i, 0);
     for (int i = 0; i < 32; i++)
@@ -562,4 +574,5 @@ void hle_tick(void) {
             g_want = 1;
         }
     if (g_want) thr_resched();
+    g_next_due = earliest_due();
 }
