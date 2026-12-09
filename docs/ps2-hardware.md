@@ -59,6 +59,7 @@ not included in this repository).
 | CPCOND (D_PCR bits 0-9 against D_STAT bits 0-9) for BC0F/BC0T | implemented | matches the recorded behaviour |
 | Normal and interleave transfers, channels 8 (SPR_FROM) and 9 (SPR_TO) | implemented | real data movement, SADR wraps in 16 KB; interleave skips on the memory side, MADR advances by transfer+skip per block |
 | Source chain: refe, cnt, next, ref, refs, call, ret, end; ASP stack; TTE; TIE with the tag IRQ bit; CHCR tag field | implemented | refs does not stall; TTE sends nothing to the GIF (the test disc's lists carry VIFcodes in the tag's data half and expect the GIF stream to be the data only) and sends the two VIFcodes of the data half to VIF0/VIF1 (the tag is read again later when the VIF's queue is full); TADR is not advanced by end; starting channel 0, 1 or 2 moves up to 128 quadwords at once (code that starts a VU microcode upload and calls VCALLMS a few cycles later relies on the upload having landed) |
+| Source chain to the scratchpad (channel 9) with TTE | implemented | the 128-bit tag is written into the scratchpad ahead of its data (found from the test disc, not from a hardware test: it builds its gather lists for the scratchpad unpacker this way, and without the tag its layout is shifted by a quadword per packet, which made the unpacker read a garbage count and loop for billions of iterations) |
 | Destination chain (channel 8: cnt, cnts, end) | implemented | the tag comes from the scratchpad stream |
 | GIF (channel 2) | partial | quadwords go to gif_path3_write while gif_path3_ready; GIF-side timing is the GIF's |
 | VIF0, VIF1 (including VIF1 to memory, DIR 0) | implemented | R4: one quadword at a time to `vif_dma_write`, which returns 0 when the VIF's queue (4 quadwords VIF0, 8 VIF1) is full; the channel retries |
@@ -86,7 +87,7 @@ not included in this repository).
 | DIV, SQRT | implemented | round to nearest, as measured |
 | RSQRT | partial | the root rounded to nearest, the division truncated; 65 of 66 recorded rows match |
 | ABS, NEG, MOV, MAX, MIN, CVT.W.S, CVT.S.W, C.F/EQ/LT/LE | implemented | MIN/MAX order as integers (-0 < +0) |
-| FCR0, FCR31 (flags, sticky flags, writable bits, FCC) | implemented | the compare result reaches FCR31 three instructions later |
+| FCR0, FCR31 (flags, sticky flags, writable bits, FCC) | implemented | the compare result reaches FCR31 three instructions later, for CFC1 and for a non-likely BC1F/BC1T whose delay slot is another branch (the ps2autotests chain); any other BC1 right behind the compare sees the new result at once. The first reading of this (every BC1 sees the old value) made the test disc's float-to-text routine (`c.lt.s` then `bc1f`) take the negative path for every positive number, so each printed number came out as garbage |
 | Flag bits I, D, O, U | implemented | division and square-root underflow set no flag, as measured |
 
 ## Memory

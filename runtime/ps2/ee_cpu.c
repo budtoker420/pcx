@@ -415,6 +415,12 @@ static void cop1(uint32_t op) {
     case 6: ee_fcr_write(fs, (uint32_t)R(rt)); break;
     case 8: {   /* BC1F, BC1T, BC1FL, BC1TL */
         int c = (e->fcr31 >> 23) & 1;
+        /* a compare is not yet visible to a non-likely BC1x whose delay slot is itself a branch (hardware quirk the
+         * ps2autotests show); every other BC1x right behind a compare sees the fresh result, as compilers rely on */
+        if (e->fcc_wait && !(rt & 2)) {
+            uint32_t ds = ee_fetch(g_ipc + 4), o = ds >> 26;
+            if (!(o == 1 || (o >= 2 && o <= 7) || (o >= 20 && o <= 23) || (o == 17 && ((ds >> 21) & 31) == 8) || (o == 0 && ((ds & 63) == 8 || (ds & 63) == 9)))) c = e->fcc_val;
+        }
         int cond = (rt & 1) ? c : !c;
         uint32_t tgt = g_ipc + 4 + ((uint32_t)(int32_t)(int16_t)op << 2);
         if (cond) { e->npc = tgt; e->branch_next = 1; }

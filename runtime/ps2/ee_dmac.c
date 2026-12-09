@@ -239,6 +239,7 @@ static int chain_tag(int ch, DCh *c) {
     uint32_t qwc = (uint32_t)(t[0] & 0xFFFF), id = (uint32_t)((t[0] >> 28) & 7), irq = (uint32_t)((t[0] >> 31) & 1);
     uint32_t addr = (uint32_t)(t[0] >> 32) & 0xFFFFFFF0u;
     if (!dest && (c->chcr & CHCR_TTE) && ch <= 1 && !vif_dma_tag(ch, t[1])) return 1;   /* the VIF is full: read the tag again later */
+    if (!dest && (c->chcr & CHCR_TTE) && ch == 9) { memcpy(g_ee_spr + (c->sadr & 0x3FF0), t, 16); c->sadr = (c->sadr + 16) & 0x3FFF; }   /* SPR_TO: the tag itself goes into the scratchpad ahead of its data */
     if (!dest && (c->chcr & CHCR_TTE) && ch == 6) { uint32_t q[4] = { (uint32_t)t[1], (uint32_t)(t[1] >> 32), 0, 0 }; if (!sif_ee_fifo_push(1, q)) return 1; }   /* SIF1: the tag's upper half is the IOP's tag */
     c->chcr = (c->chcr & 0xFFFFu) | (uint32_t)(t[0] & 0xFFFF0000u);
     c->qwc = qwc;

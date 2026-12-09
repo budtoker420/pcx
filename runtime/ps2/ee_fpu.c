@@ -147,8 +147,9 @@ static uint32_t cvt_s(int32_t v) {
     return pack(s, m, 0);
 }
 
-/* the compare result reaches the condition bit a few instructions later (a bc1t right behind a
- * c.eq.s still sees the old value; the third instruction after it sees the new one) */
+/* the compare result reaches FCR31's condition bit a few instructions later (cfc1 and a bc1t whose delay slot
+ * is a branch still see the old value; the third instruction after the compare sees the new one). A plain
+ * bc1t/bc1f right behind the compare sees the new value at once (see cop1() in ee_cpu.c) */
 static void set_c(int c) { g_ee.fcc_val = c; g_ee.fcc_wait = 3; }
 
 void ee_fpu_s(uint32_t op) {
