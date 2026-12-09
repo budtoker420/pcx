@@ -172,9 +172,9 @@ static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
     if (t->lcm) lod = t->k / 16.0;
     else if (q == 1.0) lod = t->k / 16.0;   /* log2(1) is 0, so this is exactly what the line below gives (every ST-less and most sprite fragments) */
     else lod = (q != 0.0 ? -log2(fabs(q)) * (double)(1 << t->l) : 0.0) + t->k / 16.0;
-    if (lod < 0.0) { sample_level(t, 0, u, v, t->mmag, o); return; }
+    if (!(lod >= 0.0)) { sample_level(t, 0, u, v, t->mmag, o); return; }   /* negative or NaN (a Q of NaN made (int)lod negative and indexed outside the mip tables) */
     if (mmin < 2) { sample_level(t, 0, u, v, mmin == 1, o); return; }
-    lvl = (int)lod;
+    lvl = lod >= 7.0 ? 7 : (int)lod;
     if (lvl >= t->mxl) { sample_level(t, t->mxl, u, v, mmin >= 4, o); return; }
     if (mmin == 2 || mmin == 4) { sample_level(t, lvl, u, v, mmin == 4, o); return; }
     {
