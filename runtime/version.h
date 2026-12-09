@@ -7,7 +7,7 @@
 
 #define PCX_VERSION_MAJOR 0
 #define PCX_VERSION_MINOR 7
-#define PCX_VERSION_PATCH 1
+#define PCX_VERSION_PATCH 2
 
 #define PCX_STR2(x) #x
 #define PCX_STR(x) PCX_STR2(x)
