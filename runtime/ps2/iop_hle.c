@@ -34,7 +34,7 @@
 #define strncasecmp _strnicmp
 #endif
 
-#define KERNEL_END 0x30000u
+#define KERNEL_END 0x1C000u
 #define MAX_TRAPS 4096
 
 typedef struct Trap { HleFn fn; const char *lib; int id; } Trap;
@@ -44,18 +44,19 @@ static uint32_t g_kptr;
 static uint32_t g_noop_stub;
 static int g_boots;                 /* how many times the IOP has booted (a reboot keeps the EE's half of the SIF) */
 
-uint32_t sys_kzalloc(uint32_t size) {
-    size = (size + 15) & ~15u;
-    if (g_kptr + size > KERNEL_END) { LOG("iop: kernel area full"); return 0; }
+static uint32_t kz(uint32_t size, uint32_t mask) {   /* a zeroed piece of the kernel area, rounded up to a multiple of mask + 1 */
+    size = (size + mask) & ~mask;
+    if (g_kptr + size > KERNEL_END) { LOG("iop: kernel area full (kptr %X, asked %X, traps %d)", g_kptr, size, g_ntraps); return 0; }
     uint32_t a = g_kptr; g_kptr += size;
     memset(iop_ram() + a, 0, size);
     return a;
 }
+uint32_t sys_kzalloc(uint32_t size) { return kz(size, 15); }
 
 /* ---- traps */
 uint32_t hle_new_trap(HleFn fn) {
     if (g_ntraps >= MAX_TRAPS) return 0;
-    uint32_t a = sys_kzalloc(16);
+    uint32_t a = kz(4, 3);   /* one word: a stub is only the BREAK */
     g_traps[g_ntraps].fn = fn; g_traps[g_ntraps].lib = NULL; g_traps[g_ntraps].id = 0;
     WR32(a, ((IOP_BREAK_HLE + (uint32_t)g_ntraps) << 6) | 0x0D);
     g_ntraps++;

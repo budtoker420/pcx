@@ -324,12 +324,13 @@ void sif_init_sifcmd(void) {
 
 /* ---- RPC servers written in C: the server function is a trap stub registered through the SIFCMD library */
 typedef struct Server { uint32_t sid, res; } Server;
+static uint32_t h_cdv_null(void);
 static void rpc_register_server(uint32_t sid, HleFn fn, Server *s) {
-    uint32_t qd = sys_kzalloc(0x20), sd = sys_kzalloc(0x48), buf = sys_kzalloc(0x2000), cbuf = sys_kzalloc(0x100);
+    uint32_t qd = sys_kzalloc(0x20), sd = sys_kzalloc(0x48), buf = sys_kzalloc(fn == h_cdv_null ? 0x400 : 0x2000), cbuf = sys_kzalloc(0x100);
     s->sid = sid; s->res = sys_kzalloc(0x40);
     uint32_t f = hle_new_trap(fn);
     if (!lib_fn("sifcmd", 17)) { LOG("iop: no SIFCMD library: the RPC server %08X is not started", sid); return; }
-    int tid = thr_create(lib_fn("sifcmd", 22), 0x30, 0x4000, 0, "rpc");
+    int tid = thr_create(lib_fn("sifcmd", 22), 0x30, 0x1000, 0, "rpc");
     uint32_t a1[2] = { qd, (uint32_t)(tid > 0 ? tid : 0) };
     iop_call_guest_n(lib_fn("sifcmd", 19), 2, a1);
     uint32_t a2[7] = { sd, sid, f, buf, 0, cbuf, qd };

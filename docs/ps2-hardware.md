@@ -237,6 +237,22 @@ frame loop and prints that the level loaded, but VU1 only ever runs two short pr
 a fade over black. The disc's sound bank for that level is never requested and no sound is
 played.
 
+R7 part E (EE): the three stalls on the test disc, in the order they were found. (1) The garbled
+number ("188.69" printed as "-00)).00") was the FPU compare model: the float-to-text routine does
+`c.lt.s` then `bc1f` back to back, and a BC1 right behind a compare saw the old condition bit, so every
+positive number took the negative path. A plain BC1 now sees the new result at once; only one whose
+delay slot is a branch (the ps2autotests chain) still sees the old one. (2) With numbers right, the
+game's scratchpad gather (DMA channel 9, chain mode with TTE) read a garbage count and looped for
+billions of iterations: the tag has to be stored in the scratchpad ahead of its data, as the disc's
+unpacker expects. With both fixed the EE builds geometry, VU1 draws it and the intro and title scenes
+render with sound. (3) After the first scene the streaming module asks for 0xCAC00 bytes with
+AllocSysMemory, which needs the IOP's memory to be no more crowded than on a console. The HLE kernel
+area was 192 KB (16 bytes per stub, 8 KB per RPC server buffer, 16 KB per server thread stack, all out
+of the same 2 MB); the request failed, the module used address 0 as its buffer and overwrote the stubs
+and tables at the bottom of IOP RAM, so every later library call crashed its thread. The kernel area is
+now 112 KB (4 bytes per stub, 1 KB buffers for the nine CDVD stand-in servers, 4 KB server stacks) and
+the request succeeds with 26 KB to spare.
+
 ## IOP (R5: runtime/ps2/iop*.c)
 
 The IOP is a MIPS R3000A at 36.864 MHz (one eighth of the EE clock) with 2 MB
