@@ -62,6 +62,23 @@ static const uint32_t exc_vector[4] = {
 #define KPAD_ENABLE_CLEAR (KSTUB_B + 0x5B * 4 + 0x894)
 #define FN_SET_PAD_ENABLE   0x100u
 #define FN_CLEAR_PAD_ENABLE 0x101u
+/* The device table (DCB) that 150h/154h point to, one 50h-byte entry per
+ * device: name, flags, sector size, description, then 16 function pointers
+ * (init, open, inout, close, ioctl, read, write, erase, undelete, firstfile,
+ * nextfile, format, cd, rename, remove, testdevice). Some games look a
+ * device up there and replace one of its functions (a memory card library
+ * hooks "bu"'s firstfile), so firstfile calls through the table. The
+ * pointers go to two stub addresses: firstfile, and one that does nothing. */
+#define KRAM_DCB        0x0000B000u   /* 3 x 50h */
+#define KRAM_DCB_FCB    0x0000B100u   /* the file control block passed to a device's firstfile */
+#define KRAM_DCB_TEXT   0x0000B180u   /* names and descriptions */
+#define KDEV_NOP        0x0000B200u
+#define KDEV_FIRSTFILE  0x0000B208u
+#define FN_DEV_NOP       0x102u
+#define FN_DEV_FIRSTFILE 0x103u
+#define NDEV 3
+#define DEV_BU 2
+static int stub_decode(uint32_t addr, uint32_t *vec, uint32_t *fn);
 #define KRAM_EXIT_DEFAULT 0x00000E00u /* ResetEntryInt's exit structure (30h bytes) */
 #define KRAM_VERSION      0x00000E40u /* GetSystemInfo(2)'s version string */
 
@@ -777,6 +794,21 @@ static uint32_t dir_entry_out;
 static int dir_slot;
 static uint32_t card_find_mode;          /* C(1Ah): 1 = firstfile2/nextfile find deleted files */
 
+static uint32_t dir_next(void);
+static void card_events_raise(uint32_t spec);
+/* firstfile on a memory card: the BIOS reads the card's directory, and its
+ * card driver delivers the "done" card event as it does ("timeout" with no card) (a memory card
+ * library waits for it after a firstfile); dev_path is the full path */
+static char dev_path[128];
+static uint32_t dev_firstfile(uint32_t direntry) {
+    if ((dir_slot = mc_select(dev_path)) < 0) { dir_slot = 0; card_events_raise(0x0100); return 0; }   /* no card: timeout */
+    strncpy(dir_pattern, strip_dev(dev_path), sizeof dir_pattern - 1);
+    if (!dir_pattern[0]) strcpy(dir_pattern, "*");
+    dir_iter_blk = 0; dir_entry_out = direntry;
+    uint32_t r = dir_next();
+    card_events_raise(0x0004);
+    return r;
+}
 static uint32_t dir_next(void) {
     mc_slot = dir_slot;
     for (; dir_iter_blk < 15; dir_iter_blk++) {
@@ -916,49 +948,65 @@ static void load_exec(CPU *c, const char *path, uint32_t sbase, uint32_t soff) {
 /* ------------------------------------------------------------- heap */
 static uint32_t heap_base, heap_size;
 
-/* BIOS malloc/free over the InitHeap area: first-fit over a block list kept
- * on the host side (the guest only sees the returned addresses). */
-#define MAX_BLOCKS 4096
-static struct { uint32_t addr, size; int used; } blk[MAX_BLOCKS];
-static int nblk, heap_ready;
+/* BIOS malloc/free over the InitHeap area, kept in guest RAM in the BIOS's
+ * own layout, because some games walk the heap themselves (a learning title
+ * sums its free memory that way): each block starts with a header word, the
+ * block's size in bytes (a multiple of 4, header not counted) with bit 0 set
+ * while the block is free; FFFFFFFEh ends the heap. malloc is first-fit and
+ * joins free neighbours as it scans; free only sets bit 0 again. */
+#define HEAP_END 0xFFFFFFFEu
+static int heap_ready;
+static uint32_t heap_start(void) { return (heap_base + 3) & ~3u; }
+static uint32_t heap_end(void) { return (heap_base + heap_size) & ~3u; }
+
+static void heap_init(void) {
+    uint32_t a = heap_start(), e = heap_end();
+    heap_ready = 0;
+    if (!heap_size || e < a + 12) return;
+    mem_w32(a, (e - a - 8) | 1);
+    mem_w32(e - 4, HEAP_END);
+    heap_ready = 1;
+}
 
 static uint32_t heap_alloc(uint32_t n) {
-    n = (n + 7) & ~7u;
-    if (!n) n = 8;
-    if (!heap_ready) {
-        if (!heap_size) return 0;
-        blk[0].addr = (heap_base + 7) & ~7u; blk[0].size = heap_size & ~7u; blk[0].used = 0;
-        nblk = 1; heap_ready = 1;
-    }
-    for (int i = 0; i < nblk; i++) {
-        if (blk[i].used || blk[i].size < n) continue;
-        if (blk[i].size > n && nblk < MAX_BLOCKS) {      /* split */
-            memmove(&blk[i + 2], &blk[i + 1], sizeof blk[0] * (nblk - i - 1));
-            blk[i + 1].addr = blk[i].addr + n; blk[i + 1].size = blk[i].size - n; blk[i + 1].used = 0;
-            blk[i].size = n; nblk++;
+    n = (n + 3) & ~3u;
+    if (!n) n = 4;
+    if (!heap_ready) heap_init();
+    if (!heap_ready) return 0;
+    uint32_t end = heap_end();
+    for (uint32_t p = heap_start(); p + 4 <= end;) {
+        uint32_t h = mem_r32(p);
+        if (h == HEAP_END) break;
+        uint32_t s = h & ~3u;
+        if (p + 4 + s > end) break;                            /* overwritten by the program */
+        if (h & 1) {
+            for (;;) {                                         /* join the free blocks that follow */
+                uint32_t q = p + 4 + s, hq = q + 4 <= end ? mem_r32(q) : HEAP_END;
+                if (hq == HEAP_END || !(hq & 1) || q + 4 + (hq & ~3u) > end) break;
+                s += 4 + (hq & ~3u);
+            }
+            if (s >= n) {
+                if (s - n >= 8) { mem_w32(p + 4 + n, (s - n - 4) | 1); mem_w32(p, n); }
+                else mem_w32(p, s);
+                return p + 4;
+            }
+            mem_w32(p, s | 1);
         }
-        blk[i].used = 1;
-        return blk[i].addr;
+        p += 4 + s;
     }
     return 0;
 }
 
-static void heap_free(uint32_t a) {
-    for (int i = 0; i < nblk; i++) {
-        if (blk[i].addr != a || !blk[i].used) continue;
-        blk[i].used = 0;
-        if (i + 1 < nblk && !blk[i + 1].used) {            /* merge with next */
-            blk[i].size += blk[i + 1].size;
-            memmove(&blk[i + 1], &blk[i + 2], sizeof blk[0] * (nblk - i - 2)); nblk--;
-        }
-        if (i > 0 && !blk[i - 1].used) {                    /* and previous */
-            blk[i - 1].size += blk[i].size;
-            memmove(&blk[i], &blk[i + 1], sizeof blk[0] * (nblk - i - 1)); nblk--;
-        }
-        return;
-    }
+/* the size of a block malloc handed out, 0 if a is not one */
+static uint32_t heap_block_size(uint32_t a) {
+    if (!heap_ready || a < heap_start() + 4 || a > heap_end()) return 0;
+    uint32_t h = mem_r32(a - 4);
+    return (h == HEAP_END || (h & 1)) ? 0 : h & ~3u;
 }
 
+static void heap_free(uint32_t a) {
+    if (heap_block_size(a)) mem_w32(a - 4, mem_r32(a - 4) | 1);
+}
 /* ------------------------------------------------------------ dispatch */
 #define A0 c->r[4]
 #define A1 c->r[5]
@@ -1320,8 +1368,7 @@ static int bios_libc(CPU *c, uint32_t fn) {
         for (uint32_t i = 0; p && i < a * b; i++) mem_w8(p + i, 0);
         RET(p); return 1; }
     case 0x38: {                                                /* realloc */
-        uint32_t p = heap_alloc(b), old = 0;
-        for (int i = 0; i < nblk; i++) if (blk[i].addr == a) old = blk[i].size;
+        uint32_t old = heap_block_size(a), p = heap_alloc(b);
         for (uint32_t i = 0; p && a && i < old && i < b; i++) mem_w8(p + i, (uint8_t)mem_r8(a + i));
         if (a) heap_free(a);
         RET(p); return 1; }
@@ -1542,7 +1589,7 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x00: case 0x01: case 0x07: case 0x09: case 0x0C: case 0x12: case 0x13: case 0x1C:
             RET(0); return 1;          /* kernel setup calls: the replacement BIOS is already set up */
         case 0x0D: if (a <= 10) irq_autoack[a] = b != 0; RET(0); return 1;   /* SetIrqAutoAck(irq, flag) */
-        case 0x08: heap_base = a; heap_size = b; heap_ready = 0; RET(0); return 1;   /* SysInitMemory */
+        case 0x08: heap_base = a; heap_size = b; heap_init(); RET(0); return 1;   /* SysInitMemory */
         case 0x04: {                                                 /* get_free_EvCB_slot */
             int i = 0; while (i < NEVENTS && ev[i].status != EvStFREE) i++;
             RET(i < NEVENTS ? (uint32_t)i : 0xFFFFFFFFu); return 1;
@@ -1583,7 +1630,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
             LOGN(2, "longjmp(%08X, %u) -> ra %08X sp %08X", buf, val, c->r[31], c->r[29]);
             RET(val); return 1;
         }
-        case 0x39: heap_base = A0; heap_size = A1; heap_ready = 0; RET(0); return 1;
+        case 0x39: heap_base = A0; heap_size = A1; heap_init(); RET(0); return 1;
         case 0x44: overlay_flush(); RET(0); return 1;        /* FlushCache */
         case 0x49: gpu_gp1(0x04000000); gpu_gp0(A0); RET(0); return 1; /* GPU_cw */
         case 0x41: read_guest_str(A0, path, sizeof path); RET(exe_load(path, A1, 0) ? mem_r32(A1) : 0); return 1;  /* LoadTest */
@@ -1629,14 +1676,30 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
             if (A0 == 1) { for (uint32_t i = 0; i < A2; i++) tty_putc((int)mem_r8(A1 + i)); RET(A2); return 1; }
             RET(file_rw(c, (int)A0, A1, (int)A2, 1)); return 1;
         case 0x36: if (file_handle((int)A0)) { fh[A0].used = 0; RET(A0); } else RET(-1); return 1;   /* close */
-        case 0x42:
+        case 0x42: {                                             /* firstfile(path, direntry) */
             read_guest_str(A0, path, sizeof path);
-            if ((dir_slot = mc_select(path)) < 0) { dir_slot = 0; RET(0); return 1; }
-            strncpy(dir_pattern, strip_dev(path), sizeof dir_pattern - 1);
-            if (!dir_pattern[0]) strcpy(dir_pattern, "*");
-            dir_iter_blk = 0; dir_entry_out = A1;
-            RET(dir_next());
-            return 1;
+            /* a memory card path goes to the "bu" device whether or not a
+             * card is in that slot, as on the console (a game's hook on the
+             * device must run every time: it puts the original back), and so\r
+             * does a multitap slot (bu01: to bu03:), which has no card here */
+            if (strncmp(path, "bu", 2)) { dir_slot = 0; RET(0); return 1; }
+            strncpy(dev_path, path, sizeof dev_path - 1);
+            uint32_t f = mem_r32(KRAM_DCB + DEV_BU * 0x50 + 0x34), v, n;
+            if (stub_decode(f, &v, &n) && n == FN_DEV_FIRSTFILE) { RET(dev_firstfile(A1)); return 1; }
+            /* the game replaced the device's firstfile: call it as the BIOS
+             * does, with a file control block, the path and the entry */
+            static int logged;
+            if (!logged++) LOG("firstfile: calling the game's memory card firstfile at %08X", f);
+            uint32_t save[32]; memcpy(save, c->r, sizeof save);
+            for (int i = 0; i < 0x2C; i += 4) mem_w32(KRAM_DCB_FCB + i, 0);
+            c->r[4] = KSEG0(KRAM_DCB_FCB); c->r[5] = save[4]; c->r[6] = save[5];
+            cpu_call(c, f);
+            uint32_t r = c->r[2];
+            memcpy(c->r, save, sizeof save);
+            RET(r); return 1;
+        }
+        case FN_DEV_FIRSTFILE: RET(dev_firstfile(A2)); return 1;   /* a device's firstfile(fcb, path, direntry) */
+        case FN_DEV_NOP: RET(0); return 1;
         case 0x43: dir_entry_out = A0; RET(dir_next()); return 1;
         case 0x45: read_guest_str(A0, path, sizeof path); RET(file_erase(path)); return 1;      /* erase */
         case 0x46: read_guest_str(A0, path, sizeof path); RET(file_undelete(path)); return 1;   /* undelete */
@@ -1712,6 +1775,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
 static int stub_decode(uint32_t addr, uint32_t *vec, uint32_t *fn) {
     uint32_t p = addr & 0x1FFFFFFFu;
     if (p == KRAM_EXC_COPY) { *vec = 0xC0; *fn = 0x06; return 1; }
+    if (p == KDEV_NOP || p == KDEV_FIRSTFILE) { *vec = 0xB0; *fn = p == KDEV_NOP ? FN_DEV_NOP : FN_DEV_FIRSTFILE; return 1; }
     if (p == KPAD_ENABLE_SET || p == KPAD_ENABLE_CLEAR) {
         *vec = 0xB0; *fn = p == KPAD_ENABLE_SET ? FN_SET_PAD_ENABLE : FN_CLEAR_PAD_ENABLE; return 1;
     }
@@ -1797,6 +1861,22 @@ void bios_init(void) {
     mem_w32(0x108, KSEG0(KRAM_PCB)); mem_w32(0x10C, 4);
     mem_w32(0x110, KSEG0(KRAM_TCB)); mem_w32(0x114, NTHREADS * 0xC0);
     mem_w32(0x120, KSEG0(KRAM_EVCB)); mem_w32(0x124, NEVENTS * 0x1C);
+    {   /* device table: tty, cdrom, bu (as AddDummyTtyDevice, AddCdromDevice, AddMemCardDevice) */
+        static const struct { const char *name, *desc; uint32_t flags, ssize; } dv[NDEV] = {
+            { "tty", "CONSOLE", 0x01, 1 }, { "cdrom", "CD-ROM", 0x14, 0x800 }, { "bu", "MEMORY CARD", 0x14, 0x80 } };
+        uint32_t s = KRAM_DCB_TEXT;
+        for (int d = 0; d < NDEV; d++) {
+            uint32_t e = KRAM_DCB + (uint32_t)d * 0x50, nm = s;
+            for (const char *p = dv[d].name; ; p++) { mem_w8(s++, (uint8_t)*p); if (!*p) break; }
+            uint32_t ds = s;
+            for (const char *p = dv[d].desc; ; p++) { mem_w8(s++, (uint8_t)*p); if (!*p) break; }
+            mem_w32(e, KSEG0(nm)); mem_w32(e + 4, dv[d].flags); mem_w32(e + 8, dv[d].ssize); mem_w32(e + 12, KSEG0(ds));
+            for (int k = 0; k < 16; k++) mem_w32(e + 0x10 + k * 4, KSEG0(k == 9 ? KDEV_FIRSTFILE : KDEV_NOP));
+        }
+        mem_w32(KDEV_NOP, 0x03E00008u); mem_w32(KDEV_NOP + 4, 0);          /* jr ra; nop (never run) */
+        mem_w32(KDEV_FIRSTFILE, 0x03E00008u); mem_w32(KDEV_FIRSTFILE + 4, 0);
+        mem_w32(0x150, KSEG0(KRAM_DCB)); mem_w32(0x154, NDEV * 0x50);
+    }
     for (int i = 0; i < NEVENTS; i++) ev_store(i);
     th[0].used = 1;
     for (int i = 0; i < NTHREADS; i++) tcb_store(i);
