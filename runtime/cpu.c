@@ -71,6 +71,13 @@ static void sched_recalc(void) {
     for (int i = 0; i < EV_COUNT; i++) if (ev_when[i] < m) m = ev_when[i];
     g_cpu.evt = g_bp_pc ? 0 : m;   /* the interpreter checks the breakpoint where it checks events */
 }
+/* the cycle of the next scheduled event, even with a breakpoint armed (the
+ * BIOS waits skip ahead to it: evt is 0 then) */
+uint64_t sched_next(void) {
+    uint64_t m = UINT64_MAX;
+    for (int i = 0; i < EV_COUNT; i++) if (ev_when[i] < m) m = ev_when[i];
+    return m;
+}
 void sched_init(void) {
     for (int i = 0; i < EV_COUNT; i++) ev_when[i] = UINT64_MAX;
     sched_recalc();

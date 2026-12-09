@@ -137,7 +137,7 @@ static int wait_event(CPU *c, int i) {
         if (first) { first = 0; LOG("WaitEvent(%d, class %08X spec %04X): blocking until delivered", i, e->cls, e->spec); }
         uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
         while (e->status == EvStACTIVE && c->cyc < limit) {
-            if (c->evt > c->cyc) c->cyc = c->evt;
+            if (sched_next() > c->cyc) c->cyc = sched_next();
             run_events(c);
         }
         if (e->status != EvStALREADY) {
@@ -1157,7 +1157,7 @@ static void cd_irq(CPU *c) {
 static int cd_wait(CPU *c, int until_idle) {
     uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
     while ((until_idle ? cd_state == CD_RUN : cd_result == 0) && c->cyc < limit) {
-        if (c->evt > c->cyc) c->cyc = c->evt;
+        if (sched_next() > c->cyc) c->cyc = sched_next();
         run_events(c);
         if (g_istat & (1u << IRQ_CDROM)) cd_irq(c);
     }
@@ -1739,7 +1739,7 @@ static int bios_hle(CPU *c, uint32_t vec, uint32_t fn) {
         case 0x5D: {                                             /* _card_wait(slot): until not busy */
             uint64_t limit = c->cyc + (uint64_t)CPU_HZ * 10;
             while (card_busy(A0 & 1) && c->cyc < limit) {
-                if (c->evt > c->cyc) c->cyc = c->evt;
+                if (sched_next() > c->cyc) c->cyc = sched_next();
                 run_events(c);
             }
             RET(card_st[A0 & 1]); return 1;

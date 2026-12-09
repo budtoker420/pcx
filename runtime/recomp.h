@@ -91,6 +91,7 @@ extern uint32_t g_cpi;
 #define ADD_CYC(c, n) ((c)->cyc += ((uint64_t)(n) * g_cpi) >> 8)
 #define CHECK_EVENTS(c) do { if ((c)->cyc >= (c)->evt) run_events(c); } while (0)
 void run_events(CPU *c);
+uint64_t sched_next(void);   /* cycle of the next scheduled event */
 
 static FORCEINLINE uint32_t mem_r32(uint32_t a) {
     uint32_t p = a & 0x1FFFFFFF, v;
