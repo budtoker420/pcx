@@ -1445,7 +1445,7 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
         }
         case 0x20:                                                   /* strpbrk */
             for (uint32_t p = a; mem_r8(p); p++) if (in_set(mem_r8(p), b)) { RET(p); return 1; }
-            RET(0); return 1;
+            RET(mem_r8(a) ? a : 0); return 1;                       /* no match: src unless empty (a BIOS bug, psx-spx) */
         case 0x21: case 0x22: {                                      /* strspn / strcspn */
             uint32_t k = 0;
             while (mem_r8(a + k) && (in_set(mem_r8(a + k), b) == (fn == 0x21))) k++;
@@ -1462,12 +1462,17 @@ static int bios_more(CPU *c, uint32_t vec, uint32_t fn) {
             RET(start); return 1;
         }
         case 0x24: {                                                 /* strstr */
+            /* as the BIOS does it (psx-spx): after a partial match fails, the
+             * search goes on from the current character, not from the start
+             * of the partial match plus 1, so it misses "aab" in "aaab" (a
+             * game's level reader relies on this) */
+            if (!mem_r8(b)) { RET(a); return 1; }
+            uint32_t k = 0;
             for (uint32_t p = a; mem_r8(p); p++) {
-                uint32_t k = 0;
-                while (mem_r8(b + k) && mem_r8(p + k) == mem_r8(b + k)) k++;
-                if (!mem_r8(b + k)) { RET(p); return 1; }
+                if (mem_r8(p) == mem_r8(b + k)) { if (!mem_r8(b + ++k)) { RET(p + 1 - k); return 1; } }
+                else k = 0;
             }
-            RET(mem_r8(b) ? 0 : a); return 1;
+            RET(0); return 1;
         }
         case 0x31: {                                                 /* qsort(base, n, size, cmp): insertion sort */
             uint32_t base = a, cnt = b, sz = n, cmp = A3;
