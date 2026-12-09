@@ -299,7 +299,7 @@ void host_present(void) {
 /* -------------------------------------------------------------- pacing */
 static LARGE_INTEGER qpf, next_frame;
 
-static int g_audio_ok, g_audio_peak, g_audio_drops;
+static int g_audio_ok, g_audio_peak, g_audio_drops, g_audio_stretched;   /* stretched: buffers played twice (below real speed) */
 static int g_real_frames;
 static LARGE_INTEGER g_title_t;
 
@@ -316,12 +316,12 @@ void host_frame_pace(void) {
         char ov[160];
         snprintf(t, sizeof t, "v" PCX_VERSION " - %s - %.0f Hz%s - audio: %s, peak %d%s", g_game_title, g_real_frames / secs,
                  (g_fast_forward || g_turbo) ? " [FAST-FORWARD]" : "",
-                 g_audio_ok ? "on" : "NO DEVICE", g_audio_peak, g_audio_drops ? " (drops)" : "");
+                 g_audio_ok ? "on" : "NO DEVICE", g_audio_peak, g_audio_drops ? " (drops)" : g_audio_stretched ? " (stretched)" : "");
         SetWindowTextA(g_hwnd, t);
         ov[0] = 0;
         if (g_core->stats) g_core->stats(ov, sizeof ov);
         LOG("status: %s | %s", t, ov);
-        g_real_frames = 0; g_audio_peak = 0; g_audio_drops = 0;
+        g_real_frames = 0; g_audio_peak = 0; g_audio_drops = 0; g_audio_stretched = 0;
         g_title_t = now;
     }
     QueryPerformanceCounter(&now);
@@ -452,6 +452,7 @@ void host_poll(PadState *p) {
 /* -------------------------------------------------------------- audio */
 #define AUD_BUFS 12
 #define AUD_FRAMES 1024
+#define AUD_XFADE 256
 static HWAVEOUT g_wo;
 static WAVEHDR g_hdr[AUD_BUFS];
 static int16_t g_abuf[AUD_BUFS][AUD_FRAMES * 2];
@@ -488,11 +489,34 @@ void host_audio_push(const int16_t *s, int frames) {
         memcpy(g_abuf[g_acur] + g_afill * 2, s, (size_t)n * 4);
         g_afill += n; s += n * 2; frames -= n;
         if (g_afill == AUD_FRAMES) {
-            if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_wo, h, sizeof *h);
-            h->dwFlags = 0;
-            waveOutPrepareHeader(g_wo, h, sizeof *h);
-            waveOutWrite(g_wo, h, sizeof *h);
-            g_acur = (g_acur + 1) % AUD_BUFS;
+            /* Running slower than real time, the device would play out its
+             * queue and fall silent between buffers: loud crackling. When
+             * fewer than three buffers are queued, play this one twice
+             * instead. Its tail is crossfaded into its own start so the
+             * repeat joins without a click, and the copy ends where the
+             * next buffer begins. The pitch stays; the tempo slows. */
+            int queued = 0;
+            for (int i = 0; i < AUD_BUFS; i++) if (!(g_hdr[i].dwFlags & WHDR_DONE)) queued++;
+            WAVEHDR *h2 = &g_hdr[(g_acur + 1) % AUD_BUFS];
+            int stretch = g_audio_ok && queued < 3 && (h2->dwFlags & WHDR_DONE);
+            if (stretch) {
+                int16_t *b = g_abuf[g_acur], *c = g_abuf[(g_acur + 1) % AUD_BUFS];
+                memcpy(c, b, sizeof g_abuf[0]);
+                for (int i = 0; i < AUD_XFADE; i++) {   /* b's tail fades into b's start */
+                    int j = AUD_FRAMES - AUD_XFADE + i;
+                    for (int ch = 0; ch < 2; ch++)
+                        b[j * 2 + ch] = (int16_t)((b[j * 2 + ch] * (AUD_XFADE - i) + c[i * 2 + ch] * i) / AUD_XFADE);
+                }
+                g_audio_stretched++;
+            }
+            for (int k = 0; k <= stretch; k++) {
+                h = &g_hdr[g_acur];
+                if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_wo, h, sizeof *h);
+                h->dwFlags = 0;
+                waveOutPrepareHeader(g_wo, h, sizeof *h);
+                waveOutWrite(g_wo, h, sizeof *h);
+                g_acur = (g_acur + 1) % AUD_BUFS;
+            }
             g_afill = 0;
         }
     }
