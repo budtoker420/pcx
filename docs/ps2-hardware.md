@@ -397,14 +397,18 @@ terminator byte (55h after reset, changed by 27h) that ends most answers.
 | 21h, 22h, 23h set page for erase, write, read | 9: page (4 bytes, low first), XOR of them, pad | at byte 7: 2Bh, terminator |
 | 26h specs | 13 | 2Bh, page size 0200h, block size 16 (both 16-bit, low first), page count 16384 (32-bit), XOR of those 8 bytes, terminator |
 | 27h / 28h set / get terminator | 5 | new / current terminator (27h: the answer ends with the terminator just set) |
-| 42h write | 134: size (1..128), data, XOR of the data | 2Bh, terminator, pads, terminator |
-| 43h read | 134: size | 2Bh, terminator, data, XOR of the data, terminator |
+| 42h write | size + 6: size (1..128), data, XOR of the data, 2 pads | 2Bh, terminator, pads, terminator (last byte) |
+| 43h read | size + 6: size | 2Bh, terminator, data (from byte 4), XOR of the data, terminator |
 | 81h end of read or write | 4 | 2Bh, terminator |
 | 82h erase | 4 | 2Bh, terminator; erases the 16-page block holding the page set by 21h to FFh |
 | BFh, F0h-F3h, F7h | any | fixed "accepted" (see Authentication) |
 
-A page is 512 data bytes plus 16 ECC bytes (528 raw), moved as four 128-byte chunks and a 16-byte chunk; the write position
-inside the page advances with every chunk and is reset by 21h/22h/23h. A write whose XOR does not match is ignored.
+A page is 512 data bytes plus 16 ECC bytes (528 raw), moved as four 128-byte chunks (134-byte packets) and a 16-byte chunk
+(a 22-byte packet: the public ps2sdk MCMAN source sizes the ECC packet as 6 + spare size and checks its last answer byte); the
+write position inside the page advances with every chunk and is reset by 21h/22h/23h. A write whose XOR does not match is
+ignored. The card only answered 134-byte packets before, so the ECC write failed and formatting ended in an error.
+With that, the test disc formats a blank card (about 35 s of game time), creates its save file (about 80 s, slow with the
+assumed card byte time, see SIO2) and a fresh boot finds the card formatted.
 
 **Geometry.** 16384 pages, 16 pages per block (1024 blocks), 8,650,752 bytes.
 

@@ -139,24 +139,28 @@ static int mc_cmd(Card *c, const uint8_t *tx, int txn, uint8_t *rx, int rxn) {
         if (n >= 5) { rx[2] = 0x2B; rx[3] = t; rx[4] = 0x55; }
         return 1;
     case 0x42:                                /* write up to 128 bytes at the current place in the page */
-        if (n >= 134 && txn >= 134) {
+        /* the packet is size + 6 bytes: 81h 42h size data XOR, then 2 pads. MCMAN sends 128-byte data chunks (134 bytes)
+         * and the page's 16 ECC bytes as a 16-byte chunk (22 bytes); it checks the last answer byte for the terminator */
+        if (txn >= 4 && n >= 6) {
             uint32_t len = tx[2] > 128 ? 128 : tx[2], a = c->addr * MC_RAW + c->pos;
+            if ((int)len + 6 > txn || (int)len + 6 > n) return 1;
             uint8_t x = 0;
             for (uint32_t i = 0; i < len; i++) x ^= tx[3 + i];
-            memset(rx + 2, 0xFF, 132);
-            rx[2] = 0x2B; rx[3] = t; rx[133] = t;
-            if ((x == tx[3 + len] || x == tx[131]) && c->addr < MC_PAGES && c->pos + len <= MC_RAW) {
+            memset(rx + 2, 0xFF, len + 4);
+            rx[2] = 0x2B; rx[3] = t; rx[5 + len] = t;
+            if (x == tx[3 + len] && c->addr < MC_PAGES && c->pos + len <= MC_RAW) {
                 memcpy(c->img + a, tx + 3, len);
                 card_touch(c, a, len ? len : 1);
                 c->pos += len;
             }
         }
         return 1;
-    case 0x43:                                /* read up to 128 bytes */
-        if (n >= 134 && txn >= 3) {
+    case 0x43:                                /* read up to 128 bytes: the answer is size + 6 bytes, data from byte 4 */
+        if (txn >= 3 && n >= 6) {
             uint32_t len = tx[2] > 128 ? 128 : tx[2], a = c->addr * MC_RAW + c->pos;
+            if ((int)len + 6 > n) return 1;
             uint8_t x = 0;
-            memset(rx + 2, 0xFF, 132);
+            memset(rx + 2, 0xFF, len + 4);
             rx[2] = 0x2B; rx[3] = t;
             if (c->addr < MC_PAGES && c->pos + len <= MC_RAW) {
                 memcpy(rx + 4, c->img + a, len);
