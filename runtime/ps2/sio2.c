@@ -31,8 +31,9 @@ static uint32_t g_send3[16], g_port1[4], g_port2[4], g_ctrl, g_recv1, g_recv2, g
 static uint8_t g_tx[FIFO_SIZE], g_rx[FIFO_SIZE];
 static int g_txn, g_txr, g_rxn, g_rxr;
 static int g_txblk, g_rxblk;   /* DMA 11/12 in blocks (one block per command): the block size in bytes, 0 = plain bytes */
+static int g_txblkn, g_rxblkn; /* and how many blocks the transfer has */
 static int g_busy, g_cmd;
-static int64_t g_wait;
+static int64_t g_wait, g_cost;   /* g_cost: IOP cycles the last command took */
 
 /* ---- the host's controllers */
 typedef DWORD(WINAPI *XGetFn)(DWORD, XINPUT_STATE *);
@@ -187,7 +188,10 @@ static int run_command(void) {
     if (tx_avail() < txn) return 0;
     uint8_t tx[0x200], rx[0x200];
     memcpy(tx, g_tx + g_txr, (size_t)txn);
-    g_txr = g_txblk && g_txblk >= txn ? g_txr + g_txblk : g_txr + txn;   /* a DMA block holds one command: its unused tail is skipped */
+    int ncmd = 0;
+    while (ncmd < 16 && g_send3[ncmd]) ncmd++;
+    int txblk = g_txblkn >= ncmd ? g_txblk : 0, rxblk = g_rxblkn >= ncmd ? g_rxblk : 0;   /* blocks only when there is one per command */
+    g_txr = txblk && txblk >= txn ? g_txr + txblk : g_txr + txn;   /* a DMA block holds one command: its unused tail is skipped */
     if (g_txr > g_txn) g_txr = g_txn;
     if (g_txr == g_txn) g_txr = g_txn = 0;
     memset(rx, 0xFF, sizeof rx);
@@ -206,8 +210,16 @@ static int run_command(void) {
      * sets bits 14-15 (D000h) and its own bit 16 + index, and the other commands of the batch stay untouched */
     if (!ok) g_recv1 |= 0xD000u | 1u << (16 + (g_cmd & 15));
     rx_push(rx, rxn);
-    if (g_rxblk > rxn) { uint8_t z[0x200]; memset(z, 0, sizeof z); rx_push(z, g_rxblk - rxn); }   /* and the receive block is as big as the transmit block */
+    if (rxblk > rxn) { uint8_t z[0x200]; memset(z, 0, sizeof z); rx_push(z, rxblk - rxn); }   /* and the receive block is as big as the transmit block */
     g_cmd++;
+    {   /* the byte time follows the port's divider (PCTRL0 bits 16-23): C0h for the pads, which psx-spx gives as 250 kHz
+         * (about 1200 IOP cycles a byte, the pad's port setting), 02h for MCMAN's PS2 card ports. What clock the divider
+         * divides is not documented, so the card's speed is assumed: about 8 us a byte (300 cycles). Much faster than
+         * that (under ~200 cycles a byte) the test disc lost the result of a card check and never polled the cards again */
+        int div = (int)(g_port1[port] >> 16 & 0xFF), per = div ? div * 1200 / 0xC0 : 1200;
+        if (per < 300) per = 300;
+        g_cost = (int64_t)(txn + rxn) * per;
+    }
     return txn + rxn;
 }
 
@@ -220,11 +232,12 @@ void sio2_run(int cycles) {
         if (n == 0) { g_wait = 0; return; }   /* the DMA has not delivered the rest of the bytes yet */
         if (n < 0) {
             g_busy = 0; g_ctrl &= ~1u;
+            g_txblk = g_rxblk = g_txblkn = g_rxblkn = 0;   /* the DMA block layout belongs to this batch: PADMAN's next one moves plain bytes */
             g_txn = g_txr = 0;   /* transmit bytes the commands did not use are gone: the driver's DMA block is bigger than the commands (0x24 words for a 4-byte command), and the next transaction must not start in the middle of it */
             iop_intc_raise(IRQ_SIO2);
             return;
         }
-        g_wait += (int64_t)n * 1200;
+        g_wait += g_cost;
     }
 }
 
@@ -268,8 +281,12 @@ int sio2_dma_out(uint8_t *p, int n) {
 }
 int sio2_busy(void) { return g_busy; }
 
-/* a DMA channel 11 or 12 transfer starts: bcr = words per block | block count << 16. With more than one block every command gets its own block */
+/* a DMA channel 11 or 12 transfer starts: bcr = words per block | block count << 16. When there is a block for every
+ * command of the batch, each command takes its own block: its bytes from the start of the transmit block, and its answer
+ * padded to a whole receive block. That holds for a single block too: MCMAN sends one probe in one 0x24-word block (BCR
+ * 0x10024), and an answer left 140 bytes short kept channel 12 waiting, so it swallowed PADMAN's next poll answers and
+ * PADMAN dropped the pad and set it up again (the game ignored buttons for seconds after every card check) */
 void sio2_dma_setup(int ch, uint32_t bcr) {
-    int blk = (bcr >> 16) > 1 ? (int)(bcr & 0xFFFF) * 4 : 0;
-    if (ch == 11) g_txblk = blk; else g_rxblk = blk;
+    int blk = (int)(bcr & 0xFFFF) * 4, n = (int)(bcr >> 16);
+    if (ch == 11) { g_txblk = blk; g_txblkn = n; } else { g_rxblk = blk; g_rxblkn = n; }
 }
