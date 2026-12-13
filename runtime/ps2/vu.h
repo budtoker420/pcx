@@ -46,6 +46,8 @@ void vu_jx_up_tmp(Vu *u, uint32_t hi);         /* upper instruction, result held
 void vu_jx_up_commit(Vu *u);
 void vu_jx_lo(Vu *u, uint32_t lo);             /* lower instruction other than a branch */
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc);/* a branch at pc: sets br_pending/br_target when taken */
+const void *vu_jx_up_fn(uint32_t hi);          /* a four-lane routine (Vu *, uint32_t hi) for the upper instruction, or NULL */
+void vu_jx_selftest(void);                     /* compares those routines with the interpreter's (logs the result) */
 #define VU_KICK_LOG 64
 extern int g_vu_ref;                           /* checker: 1 records XGKICKs, 2 also drops them and the D/T interrupts (reference run) */
 extern uint32_t g_vu_kicks[VU_KICK_LOG];

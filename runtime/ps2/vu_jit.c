@@ -64,8 +64,9 @@ void vu_jit_reset(void) {
         if (g_vu_jit) {
             g_code = VirtualAlloc(NULL, CODE_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (!g_code) { g_vu_jit = 0; LOG("vu: no memory for the recompiler, interpreting"); }
+            else host_prof_code(g_code, CODE_SIZE);
         }
-        if (g_vu_jit && g_check) LOG("vu: PCX_VU_CHECK=1, every recompiled block is compared with the interpreter");
+        if (g_vu_jit && g_check) { LOG("vu: PCX_VU_CHECK=1, every recompiled run is compared with the interpreter"); vu_jx_selftest(); }
     }
     if (g_code) flush_all();
     g_epoch[0]++; g_epoch[1]++;
@@ -440,7 +441,10 @@ static void emit_pair(Gen *g, int j) {
     if (in->nd.pw) { cmp32i8(e, OFF(p_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(p_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
     if (in->obs) { sync_cyc(g); mov64(e, RCX, RBX); mov64(e, RDX, R13); call(e, (const void *)vu_jx_pump); }
     /* the pair */
-    if (!in->up_nop) call_u_imm(g, in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
+    if (!in->up_nop) {
+        const void *fn = in->tmp ? NULL : vu_jx_up_fn(in->hi);
+        call_u_imm(g, fn ? fn : in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
+    }
     if (!in->lo_nop && !emit_lower(g, in)) call_u_imm(g, (const void *)vu_jx_lo, in->lo);
     if (in->tmp) call_u(g, (const void *)vu_jx_up_commit);
     if (in->ibit) st32i(e, OFF(i), in->lo);

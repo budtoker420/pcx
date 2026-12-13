@@ -613,12 +613,14 @@ void host_audio_push(const int16_t *s, int frames) {
  * build writes next to it. */
 /* PSX_PROFILE=1: sampling profiler. A thread samples the main thread's
  * instruction pointer every millisecond; at exit the histogram goes to
- * profile.txt ("exe-offset count" per 16-byte bucket), resolved by
+ * profile.txt ("exe-offset count" per 16-byte bucket, "code count" for generated code), resolved by
  * tools/profile.py against the build's .map file. */
 static uint32_t *g_prof;
 static size_t g_prof_n;
 static HANDLE g_prof_thread_main;
 static volatile LONG g_prof_on;
+static uintptr_t g_prof_code; static size_t g_prof_code_len; static uint32_t g_prof_code_n;
+void host_prof_code(const void *base, size_t len) { g_prof_code = (uintptr_t)base; g_prof_code_len = len; }
 static DWORD WINAPI prof_main(LPVOID arg) {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     (void)arg;
@@ -629,7 +631,8 @@ static DWORD WINAPI prof_main(LPVOID arg) {
         CONTEXT ctx; ctx.ContextFlags = CONTEXT_CONTROL;
         if (GetThreadContext(g_prof_thread_main, &ctx)) {
             uintptr_t o = (ctx.Rip - base) >> 4;
-            if (o < g_prof_n) g_prof[o]++;
+            if (ctx.Rip - g_prof_code < g_prof_code_len) g_prof_code_n++;
+            else if (o < g_prof_n) g_prof[o]++;
             else g_prof[0]++;   /* outside the exe (system DLLs, drivers) */
         }
         ResumeThread(g_prof_thread_main);
@@ -644,6 +647,7 @@ static void prof_write(void) {
     if (!f) return;
     for (size_t i = 0; i < g_prof_n; i++)
         if (g_prof[i]) fprintf(f, "%llX %u\n", (unsigned long long)(i << 4), g_prof[i]);
+    if (g_prof_code_n) fprintf(f, "code %u\n", g_prof_code_n);   /* generated code (host_prof_code) */
     fclose(f);
 }
 static void prof_start(void) {

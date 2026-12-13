@@ -553,6 +553,223 @@ void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc) {
     if (lower_exec(u, lo, &t)) { u->br_pending = 1; u->br_target = t; }
 }
 
+/* ------------------------------------------------------------ FMAC operations on four lanes at once (recompiler)
+ * The same results and flags as fadd/fmul/vpack/itof/ftoi above, computed exactly in doubles: a VU float becomes
+ * the double of the same value (exponent 255 is an ordinary number, exponent 0 is zero); a product of two 24-bit
+ * significands and a sum of two operands at most 27 bits apart (the smaller one first cut to the two guard bits)
+ * are exact in a double; the double is cut back to 24 bits by dropping fraction bits (truncation) and its exponent
+ * checked against 1..255 for overflow and underflow. No rounding happens anywhere, so the host's rounding mode does
+ * not matter. vu_jx_selftest() compares them with the scalar routines. */
+#define V4(x) _mm_set1_epi32((int)(x))
+static __m128i sel4(__m128i m, __m128i a, __m128i b) { return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b)); }
+static __m128d d_of(__m128i m64) {   /* 64-bit lanes holding a VU magnitude (sign clear) in their low half */
+    return _mm_castsi128_pd(_mm_add_epi64(_mm_slli_epi64(m64, 29), _mm_set1_epi64x(896ll << 52)));
+}
+static __m128d d_lo(__m128i m) { return d_of(_mm_unpacklo_epi32(m, _mm_setzero_si128())); }
+static __m128d d_hi(__m128i m) { return d_of(_mm_unpackhi_epi32(m, _mm_setzero_si128())); }
+/* positive doubles back to (VU exponent << 23 | 23 fraction bits) as a signed 32-bit value, VU exponent = E - 896 - bias
+ * (out of range exponents wrap; the callers tell them apart) */
+static __m128i from_d(__m128d lo, __m128d hi, long long bias) {
+    __m128i c = _mm_set1_epi64x((896ll + bias) << 52);
+    __m128i a = _mm_srli_epi64(_mm_sub_epi64(_mm_castpd_si128(lo), c), 29);
+    __m128i b = _mm_srli_epi64(_mm_sub_epi64(_mm_castpd_si128(hi), c), 29);
+    return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(2, 0, 2, 0)));
+}
+
+static __m128i fmul4(__m128i a, __m128i b, __m128i *ov, __m128i *un) {
+    const __m128i ABS = V4(0x7FFFFFFF), EXP = V4(0x7F800000), z0 = _mm_setzero_si128();
+    __m128i s = _mm_and_si128(_mm_xor_si128(a, b), V4(0x80000000u));
+    __m128i z = _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(a, EXP), z0), _mm_cmpeq_epi32(_mm_and_si128(b, EXP), z0));
+    __m128i ma = _mm_and_si128(a, ABS), mb = _mm_and_si128(b, ABS);
+    __m128i r = from_d(_mm_mul_pd(d_lo(ma), d_lo(mb)), _mm_mul_pd(d_hi(ma), d_hi(mb)), 0);
+    /* exponents -125..384: 256 and up wrap to below -126 << 23, 0 and below lie in [-125 << 23, 1 << 23) */
+    __m128i o = _mm_cmplt_epi32(r, V4(-126 * (1 << 23)));
+    __m128i u = _mm_andnot_si128(o, _mm_cmplt_epi32(r, V4(1 << 23)));
+    o = _mm_andnot_si128(z, o); u = _mm_andnot_si128(z, u);
+    *ov = o; *un = u;
+    return _mm_or_si128(s, _mm_or_si128(_mm_and_si128(o, ABS), _mm_andnot_si128(_mm_or_si128(_mm_or_si128(o, u), z), r)));
+}
+
+static __m128i fadd4(__m128i a, __m128i b, __m128i *ov, __m128i *un) {
+    const __m128i ABS = V4(0x7FFFFFFF), EXP = V4(0x7F800000), SIGN = V4(0x80000000u), z0 = _mm_setzero_si128();
+    __m128i za = _mm_cmpeq_epi32(_mm_and_si128(a, EXP), z0), zb = _mm_cmpeq_epi32(_mm_and_si128(b, EXP), z0);
+    __m128i ma = _mm_and_si128(a, ABS), mb = _mm_and_si128(b, ABS);
+    __m128i sw = _mm_cmplt_epi32(ma, mb);   /* the larger magnitude goes first */
+    __m128i big = sel4(sw, b, a), sml = sel4(sw, a, b), mbig = sel4(sw, mb, ma), msml = sel4(sw, ma, mb);
+    /* the smaller operand keeps two bits below the larger one's last: drop its k = exponent difference - 2 lowest bits */
+    __m128i k = _mm_sub_epi32(_mm_sub_epi32(_mm_srli_epi32(mbig, 23), _mm_srli_epi32(msml, 23)), V4(2));
+    __m128i kill = _mm_cmpgt_epi32(k, V4(23));
+    __m128i kc = _mm_andnot_si128(_mm_or_si128(_mm_cmplt_epi32(k, z0), kill), k);
+    __m128i p2 = _mm_cvttps_epi32(_mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(kc, V4(127)), 23)));   /* 2^kc */
+    msml = _mm_and_si128(msml, _mm_andnot_si128(kill, _mm_sub_epi32(z0, p2)));
+    __m128i zs = _mm_cmpeq_epi32(_mm_and_si128(msml, EXP), z0);
+    __m128i neg = _mm_and_si128(_mm_xor_si128(big, sml), SIGN);   /* opposite signs: subtract */
+    __m128d slo = _mm_castsi128_pd(_mm_xor_si128(_mm_andnot_si128(_mm_unpacklo_epi32(zs, zs), _mm_castpd_si128(d_lo(msml))), _mm_unpacklo_epi32(z0, neg)));
+    __m128d shi = _mm_castsi128_pd(_mm_xor_si128(_mm_andnot_si128(_mm_unpackhi_epi32(zs, zs), _mm_castpd_si128(d_hi(msml))), _mm_unpackhi_epi32(z0, neg)));
+    __m128d dlo = _mm_add_pd(d_lo(mbig), slo), dhi = _mm_add_pd(d_hi(mbig), shi);
+    __m128i dz = _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(_mm_cmpeq_pd(dlo, _mm_setzero_pd())), _mm_castpd_ps(_mm_cmpeq_pd(dhi, _mm_setzero_pd())), _MM_SHUFFLE(2, 0, 2, 0)));
+    __m128i r = from_d(dlo, dhi, 0);
+    /* exponents -24..256: 256 wraps to below -(1 << 30), 0 and below lie in [-24 << 23, 1 << 23) */
+    __m128i o = _mm_cmplt_epi32(r, V4(-(1 << 30)));
+    __m128i u = _mm_andnot_si128(o, _mm_cmplt_epi32(r, V4(1 << 23)));
+    __m128i res = _mm_or_si128(_mm_and_si128(big, SIGN), _mm_or_si128(_mm_and_si128(o, ABS), _mm_andnot_si128(_mm_or_si128(o, u), r)));
+    res = _mm_andnot_si128(dz, res);   /* an exact zero is +0 */
+    res = sel4(za, b, res);
+    res = sel4(zb, a, res);
+    res = sel4(_mm_and_si128(za, zb), _mm_and_si128(_mm_and_si128(a, b), SIGN), res);
+    __m128i plain = _mm_or_si128(_mm_or_si128(za, zb), dz);
+    *ov = _mm_andnot_si128(plain, o); *un = _mm_andnot_si128(plain, u);
+    return res;
+}
+
+static __m128i itof4(__m128i v, int n) {
+    const __m128i z0 = _mm_setzero_si128();
+    const __m128d ABSD = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    __m128d lo = _mm_and_pd(_mm_cvtepi32_pd(v), ABSD), hi = _mm_and_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32(v, _MM_SHUFFLE(3, 2, 3, 2))), ABSD);
+    __m128i r = _mm_or_si128(_mm_and_si128(v, V4(0x80000000u)), from_d(lo, hi, n));
+    return _mm_andnot_si128(_mm_cmpeq_epi32(v, z0), r);
+}
+static __m128i ftoi4(__m128i x, int n) {
+    const __m128i z0 = _mm_setzero_si128();
+    __m128i m = _mm_and_si128(x, V4(0x7FFFFFFF)), sg = _mm_and_si128(x, V4(0x80000000u));
+    __m128d sc = _mm_set1_pd(n == 0 ? 1.0 : n == 4 ? 16.0 : n == 12 ? 4096.0 : 32768.0);   /* 2^n, n = 0, 4, 12, 15 */
+    __m128d lo = _mm_xor_pd(_mm_mul_pd(d_lo(m), sc), _mm_castsi128_pd(_mm_unpacklo_epi32(z0, sg)));
+    __m128d hi = _mm_xor_pd(_mm_mul_pd(d_hi(m), sc), _mm_castsi128_pd(_mm_unpackhi_epi32(z0, sg)));
+    __m128i r = _mm_unpacklo_epi64(_mm_cvttpd_epi32(lo), _mm_cvttpd_epi32(hi));   /* out of range gives 0x80000000 */
+    r = sel4(_mm_andnot_si128(_mm_cmplt_epi32(x, z0), _mm_cmpeq_epi32(r, V4(0x80000000u))), V4(0x7FFFFFFF), r);
+    return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(x, V4(0x7F800000)), z0), r);
+}
+
+static const uint8_t g_rev4[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };   /* lane l (x = 0) to MAC bit 3 - l */
+static uint32_t mac4(__m128i r, __m128i ov, __m128i un, int lm) {
+    __m128i z = _mm_cmpeq_epi32(_mm_and_si128(r, V4(0x7FFFFFFF)), _mm_setzero_si128());
+    int Z = _mm_movemask_ps(_mm_castsi128_ps(z)) & lm, S = _mm_movemask_ps(_mm_castsi128_ps(r)) & lm;
+    int U = _mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(un, z))) & lm, O = _mm_movemask_ps(_mm_castsi128_ps(ov)) & lm;
+    return g_rev4[Z] | (uint32_t)g_rev4[S] << 4 | (uint32_t)g_rev4[U] << 8 | (uint32_t)g_rev4[O] << 12;
+}
+static void commit4(Vu *u, __m128i r, int lm, int fd, int toacc) {   /* upper_commit's register part */
+    static const int32_t lmv[16][4] = { {0,0,0,0}, {-1,0,0,0}, {0,-1,0,0}, {-1,-1,0,0}, {0,0,-1,0}, {-1,0,-1,0}, {0,-1,-1,0}, {-1,-1,-1,0},
+        {0,0,0,-1}, {-1,0,0,-1}, {0,-1,0,-1}, {-1,-1,0,-1}, {0,0,-1,-1}, {-1,0,-1,-1}, {0,-1,-1,-1}, {-1,-1,-1,-1} };
+    uint32_t *d = toacc ? u->acc : fd ? u->vf[fd] : NULL;
+    if (!d) return;
+    __m128i m = _mm_loadu_si128((const __m128i *)lmv[lm]);
+    _mm_storeu_si128((__m128i *)d, sel4(m, r, _mm_loadu_si128((const __m128i *)d)));
+    if (!toacc) { uint64_t rdy = u->cyc + 4; for (int l = 0; l < 4; l++) if (lm >> l & 1) u->vf_rdy[fd][l] = rdy; }
+}
+
+enum { SRC_BC, SRC_I, SRC_Q, SRC_FT };
+static __forceinline void fmac4(Vu *u, uint32_t hi, int kind, int toacc, int src) {
+    const __m128i SIGN = V4(0x80000000u);
+    int lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31, fd = (hi >> 6) & 31;
+    __m128i a = _mm_loadu_si128((const __m128i *)u->vf[fs]);
+    __m128i b = src == SRC_FT ? _mm_loadu_si128((const __m128i *)u->vf[ft]) : V4(src == SRC_BC ? u->vf[ft][hi & 3] : src == SRC_I ? u->i : u->q);
+    __m128i r, ov, un;
+    if (kind == K_MAX || kind == K_MINI) {
+        __m128i ka = _mm_xor_si128(a, _mm_srli_epi32(_mm_srai_epi32(a, 31), 1)), kb = _mm_xor_si128(b, _mm_srli_epi32(_mm_srai_epi32(b, 31), 1));
+        commit4(u, sel4(kind == K_MAX ? _mm_cmpgt_epi32(ka, kb) : _mm_cmplt_epi32(ka, kb), a, b), lm, fd, toacc);
+        return;
+    }
+    if (kind == K_ADD) r = fadd4(a, b, &ov, &un);
+    else if (kind == K_SUB) r = fadd4(a, _mm_xor_si128(b, SIGN), &ov, &un);
+    else if (kind == K_MUL) r = fmul4(a, b, &ov, &un);
+    else {   /* MADD, MSUB: the add is skipped in a lane whose product overflowed (MSUB then flips its sign) */
+        __m128i o2, u2, m = fmul4(a, b, &ov, &un);
+        if (kind == K_MSUB) m = _mm_xor_si128(m, SIGN);
+        __m128i s = fadd4(_mm_loadu_si128((const __m128i *)u->acc), m, &o2, &u2);
+        r = sel4(ov, m, s);
+        un = _mm_or_si128(un, _mm_andnot_si128(ov, u2));
+        ov = _mm_or_si128(ov, o2);
+    }
+    uint32_t mac = mac4(r, ov, un, lm);
+    commit4(u, r, lm, fd, toacc);
+    pend_add(u, 1, mac, 0, u->cyc + 4);
+}
+#define FM1(K, A, S) static void fm_##K##_##A##_##S(Vu *u, uint32_t hi) { fmac4(u, hi, K, A, S); }
+#define FM4(K, A) FM1(K, A, SRC_BC) FM1(K, A, SRC_I) FM1(K, A, SRC_Q) FM1(K, A, SRC_FT)
+#define FM8(K) FM4(K, 0) FM4(K, 1)
+FM8(K_ADD) FM8(K_SUB) FM8(K_MUL) FM8(K_MADD) FM8(K_MSUB) FM8(K_MAX) FM8(K_MINI)
+#define FMP4(K, A) { fm_##K##_##A##_SRC_BC, fm_##K##_##A##_SRC_I, fm_##K##_##A##_SRC_Q, fm_##K##_##A##_SRC_FT }
+#define FMP8(K) { FMP4(K, 0), FMP4(K, 1) }
+typedef void (*UpFn)(Vu *u, uint32_t hi);
+static const UpFn g_fm[7][2][4] = { FMP8(K_ADD), FMP8(K_SUB), FMP8(K_MUL), FMP8(K_MADD), FMP8(K_MSUB), FMP8(K_MAX), FMP8(K_MINI) };
+
+static const int g_itof_n[4] = { 0, 4, 12, 15 };
+static void fm_itof(Vu *u, uint32_t hi) {   /* ITOF/FTOI write ft and leave the flags alone */
+    int lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
+    commit4(u, itof4(_mm_loadu_si128((const __m128i *)u->vf[fs]), g_itof_n[hi & 3]), lm, ft, 0);
+}
+static void fm_ftoi(Vu *u, uint32_t hi) {
+    int lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
+    commit4(u, ftoi4(_mm_loadu_si128((const __m128i *)u->vf[fs]), g_itof_n[hi & 3]), lm, ft, 0);
+}
+
+/* the four-lane routine for an upper instruction (decoded as upper_exec does), NULL for the rest
+ * (OPMULA, OPMSUB, ABS, CLIP, NOP, unused codes) */
+const void *vu_jx_up_fn(uint32_t hi) {
+    static const uint8_t k[7] = { K_ADD, K_SUB, K_MADD, K_MSUB, K_MAX, K_MINI, K_MUL };
+    static const uint8_t tk[0x14] = { K_MUL, K_MAX, K_MUL, K_MINI, K_ADD, K_MADD, K_ADD, K_MADD, K_SUB, K_MSUB, K_SUB, K_MSUB,
+                                       K_ADD, K_MADD, K_MUL, K_MAX, K_SUB, K_MSUB, 0, K_MINI };
+    static const uint8_t ts[0x14] = { SRC_Q, SRC_I, SRC_I, SRC_I, SRC_Q, SRC_Q, SRC_I, SRC_I, SRC_Q, SRC_Q, SRC_I, SRC_I,
+                                       SRC_FT, SRC_FT, SRC_FT, SRC_FT, SRC_FT, SRC_FT, 0, SRC_FT };
+    int f = hi & 63, sh = (hi >> 6) & 31, c = f & 3;
+    if (f < 0x1C) return (const void *)g_fm[k[f >> 2]][0][SRC_BC];
+    if (f < 0x30) return f == 0x2E ? NULL : (const void *)g_fm[tk[f - 0x1C]][0][ts[f - 0x1C]];
+    switch (sh) {
+    case 0: return (const void *)g_fm[K_ADD][1][SRC_BC];
+    case 1: return (const void *)g_fm[K_SUB][1][SRC_BC];
+    case 2: return (const void *)g_fm[K_MADD][1][SRC_BC];
+    case 3: return (const void *)g_fm[K_MSUB][1][SRC_BC];
+    case 4: return (const void *)fm_itof;
+    case 5: return (const void *)fm_ftoi;
+    case 6: return (const void *)g_fm[K_MUL][1][SRC_BC];
+    case 7: return c == 0 ? (const void *)g_fm[K_MUL][1][SRC_Q] : c == 2 ? (const void *)g_fm[K_MUL][1][SRC_I] : NULL;
+    case 8: return (const void *)g_fm[c & 1 ? K_MADD : K_ADD][1][c & 2 ? SRC_I : SRC_Q];
+    case 9: return (const void *)g_fm[c & 1 ? K_MSUB : K_SUB][1][c & 2 ? SRC_I : SRC_Q];
+    case 10: return c < 3 ? (const void *)g_fm[c == 0 ? K_ADD : c == 1 ? K_MADD : K_MUL][1][SRC_FT] : NULL;
+    case 11: return c < 2 ? (const void *)g_fm[c == 0 ? K_SUB : K_MSUB][1][SRC_FT] : NULL;
+    default: return NULL;
+    }
+}
+
+/* PCX_VU_CHECK=1: the four-lane routines against the scalar ones on random and edge-case operands */
+static uint32_t st_rand(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return (uint32_t)(*s >> 16); }
+static uint32_t st_float(uint64_t *s) {
+    static const int ex[] = { 0, 1, 2, 3, 24, 25, 26, 100, 126, 127, 128, 129, 150, 230, 252, 253, 254, 255 };
+    uint32_t r = st_rand(s), e = (r & 3) ? (uint32_t)ex[st_rand(s) % (sizeof ex / sizeof ex[0])] : (st_rand(s) & 255);
+    uint32_t m = st_rand(s) & 0x7FFFFF;
+    switch (st_rand(s) & 7) { case 0: m = 0; break; case 1: m = 0x7FFFFF; break; case 2: m &= 0x7FFF00; break; default: break; }
+    return (r & 0x80000000u) | (e << 23) | m;
+}
+void vu_jx_selftest(void) {
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    long bad = 0, n = 0;
+    for (int it = 0; it < 4000000; it++) {
+        uint32_t a[4], b[4], r[4], ov[4], un[4];
+        for (int l = 0; l < 4; l++) {
+            a[l] = st_float(&s); b[l] = st_float(&s);
+            if (st_rand(&s) & 1) b[l] = (b[l] & 0x807FFFFFu) | ((uint32_t)((int)((a[l] >> 23) & 255) - (int)(st_rand(&s) % 32) + 3) & 255) << 23;   /* close exponents */
+        }
+        __m128i A = _mm_loadu_si128((const __m128i *)a), B = _mm_loadu_si128((const __m128i *)b), O, U;
+        for (int op = 0; op < 4; op++) {
+            int nn = g_itof_n[it & 3];
+            __m128i R = op == 0 ? fadd4(A, B, &O, &U) : op == 1 ? fmul4(A, B, &O, &U) : op == 2 ? itof4(A, nn) : ftoi4(A, nn);
+            if (op >= 2) O = U = _mm_setzero_si128();
+            _mm_storeu_si128((__m128i *)r, R); _mm_storeu_si128((__m128i *)ov, O); _mm_storeu_si128((__m128i *)un, U);
+            for (int l = 0; l < 4; l++) {
+                g_ov = g_un = 0;
+                uint32_t want = op == 0 ? fadd(a[l], b[l]) : op == 1 ? fmul(a[l], b[l]) : op == 2 ? itof((int32_t)a[l], nn) : ftoi(a[l], nn);
+                if (op >= 2) g_ov = g_un = 0;
+                n++;
+                if (r[l] != want || (ov[l] != 0) != (g_ov != 0) || (un[l] != 0) != (g_un != 0)) {
+                    if (++bad <= 20) LOG("vu selftest: op %d a %08X b %08X n %d: got %08X o%d u%d, want %08X o%d u%d",
+                                         op, a[l], b[l], nn, r[l], ov[l] != 0, un[l] != 0, want, g_ov, g_un);
+                }
+            }
+        }
+    }
+    LOG("vu selftest: %ld of %ld four-lane results differ from the scalar routines", bad, n);
+}
+
 void vu_reset(void) {
     vu_jit_reset();
     memset(g_micro0, 0, sizeof g_micro0); memset(g_data0, 0, sizeof g_data0);

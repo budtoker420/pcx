@@ -19,7 +19,8 @@ CATEGORIES = [
     ('CD-ROM / disc i/o', re.compile(r'^(cdrom_|read_event|cmd_event|_fread|fread|_fseek|_read|__acrt_stdio)')),
     ('memory / DMA / io', re.compile(r'^(io_read|io_write|dma_|mem_|ram_)')),
     ('events / irq / bios', re.compile(r'^(run_events|sched_|bios_|irq_|timers_|vblank_)')),
-    ('host / present / pacing', re.compile(r'^(host_|paint|pump_messages|StretchDIBits|wndproc)')),
+    ('generated code', re.compile(r'^\(generated code\)$')),
+        ('host / present / pacing', re.compile(r'^(host_|paint|pump_messages|StretchDIBits|wndproc)')),
 ]
 
 
@@ -43,6 +44,10 @@ def main():
     outside = total = 0
     for ln in open(os.path.join(a.dir, 'profile.txt')):
         off, n = ln.split()
+        if off == 'code':   # generated code (the VU recompiler's buffer)
+            total += int(n)
+            per_sym['(generated code)'] += int(n)
+            continue
         off, n = int(off, 16), int(n)
         total += n
         if off == 0:

@@ -42,6 +42,7 @@ void host_write_bmp(const char *path, const uint32_t *px, int w, int h);   /* 0x
 void host_leave_fullscreen(void);
 void host_clear_keys(void);
 void host_message_box(const char *msg);        /* warning dialog (not when headless) */
+void host_prof_code(const void *base, size_t len);   /* PSX_PROFILE: count samples in generated code separately */
 extern int g_frame_no;                         /* frames presented (debug logs use it) */
 
 /* What a core hands back from present(). */
