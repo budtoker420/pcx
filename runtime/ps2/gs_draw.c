@@ -512,12 +512,19 @@ static void draw_tri(const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
                 w0 -= klo * s0; w1 -= klo * s1; w2 -= klo * s2;
             }
             for (px = rx0; px <= rx1; px++, w0 -= s0, w1 -= s1, w2 -= s2) {
-                double b0, b1, b2;
+                double b1, b2;
                 Attr A;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                 if ((w0 == 0 && !tl[0]) || (w1 == 0 && !tl[1]) || (w2 == 0 && !tl[2])) continue;
-                b0 = (double)w0 * inv; b1 = (double)w1 * inv; b2 = (double)w2 * inv;
-#define I3(F) (b0 * v0->F + b1 * v1->F + b2 * v2->F)
+                b1 = (double)w1 * inv; b2 = (double)w2 * inv;
+                /* v0 plus the weighted differences, not b0*v0 + b1*v1 + b2*v2: the three rounded weights need not add
+                 * up to exactly 1, so the plain sum of a value all three vertices share could land a hair below it
+                 * and the truncation then lost a whole step (a Z of 0xFFFFFE became 0xFFFFFD and failed a GEQUAL
+                 * test against the same Z drawn before it, which left dark specks in text drawn over its shadow).
+                 * With the differences a value shared by all three vertices is exactly that value at every pixel, as
+                 * linear interpolation gives it (assumed to match the GS, which interpolates the vertex values linearly;
+                 * not measured on a console). */
+#define I3(F) ((double)v0->F + b1 * ((double)v1->F - (double)v0->F) + b2 * ((double)v2->F - (double)v0->F))
                 A.z = I3(z);
                 if (need_col) { A.r = I3(r); A.g = I3(g); A.b = I3(b); A.a = I3(a); } else A.r = A.g = A.b = A.a = 0.0;
                 A.f = need_f ? I3(f) : 0.0;
