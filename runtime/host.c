@@ -299,7 +299,7 @@ void host_present(void) {
 /* -------------------------------------------------------------- pacing */
 static LARGE_INTEGER qpf, next_frame;
 
-static int g_audio_ok, g_audio_peak, g_audio_drops, g_audio_stretched;   /* stretched: buffers played twice (below real speed) */
+static int g_audio_ok, g_audio_peak, g_audio_drops, g_audio_stretched;   /* stretched: audio repeated to cover a gap (below real speed); drops: skipped forward (ahead of real time) */
 static int g_real_frames;
 static LARGE_INTEGER g_title_t;
 
@@ -450,13 +450,92 @@ void host_poll(PadState *p) {
 }
 
 /* -------------------------------------------------------------- audio */
-#define AUD_BUFS 12
-#define AUD_FRAMES 1024
-#define AUD_XFADE 256
+/* The emulator pushes 44.1 kHz stereo into a timeline ring; a feeder thread
+ * keeps the device queue full by reading the timeline at the device's own
+ * rate. Whenever the emulator has not delivered enough (it runs below real
+ * speed), the player does not fall silent: it jumps back AUD_LOOP frames and
+ * plays that stretch again, the last AUD_XFADE frames before the jump
+ * crossfaded into the frames it will continue with, so a repeat has no click
+ * and the pitch is kept (the tempo follows the game). When the emulator is
+ * ahead by more than AUD_MAXLAG frames, the player skips forward the same
+ * way. After a second without new samples it fades out. */
+#define AUD_BLOCK 512         /* frames per device buffer */
+#define AUD_NBUF 6            /* device buffers kept queued */
+#define AUD_TL 32768          /* timeline ring, frames (a power of two) */
+#define AUD_XFADE 256         /* crossfade length at a jump */
+#define AUD_LOOP 1536         /* how far a repeat jumps back */
+#define AUD_PREBUF 1024       /* frames to have before playing */
+#define AUD_MAXLAG 6144       /* skip forward beyond this lead ... */
+#define AUD_TARGET 2048       /* ... to this */
+#define AUD_DRY 44100         /* frames of repeating before fading out */
 static HWAVEOUT g_wo;
-static WAVEHDR g_hdr[AUD_BUFS];
-static int16_t g_abuf[AUD_BUFS][AUD_FRAMES * 2];
-static int g_acur, g_afill;
+static WAVEHDR g_hdr[AUD_NBUF];
+static int16_t g_abuf[AUD_NBUF][AUD_BLOCK * 2];
+static int16_t g_tl[AUD_TL * 2];
+static int64_t g_wr, g_pos;                 /* frames written / played, absolute */
+static int g_fade, g_fade_off, g_started, g_looping, g_gain;   /* g_gain: 0..AUD_XFADE, a fade-in after silence */
+static int64_t g_dry_wr, g_dry;
+static CRITICAL_SECTION g_acs;
+
+static void audio_gen(int16_t *out, int frames) {   /* with g_acs held */
+    for (int n = 0; n < frames; n++, out += 2) {
+        int64_t ahead = g_wr - g_pos;
+        int l, r;
+        if (!g_started) {
+            if (ahead < AUD_PREBUF) { out[0] = out[1] = 0; continue; }
+            g_started = 1; g_gain = 0; g_fade = 0; g_looping = 0; g_dry = 0; g_dry_wr = g_wr;
+        }
+        if (!g_fade) {
+            if (ahead <= AUD_XFADE) {               /* about to run out: jump back and repeat */
+                int64_t back = g_pos < AUD_LOOP ? g_pos : AUD_LOOP;
+                if (back >= AUD_XFADE) { g_fade = 1; g_fade_off = (int)-back; g_looping = 1; g_audio_stretched++; }
+            } else if (ahead > AUD_MAXLAG) {        /* far ahead: skip forward */
+                g_fade = 1; g_fade_off = (int)(ahead - AUD_TARGET); g_audio_drops++;
+            }
+        }
+        {
+            const int16_t *a = g_tl + (g_pos & (AUD_TL - 1)) * 2;
+            if (g_fade) {
+                const int16_t *b = g_tl + ((g_pos + g_fade_off) & (AUD_TL - 1)) * 2;
+                int w = g_fade;                     /* 1 .. AUD_XFADE */
+                l = (a[0] * (AUD_XFADE - w) + b[0] * w) / AUD_XFADE;
+                r = (a[1] * (AUD_XFADE - w) + b[1] * w) / AUD_XFADE;
+                if (++g_fade > AUD_XFADE) { g_pos += g_fade_off; g_fade = 0; }
+            } else { l = a[0]; r = a[1]; }
+        }
+        g_pos++;
+        if (g_wr != g_dry_wr) { g_dry_wr = g_wr; g_dry = 0; g_looping = 0; }
+        else if (g_looping) g_dry++;
+        if (g_dry > AUD_DRY - AUD_XFADE * 8) {      /* nothing new for a long time: fade out, then wait for data */
+            int64_t k = AUD_DRY - g_dry;
+            if (k <= 0) { g_started = 0; out[0] = out[1] = 0; continue; }
+            l = (int)(l * k / (AUD_XFADE * 8)); r = (int)(r * k / (AUD_XFADE * 8));
+        }
+        if (g_gain < AUD_XFADE) { l = l * g_gain / AUD_XFADE; r = r * g_gain / AUD_XFADE; g_gain++; }
+        out[0] = (int16_t)l; out[1] = (int16_t)r;
+    }
+}
+
+static DWORD WINAPI audio_main(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        int fed = 0;
+        for (int i = 0; i < AUD_NBUF; i++) {
+            WAVEHDR *h = &g_hdr[i];
+            if (!(h->dwFlags & WHDR_DONE)) continue;
+            EnterCriticalSection(&g_acs);
+            audio_gen(g_abuf[i], AUD_BLOCK);
+            LeaveCriticalSection(&g_acs);
+            if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_wo, h, sizeof *h);
+            h->dwFlags = 0;
+            waveOutPrepareHeader(g_wo, h, sizeof *h);
+            waveOutWrite(g_wo, h, sizeof *h);
+            fed = 1;
+        }
+        if (!fed) Sleep(2);
+    }
+    return 0;
+}
 
 static void audio_init(void) {
     WAVEFORMATEX wf;
@@ -471,55 +550,25 @@ static void audio_init(void) {
     if (mr != MMSYSERR_NOERROR) { LOG("audio: waveOutOpen failed (%u)", mr); g_wo = 0; return; }
     g_audio_ok = 1;
     LOG("audio: device opened (44100 Hz stereo)");
-    for (int i = 0; i < AUD_BUFS; i++) {
+    InitializeCriticalSection(&g_acs);
+    for (int i = 0; i < AUD_NBUF; i++) {
         g_hdr[i].lpData = (LPSTR)g_abuf[i];
-        g_hdr[i].dwBufferLength = AUD_FRAMES * 4;
+        g_hdr[i].dwBufferLength = AUD_BLOCK * 4;
         g_hdr[i].dwFlags = WHDR_DONE;
     }
+    CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
 }
 
 void host_audio_push(const int16_t *s, int frames) {
     for (int i = 0; i < frames * 2; i++) { int a = s[i] < 0 ? -s[i] : s[i]; if (a > g_audio_peak) g_audio_peak = a; }
     if (!g_wo || g_fast_forward || g_turbo) return;
-    while (frames > 0) {
-        WAVEHDR *h = &g_hdr[g_acur];
-        if (!(h->dwFlags & WHDR_DONE)) { g_audio_drops++; return; }   /* device is behind: drop */
-        int n = AUD_FRAMES - g_afill;
-        if (n > frames) n = frames;
-        memcpy(g_abuf[g_acur] + g_afill * 2, s, (size_t)n * 4);
-        g_afill += n; s += n * 2; frames -= n;
-        if (g_afill == AUD_FRAMES) {
-            /* Running slower than real time, the device would play out its
-             * queue and fall silent between buffers: loud crackling. When
-             * fewer than three buffers are queued, play this one twice
-             * instead. Its tail is crossfaded into its own start so the
-             * repeat joins without a click, and the copy ends where the
-             * next buffer begins. The pitch stays; the tempo slows. */
-            int queued = 0;
-            for (int i = 0; i < AUD_BUFS; i++) if (!(g_hdr[i].dwFlags & WHDR_DONE)) queued++;
-            WAVEHDR *h2 = &g_hdr[(g_acur + 1) % AUD_BUFS];
-            int stretch = g_audio_ok && queued < 3 && (h2->dwFlags & WHDR_DONE);
-            if (stretch) {
-                int16_t *b = g_abuf[g_acur], *c = g_abuf[(g_acur + 1) % AUD_BUFS];
-                memcpy(c, b, sizeof g_abuf[0]);
-                for (int i = 0; i < AUD_XFADE; i++) {   /* b's tail fades into b's start */
-                    int j = AUD_FRAMES - AUD_XFADE + i;
-                    for (int ch = 0; ch < 2; ch++)
-                        b[j * 2 + ch] = (int16_t)((b[j * 2 + ch] * (AUD_XFADE - i) + c[i * 2 + ch] * i) / AUD_XFADE);
-                }
-                g_audio_stretched++;
-            }
-            for (int k = 0; k <= stretch; k++) {
-                h = &g_hdr[g_acur];
-                if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_wo, h, sizeof *h);
-                h->dwFlags = 0;
-                waveOutPrepareHeader(g_wo, h, sizeof *h);
-                waveOutWrite(g_wo, h, sizeof *h);
-                g_acur = (g_acur + 1) % AUD_BUFS;
-            }
-            g_afill = 0;
-        }
+    EnterCriticalSection(&g_acs);
+    if (g_wr - g_pos > AUD_TL / 2) { g_pos = g_wr - AUD_TARGET; g_fade = 0; }   /* the player was starved of CPU: catch up */
+    for (int i = 0; i < frames; i++, g_wr++) {
+        g_tl[(g_wr & (AUD_TL - 1)) * 2] = s[i * 2];
+        g_tl[(g_wr & (AUD_TL - 1)) * 2 + 1] = s[i * 2 + 1];
     }
+    LeaveCriticalSection(&g_acs);
 }
 
 /* Native crashes (e.g. stack overflow in generated code): log where, then
