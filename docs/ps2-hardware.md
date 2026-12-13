@@ -66,7 +66,7 @@ not included in this repository).
 | IPU_FROM (3), IPU_TO (4) | implemented | R8: one quadword at a time through `ipu_fifo_read` / `ipu_fifo_write`; an empty output FIFO or a full input FIFO stalls the channel (retried). While a command runs, the IPU also calls `dmac_ipu_pump` so the two 8-quadword FIFOs do not limit throughput to one slice per 8 quadwords. Chain mode works on channel 4; channel 3 is normal mode only |
 | SIF0/1/2 channels | implemented | see the IOP section |
 | MFIFO, stall control, cycle stealing, channel priority | missing | registers stored only |
-| Timing | approximate | one quadword per bus cycle (147.456 MHz), bursts of 8 per channel in turn; tag read 1 cycle; real memory latency is not modelled |
+| Timing | approximate | one quadword per bus cycle (147.456 MHz), bursts of 8 per channel in turn; tag read 1 cycle; real memory latency is not modelled; the DMAC runs after every 500 EE cycles, so a transfer starts at most that late (it ran after the EE's whole 20000-cycle slice before: the test disc started a 128-quadword copy into the scratchpad without waiting for it, wrote pointers into the same area about 1400 cycles later, and the late copy landed on them, so its bone code read a garbage pointer after the memory card prompt) |
 
 ## Timers
 
@@ -138,7 +138,7 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 | Undefined VIFcode | approximate | sets ER1; unless ERR.ME1 is set it raises the interrupt and stalls like an i bit; MPG is code 0x4A (the test emitter's 0x46 is not used) |
 | VIF1 local-to-host (STAT.FDR, DMA channel 1 DIR 0, FIFO read) | approximate | a doubleword pair per quadword straight from `gs_read_hwreg`; FDR is not required, FQC does not count the data waiting in the GS |
 | DMAtag ER0 (mismatch), MFIFO, DMA stalling by STAT.FDR, double buffering checks against UNPACK overflow, VU data memory busy during an XGKICK | missing | |
-| Timing | approximate | commands take no time; they run when the data arrives or when the VU / GIF they wait for is done (`vif_run`; DMA, VU and VIF run in 40 sub-steps of each 20000-cycle slice, `PCX_SUBSTEPS=1` for one pass: with one pass a game that starts a VU1 program per mesh was capped at one program per slice, which made the test disc's title screen show a new picture every 26 VBlanks instead of every 5) |
+| Timing | approximate | commands take no time; they run when the data arrives or when the VU / GIF they wait for is done (`vif_run`; DMA, VU and VIF run in 40 sub-steps of each 20000-cycle slice, each sub-step after the EE's own 500 cycles, `PCX_SUBSTEPS=1` for one pass: with one pass a game that starts a VU1 program per mesh was capped at one program per slice, which made the test disc's title screen show a new picture every 26 VBlanks instead of every 5) |
 
 ## HLE kernel (no BIOS)
 

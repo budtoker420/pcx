@@ -169,13 +169,17 @@ static void ps2_run(void) {
         /* VBLANK ends at the start of the frame and starts at its end (the blanking length is approximate) */
         gs_vblank(0); timer_vblank(0); iop_vblank(0);
         for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
-            if (!g_ee.idle) ee_run_slice(slice);
-            timer_run(slice);
             /* DMA, VU and VIF hand data to each other: a VIF1 packet waits for the VU1 program before it, a DMA chain waits
              * for room in the VIF FIFO (eight quadwords). One pass per slice let a short VU1 program cost a whole slice
              * (68 us, 10000 VU cycles) however few cycles it needed, which capped a game that starts a program per
-             * mesh at one mesh per slice. The three run in sub-steps of the slice instead. */
-            for (int k = 0; k < g_substeps; k++) { dmac_run(slice / g_substeps); vu_run(slice / g_substeps); vif_run(slice / g_substeps); }
+             * mesh at one mesh per slice. The three run in sub-steps of the slice instead, each after the EE's own share:
+             * with the EE running the whole slice first, a DMA it started could land up to 20000 cycles late, on top of
+             * data the program had written after starting it (on the console a short copy is over in a few hundred). */
+            for (int k = 0; k < g_substeps; k++) {
+                if (!g_ee.idle && !g_ee.halted) ee_run_slice(slice / g_substeps);
+                dmac_run(slice / g_substeps); vu_run(slice / g_substeps); vif_run(slice / g_substeps);
+            }
+            timer_run(slice);
             ipu_run(slice); ee_kernel_run(slice); iop_run(slice);
         }
         if (g_ee.halted || ee_kernel_ended()) {
