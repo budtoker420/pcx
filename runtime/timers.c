@@ -216,7 +216,14 @@ static void timer_event(uint64_t when) {
             (on_target && v >= t->target)) {
             if (!t->irq_fired || (t->mode & 0x40)) {
                 t->irq_fired = 1;
-                irq_raise(IRQ_TMR0 + n);
+                /* Mode bit 7: toggle mode flips the IRQ line (bit 10) at every event and
+                 * the interrupt comes when it falls (1 -> 0), so every second event.
+                 * Pulse mode pulses it low for a few cycles: the IRQ comes at every event
+                 * and bit 10 reads 1 (psx-spx "Timer Counter Mode"). */
+                if (t->mode & 0x80) {
+                    t->mode ^= 0x400;
+                    if (!(t->mode & 0x400)) irq_raise(IRQ_TMR0 + n);
+                } else irq_raise(IRQ_TMR0 + n);
             }
         }
         timer_rebase(n, now);

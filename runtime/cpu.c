@@ -206,8 +206,20 @@ void exception_irq(CPU *c) {
 
 /* ----------------------------------------------------------------- cop0 */
 static void bp_update(const CPU *c);
+/* MFC0. Cause bit 10 (IP2) is the interrupt line itself: it reads 1 while an
+ * unmasked-or-not I_STAT bit is set against I_MASK (psx-spx "COP0 - Exception
+ * Handling": bits 10-15 are the hardware interrupt inputs, read only). */
+static uint32_t cop0_read(const CPU *c, int reg) {
+    uint32_t v = c->cop0[reg];
+    if (reg == 13 && (g_istat & g_imask)) v |= 0x400u;
+    return v;
+}
 void cop0_write(CPU *c, int reg, uint32_t v) {
     if (reg == 7) v &= 0xFF80F03Fu;   /* DCIC: bits 6-11 and 16-22 always read 0 */
+    /* SR bits 6-7, 23-24 and 26-27 are always 0 (psx-spx "COP0 Register 12"). Cause: only the
+     * software interrupt bits 8-9 are writable; the rest (code, IP2, CE, BT, BD) are read only. */
+    if (reg == 12) v &= ~0x0D8000C0u;
+    if (reg == 13) v = (c->cop0[13] & ~0x300u) | (v & 0x300u);
     c->cop0[reg] = v;
     if (reg == 7) bp_update(c);
     if (reg == 12) {
@@ -748,7 +760,7 @@ static FORCEINLINE int exec_body(CPU *c, uint32_t cur, uint32_t w, uint32_t *tgt
     case 0x0F: SET(RT, IMM << 16); return K_NONE;
     case 0x10:
         COP_CHECK(0);
-        if (RS == 0) LDSET(RT, c->cop0[RD]);
+        if (RS == 0) LDSET(RT, cop0_read(c, RD));
         else if (RS == 4) cop0_write(c, RD, c->r[RT]);
         else if (RS == 0x10 && (w & 63) == 0x10) op_rfe(c);
         else if (!(RS & 0x10)) EXC(EXC_RI, 0);

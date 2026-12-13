@@ -281,7 +281,7 @@ int cdrom_open(const char *path) {
         FILE *c = fopen(path, "r");
         char line[1024];
         if (!c) { close_disc(); return 0; }
-        int cur = 0;
+        int cur = 0, file_has_index = 0;   /* an INDEX has come since the last FILE line */
         while (fgets(line, sizeof line, c)) {
             char *s = line;
             while (*s == ' ' || *s == '\t') s++;
@@ -295,6 +295,7 @@ int cdrom_open(const char *path) {
                 else strcpy(bin, q1 + 1);
                 if (!add_file(bin)) { fclose(c); close_disc(); return 0; }
                 if (!first_bin[0]) strcpy(first_bin, bin);
+                file_has_index = 0;
             } else if (strncmp(s, "TRACK", 5) == 0) {
                 int n = atoi(s + 5);
                 if (n >= 1 && n <= MAX_TRACKS) {
@@ -305,10 +306,22 @@ int cdrom_open(const char *path) {
                 }
             } else if (strncmp(s, "INDEX", 5) == 0 && cur) {
                 int idx = 0, m = 0, sec = 0, f = 0;
+                file_has_index = 1;
                 if (sscanf(s + 5, "%d %d:%d:%d", &idx, &m, &sec, &f) == 4 && idx == 1 && ndfiles)
                     tracks[cur].start = dfiles[ndfiles - 1].start + (uint32_t)((m * 60 + sec) * 75 + f);
             } else if (strncmp(s, "PREGAP", 6) == 0) {
-                LOG("disc: PREGAP in the cue sheet is not supported (track %d)", cur);
+                /* PREGAP mm:ss:ff: silence that is on the disc but not in the file. It moves the
+                 * track (and the files after it) up by its length; reads of it give zeros. Only
+                 * for a track that starts its own file: inside a file it would need a gap in the
+                 * sector map, and track 1's 2 s lead-in is not part of the absolute numbers. */
+                int m = 0, sec = 0, f = 0;
+                if (sscanf(s + 6, " %d:%d:%d", &m, &sec, &f) != 3 || !cur) continue;
+                uint32_t n = (uint32_t)((m * 60 + sec) * 75 + f);
+                if (cur > 1 && ndfiles && tracks[cur].start == dfiles[ndfiles - 1].start && !file_has_index) {
+                    dfiles[ndfiles - 1].start += n; disc_sectors += n;
+                    tracks[cur].start = dfiles[ndfiles - 1].start;
+                    LOG("disc: track %d: PREGAP of %u sectors", cur, n);
+                } else LOG("disc: PREGAP in the cue sheet is not supported here (track %d)", cur);
             }
         }
         fclose(c);
