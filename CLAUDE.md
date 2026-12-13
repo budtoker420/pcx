@@ -1,7 +1,7 @@
 # PCX project rules
 
-These apply to this repo on top of the owner's baseline rules. Where the two
-conflict, the rule here wins for this project.
+These apply to this repo on top of the owner's baseline rules. They add to the
+baseline and never override it.
 
 ## Content and legal ([docs/LEGAL.md](docs/LEGAL.md), [docs/SOURCES.md](docs/SOURCES.md))
 
@@ -50,5 +50,4 @@ conflict, the rule here wins for this project.
 ## Testing and agents
 
 - Run downloaded test programs only inside PCX. Run Python on downloads with `-I`.
-- Subagents never commit or push; the main session reviews and commits their work.
 - Never close a `pcx.exe` you did not start.
