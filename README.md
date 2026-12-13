@@ -17,9 +17,10 @@ game's code into native x64 code on first launch is planned.
 PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
-boot, but games are not playable yet: the first test disc shows its boot
-screen, plays its 3D intro with sound, reaches its title screen and, with
-Start, its main menu.
+boot, but games are not playable yet: the first test disc plays its 3D intro
+with sound, goes through its title screen and main menu, formats a memory card
+and creates its save file (or skips saving), plays the new-game cutscene and
+reaches gameplay with the player character under control, far below real speed.
 
 | Round | Part | Status |
 |---|---|---|
@@ -29,24 +30,29 @@ Start, its main menu.
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
-| R7 | GS completeness: the test disc in game | in progress: the test disc plays its 3D intro with sound and reaches its title screen and main menu; about 3x faster (36 fps) |
+| R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player character falls through the ground |
 | R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
-| R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
+| R9+ | Speed (VU1 recompiler) and a Direct3D 11 GS renderer | in progress: the VU1 recompiler is being written |
 
 ### Current roadblocks
 
-- **Beyond the main menu is untested.** Start at the title now reaches the
-  menu: the game's pad module sets up the DualShock 2 and polls it every
-  frame (the controller port's status register had reported a connected pad
-  as failed). Starting a new game has not been tried yet.
-- **Not checked in detail yet.** The intro and title are drawn in 3D with
-  sound, but the picture has not been compared with a real console; some
-  textures and edges may be wrong.
-- **Speed.** The test disc runs at about 36 frames per second in a window
-  (real speed is 60), up from 11 after R7's speed work. Full speed is planned
-  with the translator (R9+).
-- **Untested by a game.** The test disc now finds and reads its memory card,
-  but no game has saved yet or played a video.
+- **Falling through the ground.** Once gameplay starts, the player character
+  drops through the level and the game keeps respawning it. Being worked on.
+- **Speed.** The status line now counts what the game really shows: about
+  4-6 pictures per second at the title in a window (real speed is 25-60,
+  depending on the game). Emulating one VBlank takes about 30 ms on the main
+  thread (the budget is 16.7 ms), half of it in the VU1 interpreter, and the
+  software GS renderer needs about 20 ms per VBlank on its own thread. The VU1
+  recompiler and a Direct3D 11 GS renderer are the planned cures. Until then a
+  short key press is held until the game has drawn 2 new pictures, so it is
+  not lost between two pad reads.
+- **Slow memory card writes.** Formatting a card and creating the test disc's
+  save file take a few minutes; the card's byte timing is an assumption.
+- **Not checked in detail yet.** The picture has not been compared with a real
+  console. Black specks in text (a depth rounding error) are fixed; reports of
+  dark dots on distant scenery and black streaks in fast camera moves are not
+  reproduced yet.
+- **Untested by a game.** No game has played a video yet.
 
 ps2autotests (real-console results): 53 of 55 programs match. The other two
 differ only in the last bit of a few results (one FPU square-root row and some
@@ -155,7 +161,7 @@ build\
   pcx.exe          the program
   pcx.ini          settings and the identified-disc cache (created on first start)
   games\ps1\<Game>\      your PlayStation disc images, one folder per game
-  games\ps2\<Game>\      PlayStation 2 disc images (they boot, not playable yet)
+  games\ps2\<Game>\      PlayStation 2 disc images (work in progress, not playable yet)
   saves\<serial>\        memory cards, one per title (created when a game saves)
   logs\<serial>\         log and screenshots per title (created when a game runs)
 ```
@@ -176,8 +182,8 @@ game starts directly. `pcx.exe <disc.cue>` or
 The platform is read from the disc's `SYSTEM.CNF` (`BOOT2` is a PlayStation 2
 disc, `BOOT` a PlayStation disc), not from the folder. PlayStation 2 discs
 (`.iso` with 2048-byte sectors, or a raw 2352-byte `.bin`/`.cue` CD) are
-listed with their serial and marked "PS2"; choosing one boots it (not
-playable yet, see PlayStation 2 progress). Identifying a disc reads only
+listed with their serial and marked "PS2"; choosing one boots it (work in
+progress, not playable yet, see PlayStation 2 progress). Identifying a disc reads only
 `SYSTEM.CNF` and the directory records.
 
 ## Profiles (optional)
