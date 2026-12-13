@@ -27,7 +27,9 @@ static uint32_t g_seen[256];
 static int g_nseen;
 static void log_once(const char *what, uint32_t a, int size, uint64_t v) {
     for (int i = 0; i < g_nseen; i++) if (g_seen[i] == (a ^ (uint32_t)(what[0] << 24))) return;
-    if (g_nseen < 256) g_seen[g_nseen++] = a ^ (uint32_t)(what[0] << 24);
+    if (g_nseen == 256) return;   /* a runaway copy through a bad pointer would otherwise log every access */
+    g_seen[g_nseen++] = a ^ (uint32_t)(what[0] << 24);
+    if (g_nseen == 256) { LOG("ee: 256 unhandled addresses logged; further ones are not"); return; }
     LOG("ee: unhandled %s %08X (%d bytes) %llX", what, a, size, (unsigned long long)v);
 }
 

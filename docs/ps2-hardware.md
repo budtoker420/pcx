@@ -96,7 +96,7 @@ not included in this repository).
 | --- | --- | --- |
 | 32 MB RAM; kseg0/kseg1; 0x20000000 uncached and 0x30000000 uncached-accelerated views | implemented | |
 | 16 KB scratchpad at 0x70000000 | implemented | |
-| I/O window 0x10000000: INTC (STAT, MASK), SIO TX (0x1000F180 to the console), DMAC and timer registers | partial | see the DMAC and timers tables; any other register is logged once and reads 0 |
+| I/O window 0x10000000: INTC (STAT, MASK), SIO TX (0x1000F180 to the console), DMAC and timer registers | partial | see the DMAC and timers tables; any other register is logged once and reads 0 (unmapped addresses too, the first 256 of them: a copy through a garbage pointer no longer logs every quadword) |
 | SIF registers (0x1000F2xx and the kernel SifSetReg/SifGetReg) | implemented | shared with the IOP's 0x1D000000 block; see the IOP section |
 | VU memories (0x11000000), GS registers (0x12000000), IOP RAM window, BIOS ROM window | partial | plain storage, zeros or log-once; no function |
 | RAM above 32 MB, mirrors | missing | |
