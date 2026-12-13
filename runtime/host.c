@@ -409,6 +409,34 @@ static int script_active(int i) {
     return d - k * g_script[i].every < g_script[i].hold;
 }
 
+/* Held key presses. A game reads the pad once per picture it draws; below real speed
+ * that can be once every 15 VBlanks, so a quick tap (a keyboard press is ~100 ms) would
+ * start and end between two reads and never be seen. Once a button goes down it stays
+ * reported until it is released and the game has shown 2 new pictures since, so at
+ * least one read saw it. The wait is capped at HOLD_MAX VBlanks of emulated time (a
+ * game that redraws nothing must not see a long press, which menus auto-repeat). A
+ * core that never reports pictures (PS1, which runs at real speed) gets no wait. */
+#define HOLD_PICTURES 2
+#define HOLD_MAX 45
+static unsigned g_pic_count;
+static int g_pic_reported;
+void host_picture_shown(void) { g_pic_count++; g_pic_reported = 1; }
+
+static uint16_t hold_presses(uint16_t live) {
+    static uint16_t prev, held;
+    static unsigned pic_at[16];
+    static int frame_at[16];
+    for (int b = 0; b < 16; b++) {
+        uint16_t m = (uint16_t)(1u << b);
+        if ((live & m) && !(prev & m)) { held |= m; pic_at[b] = g_pic_count; frame_at[b] = g_frame_no; }
+        else if ((held & m) && !(live & m)
+                 && (!g_pic_reported || g_pic_count - pic_at[b] >= HOLD_PICTURES || g_frame_no - frame_at[b] >= HOLD_MAX))
+            held &= (uint16_t)~m;
+    }
+    prev = live;
+    return live | held;
+}
+
 void host_poll(PadState *p) {
     uint16_t pressed = 0;
     for (int i = 0; i < g_script_n; i++)
@@ -455,7 +483,7 @@ void host_poll(PadState *p) {
             p->analog = 1;
         }
     }
-    p->buttons = (uint16_t)~pressed;
+    p->buttons = (uint16_t)~hold_presses(pressed);
 }
 
 /* -------------------------------------------------------------- audio */

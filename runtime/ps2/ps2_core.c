@@ -200,7 +200,7 @@ static void ps2_present(HostFrame *f, int capture) {
     (void)capture;
     gs_present(f);
     uint64_t h = hash_picture(f->px, (size_t)f->w * f->h);
-    if (h != g_pic_hash) { g_pic_hash = h; g_pictures++; }
+    if (h != g_pic_hash) { g_pic_hash = h; g_pictures++; host_picture_shown(); }
 }
 
 static void ps2_stats(char *out, int n) { snprintf(out, n, "%s | ee pc=%08X", g_stats_text, g_ee.pc); }

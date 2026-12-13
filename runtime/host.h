@@ -22,6 +22,7 @@ typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; 
 
 /* ---- services the host gives a core */
 void host_poll(PadState *p0);
+void host_picture_shown(void);                 /* the displayed image changed: a short key press is held until the game has drawn 2 */
 void host_present(void);                       /* the core's frame is ready: present it */
 void host_audio_push(const int16_t *stereo, int frames);   /* 44.1 kHz */
 void host_frame_pace(void);                    /* once per emulated video frame */
