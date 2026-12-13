@@ -117,18 +117,19 @@ static void apply_mac(Vu *u, uint32_t mac) {
     any |= (mac & 0x0F00) ? 4u : 0; any |= (mac & 0xF000) ? 8u : 0;
     u->status = (u->status & 0xFF0) | any | (any << 6);   /* the sticky flags (6-9) keep what they had */
 }
-static void pump(Vu *u) {   /* land everything whose time has come */
-    while (u->pq_n && u->pq[u->pq_head].rdy <= u->cyc) {
+static void pump_at(Vu *u, uint64_t cyc) {   /* land everything whose time has come by cycle cyc */
+    while (u->pq_n && u->pq[u->pq_head].rdy <= cyc) {
         VuPend *p = &u->pq[u->pq_head];
         if (p->kind == 1) apply_mac(u, p->mac); else u->clip = ((u->clip << 6) | p->clip) & 0xFFFFFF;
         u->pq_head = (u->pq_head + 1) & 15; u->pq_n--;
     }
-    if (u->q_busy && u->cyc >= u->q_rdy) {
+    if (u->q_busy && cyc >= u->q_rdy) {
         u->q = u->q_new; u->q_busy = 0;
         u->status = (u->status & ~0x30u) | u->q_flg | (u->q_flg << 6);
     }
-    if (u->p_busy && u->cyc >= u->p_rdy) { u->p = u->p_new; u->p_busy = 0; }
+    if (u->p_busy && cyc >= u->p_rdy) { u->p = u->p_new; u->p_busy = 0; }
 }
+static void pump(Vu *u) { pump_at(u, u->cyc); }
 static void drain(Vu *u) { u->cyc += 32; pump(u); }
 
 /* ------------------------------------------------------------ data memory */
@@ -178,7 +179,7 @@ static void vreg_wr(Vu *u, int n, uint32_t v) {
 static int lmask(int dest) { return ((dest & 8) >> 3) | ((dest & 4) >> 1) | ((dest & 2) << 1) | ((dest & 1) << 3); }   /* dest field (x = 8) to lane bits (x = 1) */
 
 /* ------------------------------------------------------------ upper instructions */
-typedef struct { int fd, acc, lm, mac_upd, clip_upd, clip; uint32_t v[4], mac; } UpRes;
+typedef VuUpRes UpRes;
 enum { K_ADD, K_SUB, K_MUL, K_MADD, K_MSUB, K_MAX, K_MINI };
 enum { S_I = 4, S_Q = 5, S_FT = 6 };
 
@@ -310,6 +311,13 @@ static uint32_t f_exp(uint32_t x) {
     return e >= 3.4028236692093846e38 ? 0 : fromd(e);
 }
 
+/* the checker (vu_jit.c) records the kicks of a block; in its reference run they are not sent */
+int g_vu_ref; uint32_t g_vu_kicks[VU_KICK_LOG]; int g_vu_nkicks;
+static void xgkick(uint32_t addr) {
+    if (g_vu_ref) { if (g_vu_nkicks < VU_KICK_LOG) g_vu_kicks[g_vu_nkicks] = addr; g_vu_nkicks++; if (g_vu_ref == 2) return; }
+    gif_path1_kick(addr);
+}
+
 static void fdiv_start(Vu *u, uint32_t q, uint32_t flg, int lat) {
     u->q_new = q; u->q_flg = flg; u->q_rdy = u->cyc + lat; u->q_busy = 1;
 }
@@ -401,7 +409,7 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 25 << 2 | 0: for (int l = 0; l < 4; l++) t[l] = u->p; VFW(ft, lm, t); break;         /* MFP */
         case 26 << 2 | 0: VIW(it, vif_top() & 0x3FF); break;                                      /* XTOP */
         case 26 << 2 | 1: VIW(it, vif_itop(unit) & (unit ? 0x3FF : 0xFF)); break;                 /* XITOP */
-        case 27 << 2 | 0: if (unit) gif_path1_kick((uint32_t)u->vi[is] << 4); break;              /* XGKICK */
+        case 27 << 2 | 0: if (unit) xgkick((uint32_t)u->vi[is] << 4); break;                      /* XGKICK */
         case 28 << 2 | 0: efu_set(u, f_sumsq(u->vf[fs], 3), 11); break;                           /* ESADD */
         case 28 << 2 | 1: efu_set(u, f_rcp(f_sumsq(u->vf[fs], 3)), 18); break;                    /* ERSADD */
         case 28 << 2 | 2: { uint32_t s = f_sumsq(u->vf[fs], 3); efu_set(u, iszero(s) ? 0 : ee_f_sqrt(s), 18); break; }   /* ELENG */
@@ -434,7 +442,7 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
  * EFU, the Q or P result. It depends only on the two instruction words, so it is worked out once per
  * micro-memory address and reused while the words there stay the same (the cache entry keeps the words it
  * was made from, so a program upload needs no invalidation). */
-typedef struct { uint32_t hi, lo; uint8_t valid, n, qw, pw, reg[4], lanes[4]; } Need;
+typedef VuNeed Need;
 static Need g_need[2][2048];
 static void need_decode(Need *nd, uint32_t hi, uint32_t lo) {
 #define NEED(r, ln) do { if ((r) && (ln)) { nd->reg[nd->n] = (uint8_t)(r); nd->lanes[nd->n] = (uint8_t)(ln); nd->n++; } } while (0)
@@ -492,6 +500,16 @@ static void stop(Vu *u) {
     drain(u);
 }
 
+static void break_irq(int unit) {
+    if (g_vu_ref == 2) return;   /* the checker's reference run */
+    ee_intc_raise(1u << (6 + unit)); ee_kernel_intc_irq(6 + unit);
+}
+static int dt_break(Vu *u, uint32_t hi) {   /* the D and T bits stop the unit when FBRST enables them */
+    if ((hi & 0x10000000u) && u->fb_de) { u->dbit = 1; stop(u); break_irq(u->unit); return 1; }
+    if ((hi & 0x08000000u) && u->fb_te) { u->tbit = 1; stop(u); break_irq(u->unit); return 1; }
+    return 0;
+}
+
 static void step(Vu *u) {
     int unit = u->unit;
     uint32_t pcmask = unit ? 0x7FF : 0x1FF;
@@ -515,25 +533,43 @@ static void step(Vu *u) {
     u->cyc++;
     if (u->e_slots && --u->e_slots == 0) { stop(u); return; }
     if (hi & 0x40000000u) u->e_slots = 1;
-    if ((hi & 0x10000000u) && u->fb_de) { u->dbit = 1; stop(u); ee_intc_raise(1u << (6 + unit)); ee_kernel_intc_irq(6 + unit); return; }
-    if ((hi & 0x08000000u) && u->fb_te) { u->tbit = 1; stop(u); ee_intc_raise(1u << (6 + unit)); ee_kernel_intc_irq(6 + unit); }
+    if (hi & 0x18000000u) dt_break(u, hi);
+}
+
+/* ------------------------------------------------------------ for the recompiler (vu_jit.c): its generated code calls these */
+void vu_step(Vu *u) { step(u); }
+void vu_need_decode(VuNeed *nd, uint32_t hi, uint32_t lo) { memset(nd, 0, sizeof *nd); need_decode(nd, hi, lo); }
+void vu_jx_pump(Vu *u, uint64_t cyc) { pump_at(u, cyc); }
+void vu_jx_stop(Vu *u) { stop(u); }
+int vu_jx_dt(Vu *u, uint32_t hi) { return dt_break(u, hi); }
+void vu_jx_up(Vu *u, uint32_t hi) { UpRes r; upper_exec(u, hi, &r); upper_commit(u, &r, u->cyc + 4); }
+static UpRes g_jx_tmp;   /* an upper result held back while the lower instruction of its pair reads or writes the same register */
+void vu_jx_up_tmp(Vu *u, uint32_t hi) { upper_exec(u, hi, &g_jx_tmp); }
+void vu_jx_up_commit(Vu *u) { upper_commit(u, &g_jx_tmp, u->cyc + 4); }
+void vu_jx_lo(Vu *u, uint32_t lo) { uint32_t t; lower_exec(u, lo, &t); }
+void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc) {
+    uint32_t t = 0;
+    u->pc = pc;   /* what the branch and link offsets count from */
+    if (lower_exec(u, lo, &t)) { u->br_pending = 1; u->br_target = t; }
 }
 
 void vu_reset(void) {
+    vu_jit_reset();
     memset(g_micro0, 0, sizeof g_micro0); memset(g_data0, 0, sizeof g_data0);
     memset(g_micro1, 0, sizeof g_micro1); memset(g_data1, 0, sizeof g_data1);
     memset(g_vu, 0, sizeof g_vu);
     for (int i = 0; i < 2; i++) { g_vu[i].unit = i; g_vu[i].vf[0][3] = ONE; }
 }
-uint8_t *vu_micro_mem(int unit) { return unit ? g_micro1 : g_micro0; }
+uint8_t *vu_micro_mem(int unit) { vu_jit_dirty(unit); return unit ? g_micro1 : g_micro0; }   /* the caller writes it */
 uint8_t *vu_data_mem(int unit) { return unit ? g_data1 : g_data0; }
+const uint32_t *vu_micro_words(int unit) { return (const uint32_t *)(unit ? g_micro1 : g_micro0); }   /* read only */
 
 uint8_t *vu_ee_ptr(uint32_t off, uint32_t len) {
     uint8_t *base; uint32_t size, o = off & 0x3FFF;
     switch ((off >> 14) & 3) {
-    case 0: base = g_micro0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; break;   /* VU0's memories repeat every 4 KB */
+    case 0: base = g_micro0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; vu_jit_dirty(0); break;   /* VU0's memories repeat every 4 KB */
     case 1: base = g_data0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; break;
-    case 2: base = g_micro1; size = VU1_MEM_SIZE; break;
+    case 2: base = g_micro1; size = VU1_MEM_SIZE; vu_jit_dirty(1); break;   /* (a read marks the code as changed too) */
     default: base = g_data1; size = VU1_MEM_SIZE; break;
     }
     return o + len <= size ? base + o : NULL;
@@ -554,7 +590,8 @@ void vu_run(int ee_cycles) {
         u->bud += ee_cycles / 2;   /* a VU instruction pair takes two of the EE-side cycles counted here */
         while (u->running && u->bud > 0) {
             uint64_t c0 = u->cyc;
-            step(u);
+            /* a recompiled block runs from a clean pair boundary and stops where the budget runs out, as step() would */
+            if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud)) step(u);
             u->bud -= (int64_t)(u->cyc - c0);
         }
     }
@@ -562,7 +599,12 @@ void vu_run(int ee_cycles) {
 
 void vu0_wait(void) {
     Vu *u = &g_vu[0];
-    for (int n = 0; u->running && n < (1 << 22); n++) step(u);
+    for (int n = 0; u->running && n < (1 << 22); ) {
+        int k = 0;
+        if (g_vu_jit && !u->br_pending && !u->e_slots && n <= (1 << 22) - VU_JIT_MAXLEN) k = vu_jit_run(u, UINT64_MAX);
+        if (!k) { step(u); k = 1; }
+        n += k;
+    }
     if (u->running) { stop(u); LOG("vu: VU0 program did not end"); }
 }
 

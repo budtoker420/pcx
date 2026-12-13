@@ -31,3 +31,30 @@ void vu0_ctc(int n, uint32_t v);
 void vu0_cop2(uint32_t op);                   /* vu0_macro.c: COP2 opcode 18 */
 void vu0_lqc2(uint32_t op);
 void vu0_sqc2(uint32_t op);
+
+/* micro mode internals shared by the interpreter (vu.c) and the recompiler (vu_jit.c) */
+typedef struct { int fd, acc, lm, mac_upd, clip_upd, clip; uint32_t v[4], mac; } VuUpRes;   /* an upper result before it is written */
+typedef struct { uint32_t hi, lo; uint8_t valid, n, qw, pw, reg[4], lanes[4]; } VuNeed;     /* what a pair waits for (vu.c: need_decode) */
+void vu_step(Vu *u);                           /* the interpreter: one instruction pair */
+const uint32_t *vu_micro_words(int unit);      /* micro memory for reading (vu_micro_mem marks it as written) */
+void vu_need_decode(VuNeed *nd, uint32_t hi, uint32_t lo);
+void vu_jx_pump(Vu *u, uint64_t cyc);          /* land the flag, Q and P results due by cycle cyc */
+void vu_jx_stop(Vu *u);
+int vu_jx_dt(Vu *u, uint32_t hi);              /* the D/T bit check of step(): 1 if the unit stopped */
+void vu_jx_up(Vu *u, uint32_t hi);             /* upper instruction, result written at once */
+void vu_jx_up_tmp(Vu *u, uint32_t hi);         /* upper instruction, result held until vu_jx_up_commit */
+void vu_jx_up_commit(Vu *u);
+void vu_jx_lo(Vu *u, uint32_t lo);             /* lower instruction other than a branch */
+void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc);/* a branch at pc: sets br_pending/br_target when taken */
+#define VU_KICK_LOG 64
+extern int g_vu_ref;                           /* checker: 1 records XGKICKs, 2 also drops them and the D/T interrupts (reference run) */
+extern uint32_t g_vu_kicks[VU_KICK_LOG];
+extern int g_vu_nkicks;
+
+/* the recompiler: vu_jit.c */
+#define VU_JIT_MAXLEN 64                       /* most pairs in one block */
+extern int g_vu_jit;                           /* 1 unless PCX_VU_INTERP=1 */
+void vu_jit_reset(void);
+void vu_jit_dirty(int unit);                   /* micro memory may have been written */
+int vu_jit_run(Vu *u, uint64_t limit);         /* run one block from u->pc (no branch or E bit pending) until cyc >= limit;
+                                                  returns the pairs run, 0 if it could not */

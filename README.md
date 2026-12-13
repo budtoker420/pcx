@@ -254,6 +254,9 @@ Games run without one. Profiles are not kept in git: write your own in
   made, to test the fall-back to the software renderer), `PSX_D3D_FALLBACKS=1` (use the fallback formats, fills
   and run-time shader compilation, to test them on a GPU that does not need
   them).
+- PlayStation 2 vector units: `PCX_VU_INTERP=1` runs VU micro programs on the
+  interpreter instead of the recompiler, `PCX_VU_CHECK=1` runs every
+  recompiled block in both and logs the first difference.
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
   word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
   with `PSX_CD_RAW=1`, `PSX_SPU_RAW=1` (writes the mixed audio output,
