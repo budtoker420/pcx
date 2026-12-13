@@ -56,6 +56,7 @@ pcx.ini
 .vscode/
 *.user
 .claude/settings.local.json
+CLAUDE.local.md
 
 # Private list of names the release audit looks for
 tools/audit.local.txt
