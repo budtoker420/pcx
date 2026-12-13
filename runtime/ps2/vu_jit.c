@@ -6,7 +6,7 @@
  * time is worked out once per block where it can be proven to give the same
  * answer (analyse()). Blocks are cached by start address and checked against
  * the micro memory words they were made from after anything wrote there.
- * PCX_VU_INTERP=1 runs the interpreter only; PCX_VU_CHECK=1 runs every block
+ * PCX_VU_INTERP=1 runs the interpreter only; PCX_VU_CHECK=1 runs every call
  * in both and logs the first difference (registers, flags, pipeline, data
  * memory, XGKICKs, cycles). */
 #include <stddef.h>
@@ -27,9 +27,9 @@ static int g_check;
 #define MAX_VERSIONS 8           /* blocks kept per start address (programs uploaded in turn to the same place) */
 
 typedef struct JBlock {
+    uint32_t epoch, len;         /* epoch: g_epoch[unit] when last found to match micro memory */
+    const void *body;            /* the code (the generated code reads epoch and body) */
     struct JBlock *next;         /* other code that was at this address */
-    uint32_t epoch, len;
-    int (*fn)(Vu *u, uint64_t limit);
     uint32_t words[2 * VU_JIT_MAXLEN];   /* lo, hi of each pair as compiled */
 } JBlock;
 
@@ -39,6 +39,7 @@ static JBlock *g_tab[2][2048];
 static uint32_t g_epoch[2] = { 1, 1 };
 static uint64_t g_compiled;
 
+static void emit_common(void);
 static void flush_all(void) {
     for (int u = 0; u < 2; u++)
         for (int i = 0; i < 2048; i++) {
@@ -47,6 +48,7 @@ static void flush_all(void) {
             g_tab[u][i] = NULL;
         }
     g_code_used = 0;
+    emit_common();
 }
 
 void vu_jit_dirty(int unit) { g_epoch[unit & 1]++; }
@@ -71,7 +73,7 @@ void vu_jit_reset(void) {
 
 /* ------------------------------------------------------------ x64 emitter */
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
-enum { CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7 };
+enum { CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7, CC_L = 12, CC_GE = 13, CC_LE = 14, CC_G = 15 };
 typedef struct { uint8_t *p; } Em;
 
 static void e1(Em *e, unsigned b) { *e->p++ = (uint8_t)b; }
@@ -227,20 +229,205 @@ static int analyse(int unit, uint32_t start, JIns *ins) {
 }
 
 /* ------------------------------------------------------------ code generation */
-/* rbx = the Vu, r12 = the cycle limit, r13 = u->cyc (written back before every call), r14d = pairs run at exit */
+/* Registers in generated code: rbx = the Vu, rsi = its data memory, r12 = the cycle limit, r13 = u->cyc (written
+ * back before every call), r14d = pairs run so far in this call, r15 = the most pairs this call may run. A block
+ * that ends normally goes straight on to the block at the next address when that one is compiled and current
+ * (micro memory cannot change during a call), the cycle budget is not spent and r14 + VU_JIT_MAXLEN <= r15;
+ * otherwise it returns through g_exit_pump, which lands the results step() would have landed by then. */
+typedef int (*EnterFn)(Vu *u, uint64_t limit, uint64_t maxpairs, const void *body);
+static EnterFn g_enter[2];
+static uint8_t *g_exit_pump, *g_exit_stop;
+
+#define OFF_VI(n) (OFF(vi) + (n) * 2)
+#define OFF_VF(r, l) (OFF(vf) + ((r) * 4 + (l)) * 4)
+static void ld16z(Em *e, int r, int32_t d) { mem_op(e, 0, 0x0FB7, r, d); }
+static void ld16s(Em *e, int r, int32_t d) { mem_op(e, 0, 0x0FBF, r, d); }
+static void st16(Em *e, int r, int32_t d) { e1(e, 0x66); mem_op(e, 0, 0x89, r, d); }
+static void addw_i8(Em *e, int32_t d, int v) { e1(e, 0x66); mem_op(e, 0, 0x83, 0, d); e1(e, (unsigned)v & 0xFF); }
+static void alu_ri(Em *e, int ext, int r, uint32_t v) { rr(e, 0, 0x81, ext, r); e4(e, v); }   /* add 0, or 1, and 4, sub 5 */
+static void alu_rr(Em *e, unsigned op, int dst, int src) { rr(e, 0, op, src, dst); }        /* add 01, or 09, and 21, sub 29, cmp 39 */
+static void shl_ri(Em *e, int r, int n) { rr(e, 0, 0xC1, 4, r); e1(e, (unsigned)n); }
+static void mem_sa(Em *e, int w, unsigned op, int reg, int32_t d) {   /* op reg, [rsi + rax + d] */
+    rex(e, w, reg, 0); opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, 0x06); e4(e, (uint32_t)d);
+}
+static void jcc_to(Em *e, int cc, const uint8_t *t) { patch(jcc(e, cc), t); }
+static void jmp_to(Em *e, const uint8_t *t) { patch(jmp(e), t); }
+static void add_r14(Em *e, int n) { e1(e, 0x41); e1(e, 0x83); e1(e, 0xC6); e1(e, (unsigned)n); }
+static void push_all(Em *e) { e1(e, 0x53); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57); }
+static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5B); }
+
+/* the entry (one per unit, as the data memory differs) and the two exits, at the start of the code buffer */
+static void emit_common(void) {
+    Em em = { g_code }, *e = &em;
+    for (int unit = 0; unit < 2; unit++) {
+        g_enter[unit] = (EnterFn)(void *)e->p;
+        push_all(e);   /* seven pushes and 32 bytes of shadow space keep rsp 16-byte aligned at the calls */
+        e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, 0x20);
+        mov64(e, RBX, RCX); mov64(e, R12, RDX); mov64(e, R15, R8); ld64(e, R13, OFF(cyc));
+        e1(e, 0x45); e1(e, 0x31); e1(e, 0xF6);                   /* xor r14d, r14d */
+        movi64(e, RSI, (uint64_t)(uintptr_t)vu_data_mem(unit));
+        e1(e, 0x41); e1(e, 0xFF); e1(e, 0xE1);                   /* jmp r9 */
+        while ((uintptr_t)e->p & 15) e1(e, 0xCC);
+    }
+    g_exit_pump = e->p;
+    st64(e, R13, OFF(cyc));
+    mov64(e, RCX, RBX);
+    e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0xFF);           /* lea rdx, [r13 - 1]: the last pair's cycle */
+    call(e, (const void *)vu_jx_pump);
+    g_exit_stop = e->p;                                          /* the unit stopped: u->cyc is already right */
+    mov32(e, RAX, R14);
+    e1(e, 0x48); e1(e, 0x83); e1(e, 0xC4); e1(e, 0x20);
+    pop_all(e);
+    e1(e, 0xC3);
+    while ((uintptr_t)e->p & 15) e1(e, 0xCC);
+    g_code_used = (size_t)(e->p - g_code);
+}
+
 typedef struct {
     Em e;
     JIns *ins;
-    int len, synced;
+    int len, synced, unit;
     uint32_t mask;
     uint8_t *exit_at[VU_JIT_MAXLEN];      /* jump to the exit stub after pair j */
-    uint8_t *epi_at[2 * VU_JIT_MAXLEN];   /* jumps to the epilogue (the unit stopped) */
-    int nepi;
 } Gen;
 
 static void sync_cyc(Gen *g) { if (!g->synced) { st64(&g->e, R13, OFF(cyc)); g->synced = 1; } }
 static void call_u(Gen *g, const void *fn) { sync_cyc(g); mov64(&g->e, RCX, RBX); call(&g->e, fn); }
 static void call_u_imm(Gen *g, const void *fn, uint32_t a) { sync_cyc(g); mov64(&g->e, RCX, RBX); movi32(&g->e, RDX, a); call(&g->e, fn); }
+
+static void set_rdy(Em *e, int r, int lm) {   /* the lanes written by a lower instruction are ready four cycles on */
+    e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0x04);           /* lea rdx, [r13 + 4] */
+    for (int l = 0; l < 4; l++) if (lm >> l & 1) st64(e, RDX, OFF_RDY(r, l));
+}
+static void vaddr(Em *e, int reg, int32_t imm) {   /* eax = VU1 data memory offset of vi[reg] + imm */
+    if (!reg) { movi32(e, RAX, ((uint32_t)imm & 0x3FF) << 4); return; }
+    ld16z(e, RAX, OFF_VI(reg));
+    if (imm) alu_ri(e, 0, RAX, (uint32_t)imm);
+    alu_ri(e, 4, RAX, 0x3FF);
+    shl_ri(e, RAX, 4);
+}
+static void vf_from_mem(Em *e, int ft, int lm) {
+    if (lm == 15) { mem_sa(e, 0, 0x0F10, 0, 0); mem_op(e, 0, 0x0F11, 0, OFF_VF(ft, 0)); }   /* movups via xmm0 */
+    else for (int l = 0; l < 4; l++) if (lm >> l & 1) { mem_sa(e, 0, 0x8B, RDX, 4 * l); st32(e, RDX, OFF_VF(ft, l)); }
+    set_rdy(e, ft, lm);
+}
+static void mem_from_vf(Em *e, int fs, int lm) {
+    if (lm == 15) { mem_op(e, 0, 0x0F10, 0, OFF_VF(fs, 0)); mem_sa(e, 0, 0x0F11, 0, 0); }
+    else for (int l = 0; l < 4; l++) if (lm >> l & 1) { ld32(e, RDX, OFF_VF(fs, l)); mem_sa(e, 0, 0x89, RDX, 4 * l); }
+}
+
+static void emit_branch(Gen *g, const JIns *in) {
+    Em *e = &g->e;
+    uint32_t lo = in->lo;
+    int it = (lo >> 16) & 15, is = (lo >> 11) & 15;
+    uint32_t tgt = (in->pc + 1 + (uint32_t)(((int32_t)(lo << 21)) >> 21)) & g->mask, link = (in->pc + 2) & g->mask;
+    uint8_t *skip = NULL;
+    switch (lo >> 25) {
+    case 0x20: break;                                                                       /* B */
+    case 0x21: if (it) { movi32(e, RAX, link); st16(e, RAX, OFF_VI(it)); } break;          /* BAL */
+    case 0x24: case 0x25:                                                                   /* JR, JALR (target read before the link is written) */
+        ld16z(e, RAX, OFF_VI(is)); alu_ri(e, 4, RAX, g->mask); st32(e, RAX, OFF(br_target)); st32i(e, OFF(br_pending), 1);
+        if ((lo >> 25) == 0x25 && it) { movi32(e, RAX, link); st16(e, RAX, OFF_VI(it)); }
+        return;
+    case 0x28: case 0x29:                                                                   /* IBEQ, IBNE */
+        ld16z(e, RAX, OFF_VI(is)); ld16z(e, RCX, OFF_VI(it)); alu_rr(e, 0x39, RAX, RCX);
+        skip = jcc(e, (lo >> 25) == 0x28 ? CC_NE : CC_E); break;
+    default:                                                                                /* IBLTZ, IBGTZ, IBLEZ, IBGEZ */
+        ld16s(e, RAX, OFF_VI(is)); test32(e, RAX, RAX);
+        skip = jcc(e, (lo >> 25) == 0x2C ? CC_GE : (lo >> 25) == 0x2D ? CC_LE : (lo >> 25) == 0x2E ? CC_G : CC_L); break;
+    }
+    st32i(e, OFF(br_target), tgt); st32i(e, OFF(br_pending), 1);
+    if (skip) patch(skip, e->p);
+}
+
+/* the lower instruction as x64; 0 when it is left to vu_jx_lo (VU0's memory window, flags, DIV, EFU, XGKICK...) */
+static int emit_lower(Gen *g, const JIns *in) {
+    Em *e = &g->e;
+    uint32_t lo = in->lo;
+    int dest = (lo >> 21) & 15, lm = lmask(dest), ft = (lo >> 16) & 31, fs = (lo >> 11) & 31, fd = (lo >> 6) & 31;
+    int it = ft & 15, is = fs & 15, id = fd & 15, vu1 = g->unit, fsf = (lo >> 21) & 3;
+    int one = dest & 8 ? 0 : dest & 4 ? 1 : dest & 2 ? 2 : 3;   /* the lane ILW and ILWR read */
+    int32_t imm11 = ((int32_t)(lo << 21)) >> 21;
+    uint32_t imm15 = (lo & 0x7FF) | (((lo >> 21) & 15) << 11);
+    if (in->br) { emit_branch(g, in); return 1; }
+    if (!(lo & 0x80000000u)) {
+        switch (lo >> 25) {
+        case 0x00: if (!vu1) return 0; if (ft) { vaddr(e, is, imm11); vf_from_mem(e, ft, lm); } return 1;                  /* LQ */
+        case 0x01: if (!vu1) return 0; vaddr(e, it, imm11); mem_from_vf(e, fs, lm); return 1;                              /* SQ */
+        case 0x04: if (!vu1) return 0; if (it) { vaddr(e, is, imm11); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILW */
+        case 0x05: if (!vu1) return 0; vaddr(e, is, imm11); ld16z(e, RDX, OFF_VI(it));                                    /* ISW */
+            for (int l = 0; l < 4; l++) if (lm >> l & 1) mem_sa(e, 0, 0x89, RDX, 4 * l);
+            return 1;
+        case 0x08: case 0x09:                                                                                              /* IADDIU, ISUBIU */
+            if (it) { ld16z(e, RAX, OFF_VI(is)); alu_ri(e, (lo >> 25) == 0x08 ? 0 : 5, RAX, imm15); st16(e, RAX, OFF_VI(it)); }
+            return 1;
+        default: return 0;
+        }
+    }
+    switch (lo & 63) {
+    case 0x30: case 0x31: case 0x34: case 0x35:                                                                            /* IADD ISUB IAND IOR */
+        if (id) {
+            static const uint8_t op[6] = { 0x01, 0x29, 0, 0, 0x21, 0x09 };
+            ld16z(e, RAX, OFF_VI(is)); ld16z(e, RCX, OFF_VI(it)); alu_rr(e, op[(lo & 63) - 0x30], RAX, RCX); st16(e, RAX, OFF_VI(id));
+        }
+        return 1;
+    case 0x32:                                                                                                             /* IADDI */
+        if (it) { ld16z(e, RAX, OFF_VI(is)); alu_ri(e, 0, RAX, (uint32_t)(((int32_t)(lo << 21)) >> 27)); st16(e, RAX, OFF_VI(it)); }
+        return 1;
+    case 0x3C: case 0x3D: case 0x3E: case 0x3F:
+        switch (lkey(lo)) {
+        case 48:                                                                                                           /* MOVE */
+            if (ft) { for (int l = 0; l < 4; l++) if (lm >> l & 1) { ld32(e, RAX, OFF_VF(fs, l)); st32(e, RAX, OFF_VF(ft, l)); } set_rdy(e, ft, lm); }
+            return 1;
+        case 49:                                                                                                           /* MR32 */
+            if (ft) {
+                static const int rg[4] = { RAX, RCX, RDX, R8 };
+                for (int l = 0; l < 4; l++) if (lm >> l & 1) ld32(e, rg[l], OFF_VF(fs, (l + 1) & 3));
+                for (int l = 0; l < 4; l++) if (lm >> l & 1) st32(e, rg[l], OFF_VF(ft, l));
+                set_rdy(e, ft, lm);
+            }
+            return 1;
+        case 52: if (!vu1) return 0; vaddr(e, is, 0); if (ft) vf_from_mem(e, ft, lm); if (is) addw_i8(e, OFF_VI(is), 1); return 1;   /* LQI */
+        case 53: if (!vu1) return 0; vaddr(e, it, 0); mem_from_vf(e, fs, lm); if (it) addw_i8(e, OFF_VI(it), 1); return 1;         /* SQI */
+        case 54: if (!vu1) return 0; if (is) addw_i8(e, OFF_VI(is), -1); vaddr(e, is, 0); if (ft) vf_from_mem(e, ft, lm); return 1; /* LQD */
+        case 55: if (!vu1) return 0; if (it) addw_i8(e, OFF_VI(it), -1); vaddr(e, it, 0); mem_from_vf(e, fs, lm); return 1;        /* SQD */
+        case 59: case 123: return 1;                                                                                       /* WAITQ, WAITP: the stall came first */
+        case 60: if (it) { ld16z(e, RAX, OFF_VF(fs, fsf)); st16(e, RAX, OFF_VI(it)); } return 1;                           /* MTIR */
+        case 61:                                                                                                           /* MFIR */
+            if (ft) { ld16s(e, RAX, OFF_VI(is)); for (int l = 0; l < 4; l++) if (lm >> l & 1) st32(e, RAX, OFF_VF(ft, l)); set_rdy(e, ft, lm); }
+            return 1;
+        case 62: if (!vu1) return 0; if (it) { vaddr(e, is, 0); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILWR */
+        case 63: if (!vu1) return 0; vaddr(e, is, 0); ld16z(e, RDX, OFF_VI(it));                                          /* ISWR */
+            for (int l = 0; l < 4; l++) if (lm >> l & 1) mem_sa(e, 0, 0x89, RDX, 4 * l);
+            return 1;
+        default: return 0;
+        }
+    default: return 0;
+    }
+}
+
+/* the end of a block that ran to its last pair: on to the next block if possible */
+static void emit_chain(Gen *g, const JIns *in, uint32_t next) {
+    Em *e = &g->e;
+    if (!in->dslot) st32i(e, OFF(pc), next);
+    add_r14(e, g->len);
+    cmp64(e, R13, R12); jcc_to(e, CC_AE, g_exit_pump);
+    e1(e, 0x41); e1(e, 0x8D); e1(e, 0x46); e1(e, VU_JIT_MAXLEN);    /* lea eax, [r14 + VU_JIT_MAXLEN] */
+    cmp64(e, RAX, R15); jcc_to(e, CC_A, g_exit_pump);
+    if (in->dslot) {
+        ld32(e, RAX, OFF(pc));
+        movi64(e, RCX, (uint64_t)(uintptr_t)g_tab[g->unit]);
+        e1(e, 0x48); e1(e, 0x8B); e1(e, 0x0C); e1(e, 0xC1);       /* mov rcx, [rcx + rax * 8] */
+    } else {
+        movi64(e, RCX, (uint64_t)(uintptr_t)&g_tab[g->unit][next]);
+        e1(e, 0x48); e1(e, 0x8B); e1(e, 0x09);                     /* mov rcx, [rcx] */
+    }
+    e1(e, 0x48); e1(e, 0x85); e1(e, 0xC9); jcc_to(e, CC_E, g_exit_pump);   /* test rcx, rcx */
+    e1(e, 0x8B); e1(e, 0x41); e1(e, (unsigned)offsetof(JBlock, epoch));    /* mov eax, [rcx + epoch] */
+    movi64(e, RDX, (uint64_t)(uintptr_t)&g_epoch[g->unit]);
+    e1(e, 0x3B); e1(e, 0x02); jcc_to(e, CC_NE, g_exit_pump);              /* cmp eax, [rdx] */
+    e1(e, 0xFF); e1(e, 0x61); e1(e, (unsigned)offsetof(JBlock, body));    /* jmp [rcx + body] */
+}
 
 static void emit_pair(Gen *g, int j) {
     JIns *in = &g->ins[j];
@@ -254,10 +441,7 @@ static void emit_pair(Gen *g, int j) {
     if (in->obs) { sync_cyc(g); mov64(e, RCX, RBX); mov64(e, RDX, R13); call(e, (const void *)vu_jx_pump); }
     /* the pair */
     if (!in->up_nop) call_u_imm(g, in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
-    if (!in->lo_nop) {
-        if (in->br) { sync_cyc(g); mov64(e, RCX, RBX); movi32(e, RDX, in->lo); movi32(e, R8, in->pc); call(e, (const void *)vu_jx_br); }
-        else call_u_imm(g, (const void *)vu_jx_lo, in->lo);
-    }
+    if (!in->lo_nop && !emit_lower(g, in)) call_u_imm(g, (const void *)vu_jx_lo, in->lo);
     if (in->tmp) call_u(g, (const void *)vu_jx_up_commit);
     if (in->ibit) st32i(e, OFF(i), in->lo);
     if (in->dslot) {   /* the branch before decided where to go */
@@ -274,8 +458,8 @@ static void emit_pair(Gen *g, int j) {
     if (in->eslot) {   /* the pair after the E bit: the program ends */
         if (!in->dslot) st32i(e, OFF(pc), next);
         call_u(g, (const void *)vu_jx_stop);
-        movi32(e, R14, (uint32_t)j + 1);
-        g->epi_at[g->nepi++] = jmp(e);
+        add_r14(e, j + 1);
+        jmp_to(e, g_exit_stop);
         return;
     }
     if (in->dt) {
@@ -284,50 +468,33 @@ static void emit_pair(Gen *g, int j) {
         call_u_imm(g, (const void *)vu_jx_dt, in->hi);
         test32(e, RAX, RAX);
         uint8_t *p = jcc(e, CC_E);
-        movi32(e, R14, (uint32_t)j + 1);
-        g->epi_at[g->nepi++] = jmp(e);
+        add_r14(e, j + 1);
+        jmp_to(e, g_exit_stop);
         patch(p, e->p);
     }
-    if (j == g->len - 1) g->exit_at[j] = jmp(e);
-    else { cmp64(e, R13, R12); g->exit_at[j] = jcc(e, CC_AE); }
+    if (j < g->len - 1) { cmp64(e, R13, R12); g->exit_at[j] = jcc(e, CC_AE); }
+    else if (!in->br && !in->ebit) emit_chain(g, in, next);
+    else g->exit_at[j] = jmp(e);   /* a branch or E bit still pending: back to vu_run */
 }
 
-static int (*generate(int unit, uint32_t start, JIns *ins, int len, uint8_t *buf))(Vu *, uint64_t) {
+static const void *generate(int unit, JIns *ins, int len, uint8_t *buf) {
     Gen g;
     memset(&g, 0, sizeof g);
-    g.e.p = buf; g.ins = ins; g.len = len; g.mask = unit ? 0x7FF : 0x1FF;
+    g.e.p = buf; g.ins = ins; g.len = len; g.unit = unit; g.mask = unit ? 0x7FF : 0x1FF;
     Em *e = &g.e;
-    (void)start;
-    /* prologue: seven pushes and 32 bytes of shadow space keep rsp 16-byte aligned at the calls */
-    e1(e, 0x53); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57);
-    e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, 0x20);
-    mov64(e, RBX, RCX); mov64(e, R12, RDX); ld64(e, R13, OFF(cyc));
     for (int j = 0; j < len; j++) emit_pair(&g, j);
     /* exit stubs: the state step() would leave after pair j */
-    uint8_t *common[VU_JIT_MAXLEN];
-    int nc = 0;
     for (int j = 0; j < len; j++) {
         if (!g.exit_at[j]) continue;
         patch(g.exit_at[j], e->p);
         if (!ins[j].dslot) st32i(e, OFF(pc), (ins[j].pc + 1) & g.mask);
         if (ins[j].ebit) st32i(e, OFF(e_slots), 1);
-        movi32(e, R14, (uint32_t)j + 1);
-        common[nc++] = jmp(e);
+        add_r14(e, j + 1);
+        jmp_to(e, g_exit_pump);
     }
-    for (int i = 0; i < nc; i++) patch(common[i], e->p);
-    /* land the results step() would have landed by the last pair's cycle */
-    st64(e, R13, OFF(cyc));
-    mov64(e, RCX, RBX);
-    e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0xFF);   /* lea rdx, [r13 - 1] */
-    call(e, (const void *)vu_jx_pump);
-    for (int i = 0; i < g.nepi; i++) patch(g.epi_at[i], e->p);
-    mov32(e, RAX, R14);
-    e1(e, 0x48); e1(e, 0x83); e1(e, 0xC4); e1(e, 0x20);
-    e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5B);
-    e1(e, 0xC3);
+    while ((uintptr_t)e->p & 15) e1(e, 0xCC);
     g_code_used += (size_t)(e->p - buf);
-    g_code_used = (g_code_used + 15) & ~(size_t)15;
-    return (int (*)(Vu *, uint64_t))(void *)buf;
+    return buf;
 }
 
 static JBlock *compile(int unit, uint32_t pc) {
@@ -338,7 +505,7 @@ static JBlock *compile(int unit, uint32_t pc) {
     b->len = (uint32_t)len;
     for (int j = 0; j < len; j++) { b->words[2 * j] = ins[j].lo; b->words[2 * j + 1] = ins[j].hi; }
     uint8_t *buf = g_code + g_code_used;
-    b->fn = generate(unit, pc, ins, len, buf);
+    b->body = generate(unit, ins, len, buf);
     FlushInstructionCache(GetCurrentProcess(), buf, (SIZE_T)(g_code + g_code_used - buf));
     g_compiled++;
     return b;
@@ -405,51 +572,52 @@ static int diff_vu(const Vu *a, const Vu *b, char *out, size_t n) {
 
 static uint64_t g_checked, g_differ;
 
-static int check_block(Vu *u, JBlock *b, uint64_t limit) {
-    static Vu s_vu[2], r_vu[2];
-    static uint8_t s_mem[VU1_MEM_SIZE], r_mem[VU1_MEM_SIZE];
-    static uint32_t r_kicks[VU_KICK_LOG];
+/* The recompiled code runs first, on the live state but with its XGKICKs and D/T interrupts held back (g_vu_ref 2),
+ * chaining as usual; then the state goes back and the interpreter runs the same pairs for real (stopping earlier if
+ * the unit stops or the budget runs out), so in this mode the interpreter drives the machine. */
+static int check_block(Vu *u, JBlock *b, uint64_t limit, uint32_t maxpairs) {
+    static Vu s_vu[2], j_vu[2];
+    static uint8_t s_mem[VU1_MEM_SIZE], j_mem[VU1_MEM_SIZE];
+    static uint32_t j_kicks[VU_KICK_LOG];
     int unit = u->unit;
     uint8_t *dm = vu_data_mem(unit);
     size_t dsz = unit ? VU1_MEM_SIZE : VU0_MEM_SIZE;
     uint32_t pc0 = u->pc;
     memcpy(s_vu, g_vu, sizeof g_vu); memcpy(s_mem, dm, dsz);
-    /* the reference: the interpreter, stopping where the block stops */
     g_vu_ref = 2; g_vu_nkicks = 0;
-    int n = 0;
-    do { vu_step(u); n++; } while (u->running && n < (int)b->len && u->cyc < limit);
-    int rk = g_vu_nkicks;
-    memcpy(r_kicks, g_vu_kicks, sizeof r_kicks);
-    memcpy(r_vu, g_vu, sizeof g_vu); memcpy(r_mem, dm, dsz);
+    int k = g_enter[unit](u, limit, maxpairs, b->body);
+    int jk = g_vu_nkicks;
+    memcpy(j_kicks, g_vu_kicks, sizeof j_kicks);
+    memcpy(j_vu, g_vu, sizeof g_vu); memcpy(j_mem, dm, dsz);
     memcpy(g_vu, s_vu, sizeof g_vu); memcpy(dm, s_mem, dsz);
-    /* the block, for real */
     g_vu_ref = 1; g_vu_nkicks = 0;
-    int k = b->fn(u, limit);
+    int n = 0;
+    do { vu_step(u); n++; } while (u->running && n < k && u->cyc < limit);
     g_vu_ref = 0;
     char msg[160];
     msg[0] = 0;
     if (k != n) snprintf(msg, sizeof msg, "pairs run jit %d ref %d", k, n);
-    else if (diff_vu(&g_vu[unit], &r_vu[unit], msg, sizeof msg)) {}
-    else if (!unit && diff_vu(&g_vu[1], &r_vu[1], msg + 4, sizeof msg - 4)) memcpy(msg, "VU1 ", 4);
-    else if (memcmp(dm, r_mem, dsz)) {
+    else if (diff_vu(&j_vu[unit], &g_vu[unit], msg, sizeof msg)) {}
+    else if (!unit && diff_vu(&j_vu[1], &g_vu[1], msg + 4, sizeof msg - 4)) memcpy(msg, "VU1 ", 4);
+    else if (memcmp(dm, j_mem, dsz)) {
         size_t o = 0;
-        while (o < dsz && dm[o] == r_mem[o]) o++;
+        while (o < dsz && dm[o] == j_mem[o]) o++;
         snprintf(msg, sizeof msg, "data memory at %zX", o);
-    } else if (g_vu_nkicks != rk || memcmp(g_vu_kicks, r_kicks, sizeof(uint32_t) * (size_t)(rk < VU_KICK_LOG ? rk : VU_KICK_LOG)))
-        snprintf(msg, sizeof msg, "XGKICKs jit %d ref %d", g_vu_nkicks, rk);
+    } else if (g_vu_nkicks != jk || memcmp(g_vu_kicks, j_kicks, sizeof(uint32_t) * (size_t)(jk < VU_KICK_LOG ? jk : VU_KICK_LOG)))
+        snprintf(msg, sizeof msg, "XGKICKs jit %d ref %d", jk, g_vu_nkicks);
     g_checked++;
     if (msg[0]) {
         g_differ++;
-        if (g_differ <= 100) LOG("vu check: VU%d block at %03X (%u pairs, start cycle %llu, limit %llu): %s",
+        if (g_differ <= 100) LOG("vu check: VU%d from %03X (block of %u pairs, start cycle %llu, limit %llu): %s",
                                  unit, pc0, b->len, (unsigned long long)s_vu[unit].cyc, (unsigned long long)limit, msg);
     }
-    if (!(g_checked & (g_checked - 1)) || !(g_checked & ((1u << 20) - 1))) LOG("vu check: %llu blocks compared, %llu differed, %llu compiled",
+    if (!(g_checked & (g_checked - 1)) || !(g_checked & ((1u << 20) - 1))) LOG("vu check: %llu runs compared, %llu differed, %llu blocks compiled",
                                              (unsigned long long)g_checked, (unsigned long long)g_differ, (unsigned long long)g_compiled);
-    return k;
+    return n;
 }
 
 /* ------------------------------------------------------------ running */
-int vu_jit_run(Vu *u, uint64_t limit) {
+int vu_jit_run(Vu *u, uint64_t limit, uint32_t maxpairs) {
     int unit = u->unit;
     uint32_t pc = u->pc & (unit ? 0x7FF : 0x1FF);
     JBlock *b = g_tab[unit][pc];
@@ -457,6 +625,6 @@ int vu_jit_run(Vu *u, uint64_t limit) {
         b = find(unit, pc);
         if (!b) return 0;
     }
-    if (g_check) return check_block(u, b, limit);
-    return b->fn(u, limit);
+    if (g_check) return check_block(u, b, limit, maxpairs);
+    return g_enter[unit](u, limit, maxpairs, b->body);
 }

@@ -591,7 +591,7 @@ void vu_run(int ee_cycles) {
         while (u->running && u->bud > 0) {
             uint64_t c0 = u->cyc;
             /* a recompiled block runs from a clean pair boundary and stops where the budget runs out, as step() would */
-            if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud)) step(u);
+            if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud, 0x7FFFFFFF)) step(u);
             u->bud -= (int64_t)(u->cyc - c0);
         }
     }
@@ -601,7 +601,7 @@ void vu0_wait(void) {
     Vu *u = &g_vu[0];
     for (int n = 0; u->running && n < (1 << 22); ) {
         int k = 0;
-        if (g_vu_jit && !u->br_pending && !u->e_slots && n <= (1 << 22) - VU_JIT_MAXLEN) k = vu_jit_run(u, UINT64_MAX);
+        if (g_vu_jit && !u->br_pending && !u->e_slots && n <= (1 << 22) - VU_JIT_MAXLEN) k = vu_jit_run(u, UINT64_MAX, (uint32_t)((1 << 22) - n));
         if (!k) { step(u); k = 1; }
         n += k;
     }

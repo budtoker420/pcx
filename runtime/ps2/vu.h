@@ -56,5 +56,6 @@ extern int g_vu_nkicks;
 extern int g_vu_jit;                           /* 1 unless PCX_VU_INTERP=1 */
 void vu_jit_reset(void);
 void vu_jit_dirty(int unit);                   /* micro memory may have been written */
-int vu_jit_run(Vu *u, uint64_t limit);         /* run one block from u->pc (no branch or E bit pending) until cyc >= limit;
+int vu_jit_run(Vu *u, uint64_t limit, uint32_t maxpairs);   /* run blocks from u->pc (no branch or E bit pending)
+                                                  until cyc >= limit, at most maxpairs (>= VU_JIT_MAXLEN) pairs;
                                                   returns the pairs run, 0 if it could not */
