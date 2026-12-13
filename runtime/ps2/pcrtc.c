@@ -71,6 +71,25 @@ void gs_present(HostFrame *f) {
             const Circuit *r = &c[ref];
             gs_read_row((int)r->psm, r->fbp * 32u, (int)r->fbw, (int)r->dbx, (int)r->dby + (frame_rep ? y >> 1 : y), w, refrow);
         }
+        if (c[ref].en && !c[ref ^ 1].en) {
+            /* One circuit on (nearly every game): its row blended with the background by the pixel's alpha (circuit
+             * 0, as below with have[1] = 0, so the colour behind is BGCOLOR) or shown as it is (circuit 1). The same
+             * results as the general loop below, without its work for the other circuit; alpha 0x80 or more leaves
+             * the colour unchanged ((cs * 128 + cd * 0) / 128 = cs). */
+            for (int x = 0; x < w; x++) {
+                uint32_t p = refrow[x], col = (p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF), out = col;
+                if (ref == 0) {
+                    int a = mmod ? alp : (int)(p >> 24);
+                    if (a > 0x80) a = 0x80;
+                    if (a < 0x80) {
+                        out = 0;
+                        for (int s = 0; s <= 16; s += 8) out |= (uint32_t)((((int)(col >> s & 0xFF)) * a + ((int)(bgc >> s & 0xFF)) * (128 - a)) / 128) << s;
+                    }
+                }
+                row[x] = out;
+            }
+            continue;
+        }
         for (int x = 0; x < w; x++) {
             uint32_t col[2]; int have[2] = { 0, 0 }, a1 = 0x80;
             int px = rdx + x * rmh, py = rdy + y * rmv;                /* the position in display (VCK/line) units */

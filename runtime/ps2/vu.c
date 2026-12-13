@@ -3,6 +3,7 @@
  * delays, branches, E bit, XGKICK, control registers and timing.
  * Contract in ps2_hw.h. Written from ps2tek (public) and checked against
  * the ps2autotests expectations recorded on real hardware. */
+#include <intrin.h>
 #include <math.h>
 #include <string.h>
 #include "ee.h"
@@ -31,10 +32,11 @@ static int ex(uint32_t x) { return (int)((x >> 23) & 255); }
 static uint64_t mant(uint32_t x) { return ex(x) ? (uint64_t)((x & 0x7FFFFF) | 0x800000) : 0; }
 static int iszero(uint32_t x) { return ex(x) == 0; }
 
-static uint32_t vpack(int s, uint64_t m, int e2) {   /* value = m * 2^e2, m > 0 truncated to 24 bits */
+static inline uint32_t vpack(int s, uint64_t m, int e2) {   /* value = m * 2^e2, m > 0 truncated to 24 bits */
     if (!m) return (uint32_t)s << 31;
-    int p = 63;
-    while (!((m >> p) & 1)) p--;
+    unsigned long hb;
+    _BitScanReverse64(&hb, m);   /* the position of the top set bit */
+    int p = (int)hb;
     int ef = e2 + p + 127;
     if (p > 23) m >>= p - 23; else m <<= 23 - p;
     if (ef >= 256) { g_ov = 1; return ((uint32_t)s << 31) | FMAX; }
@@ -254,22 +256,25 @@ static void upper_exec(Vu *u, uint32_t op, UpRes *o) {
     o->mac_upd = kind != K_MAX && kind != K_MINI;
     if (toacc) o->acc = 1; else o->fd = fd;
     uint32_t bq = src < 4 ? T[src] : src == S_I ? u->i : src == S_Q ? u->q : 0;
-    for (int l = 0; l < 4; l++) {
-        if (!(lm >> l & 1)) continue;
-        uint32_t a = S[l], b = src == S_FT ? T[l] : bq, r;
-        g_ov = g_un = 0;
-        switch (kind) {
-        case K_ADD: r = fadd(a, b); break;
-        case K_SUB: r = fsub(a, b); break;
-        case K_MUL: r = fmul(a, b); break;
-        case K_MADD: r = fmul(a, b); if (!g_ov) r = fadd(u->acc[l], r); break;
-        case K_MSUB: r = fmul(a, b); if (g_ov) r ^= 0x80000000u; else r = fsub(u->acc[l], r); break;
-        case K_MAX: r = fkey(a) > fkey(b) ? a : b; break;
-        default: r = fkey(a) < fkey(b) ? a : b; break;
-        }
-        o->v[l] = r;
-        if (o->mac_upd) lane_flags(r, l, &o->mac);
+    /* one loop per operation (the same per-lane work as a switch inside a single loop, without the switch per lane) */
+#define LANES(EXPR) for (int l = 0; l < 4; l++) { \
+        if (!(lm >> l & 1)) continue; \
+        uint32_t a = S[l], b = src == S_FT ? T[l] : bq, r; \
+        g_ov = g_un = 0; \
+        EXPR; \
+        o->v[l] = r; \
+        if (o->mac_upd) lane_flags(r, l, &o->mac); \
     }
+    switch (kind) {
+    case K_ADD: LANES(r = fadd(a, b)) break;
+    case K_SUB: LANES(r = fsub(a, b)) break;
+    case K_MUL: LANES(r = fmul(a, b)) break;
+    case K_MADD: LANES(r = fmul(a, b); if (!g_ov) r = fadd(u->acc[l], r)) break;
+    case K_MSUB: LANES(r = fmul(a, b); if (g_ov) r ^= 0x80000000u; else r = fsub(u->acc[l], r)) break;
+    case K_MAX: LANES(r = fkey(a) > fkey(b) ? a : b) break;
+    default: LANES(r = fkey(a) < fkey(b) ? a : b) break;
+    }
+#undef LANES
 }
 
 static void upper_commit(Vu *u, const UpRes *o, uint64_t rdy) {
@@ -425,15 +430,14 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
 }
 
 /* ------------------------------------------------------------ stalls */
-static uint64_t need(const Vu *u, int reg, int lanes) {
-    uint64_t t = 0;
-    if (!reg) return 0;
-    for (int l = 0; l < 4; l++) if ((lanes >> l & 1) && u->vf_rdy[reg][l] > t) t = u->vf_rdy[reg][l];
-    return t;
-}
-static uint64_t pair_need(const Vu *u, uint32_t hi, uint32_t lo) {
-    uint64_t t = 0, x;
-#define NEED(r, ln) do { x = need(u, r, ln); if (x > t) t = x; } while (0)
+/* What an instruction pair has to wait for: up to four (register, lanes) results and, for the divide and the
+ * EFU, the Q or P result. It depends only on the two instruction words, so it is worked out once per
+ * micro-memory address and reused while the words there stay the same (the cache entry keeps the words it
+ * was made from, so a program upload needs no invalidation). */
+typedef struct { uint32_t hi, lo; uint8_t valid, n, qw, pw, reg[4], lanes[4]; } Need;
+static Need g_need[2][2048];
+static void need_decode(Need *nd, uint32_t hi, uint32_t lo) {
+#define NEED(r, ln) do { if ((r) && (ln)) { nd->reg[nd->n] = (uint8_t)(r); nd->lanes[nd->n] = (uint8_t)(ln); nd->n++; } } while (0)
     int f = hi & 63, dest = (hi >> 21) & 15, lm = lmask(dest), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
     int sh = (hi >> 6) & 31, c = f & 3;
     /* upper */
@@ -447,17 +451,17 @@ static uint64_t pair_need(const Vu *u, uint32_t hi, uint32_t lo) {
     } else if (f == 0x2E) { NEED(fs, 7); NEED(ft, 7); }
     else { NEED(fs, lm); if (f >= 0x28) NEED(ft, lm); }
     /* lower */
-    if (hi & 0x80000000u) return t;   /* the lower word is an immediate */
+    if (hi & 0x80000000u) return;   /* the lower word is an immediate */
     int lft = (lo >> 16) & 31, lfs = (lo >> 11) & 31, llm = lmask((lo >> 21) & 15);
     int fsf = (lo >> 21) & 3, ftf = (lo >> 23) & 3;
     if (!(lo & 0x80000000u)) {
         if ((lo >> 25) == 1) NEED(lfs, llm);
-        return t;
+        return;
     }
-    if ((lo & 0x3C) != 0x3C) return t;
+    if ((lo & 0x3C) != 0x3C) return;
     int lsh = (lo >> 6) & 31, lc = lo & 3;
-#define QW do { if (u->q_busy && u->q_rdy > t) t = u->q_rdy; } while (0)
-#define PW do { if (u->p_busy && u->p_rdy > t) t = u->p_rdy; } while (0)
+#define QW (nd->qw = 1)
+#define PW (nd->pw = 1)
     switch ((lsh << 2) | lc) {
     case 12 << 2 | 0: case 13 << 2 | 1: case 13 << 2 | 3: NEED(lfs, llm); break;
     case 12 << 2 | 1: NEED(lfs, ((llm >> 1) | (llm << 3)) & 15); break;
@@ -471,6 +475,14 @@ static uint64_t pair_need(const Vu *u, uint32_t hi, uint32_t lo) {
     case 30 << 2 | 3: PW; break;
     default: break;
     }
+}
+/* the cycle at which the pair's operands are all ready */
+static uint64_t pair_need(const Vu *u, const Need *nd) {
+    uint64_t t = 0;
+    for (int i = 0; i < nd->n; i++)
+        for (int l = 0; l < 4; l++) if ((nd->lanes[i] >> l & 1) && u->vf_rdy[nd->reg[i]][l] > t) t = u->vf_rdy[nd->reg[i]][l];
+    if (nd->qw && u->q_busy && u->q_rdy > t) t = u->q_rdy;
+    if (nd->pw && u->p_busy && u->p_rdy > t) t = u->p_rdy;
     return t;
 }
 
@@ -485,7 +497,9 @@ static void step(Vu *u) {
     uint32_t pcmask = unit ? 0x7FF : 0x1FF;
     const uint32_t *mem = (const uint32_t *)(unit ? g_micro1 : g_micro0);
     uint32_t pc = u->pc & pcmask, lo = mem[pc * 2], hi = mem[pc * 2 + 1];
-    uint64_t t = pair_need(u, hi, lo);
+    Need *nd = &g_need[unit][pc];
+    if (!nd->valid || nd->hi != hi || nd->lo != lo) { memset(nd, 0, sizeof *nd); nd->valid = 1; nd->hi = hi; nd->lo = lo; need_decode(nd, hi, lo); }
+    uint64_t t = pair_need(u, nd);
     if (t > u->cyc) u->cyc = t;
     pump(u);
     UpRes ur;

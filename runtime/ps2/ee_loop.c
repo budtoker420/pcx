@@ -22,6 +22,7 @@
  * Source: the MIPS III instruction definitions. PCX_NO_SPIN_SKIP=1 turns the whole thing off. */
 #include <string.h>
 #include "ee_loop.h"
+#include "ee_priv.h"
 
 typedef struct { int64_t c0, c1; } Aff;                 /* the value in iteration j is c0 + c1 * j */
 typedef struct { uint32_t addr; int size, stored, ldinit; Aff st; int64_t y1, dy; } Cell;   /* one memory word the loop touches */
@@ -70,8 +71,11 @@ static int keep_ltu(Aff a, Aff b) {   /* unsigned a < b */
     return keep_lt(a, b);
 }
 
-static uint8_t *ram_at(uint32_t va, int size) {   /* main RAM through kuseg/kseg0/kseg1 (the same test as ee_cpu.c's ram_ptr) */
+/* Main RAM through kuseg/kseg0/kseg1 (the same test as ee_cpu.c's ram_ptr), or the scratchpad: both are plain memory
+ * that only the EE changes while a slice runs (the scratchpad DMA channels run between slices). */
+static uint8_t *ram_at(uint32_t va, int size) {
     if ((va & 0x5E000000u) == 0 && (va & 0x01FFFFFFu) <= 0x02000000u - (uint32_t)size) return g_ee_ram + (va & 0x01FFFFFFu);
+    if ((va & 0xFFFFC000u) == 0x70000000u && (va & 0x3FFFu) <= 0x4000u - (uint32_t)size) return g_ee_spr + (va & 0x3FFFu);
     return NULL;
 }
 
@@ -232,7 +236,10 @@ int ee_loop_skip(const EELoopPath *p, const Reg128 *s0, int max_iters) {
         g_h = max_iters;
         if (!sym_path(p, s1, d, cells, &nc, f)) return 0;
         for (int k = 0; k < nc; k++)
-            if (cells[k].stored && cells[k].ldinit && cells[k].st.c1 != cells[k].dy) { cells[k].dy = cells[k].st.c1; changed = 1; }
+            if (cells[k].stored && cells[k].ldinit) {
+                if (cells[k].st.c1 != cells[k].dy) { cells[k].dy = cells[k].st.c1; changed = 1; }
+                else if (cells[k].st.c0 != cells[k].y1 + cells[k].dy) { cells[k].dy = cells[k].st.c0 - cells[k].y1; changed = 1; }   /* a counter: the word grows by what the loop adds */
+            }
         ok = !changed;
     }
     if (!ok) return 0;
@@ -254,6 +261,7 @@ int ee_loop_skip(const EELoopPath *p, const Reg128 *s0, int max_iters) {
             if (!c->stored) continue;
             uint64_t v = (uint64_t)c->st.c0 + (uint64_t)c->st.c1 * (uint64_t)(m - 1);
             memcpy(ram_at(c->addr, c->size), &v, (size_t)c->size);
+            if ((c->addr & 0xFFFFC000u) != 0x70000000u) ee_code_range(c->addr & 0x01FFFFFFu, (uint32_t)c->size);   /* not the scratchpad */
         }
         for (int r = 1; r < 32; r++) g_ee.r[r].d[0] = (uint64_t)s1[r] + (uint64_t)m * (uint64_t)d[r];
         return (int)m;

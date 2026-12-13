@@ -312,9 +312,13 @@ void host_frame_pace(void) {
     if (g_title_t.QuadPart == 0) g_title_t = now;
     if (now.QuadPart - g_title_t.QuadPart >= qpf.QuadPart) {
         double secs = (double)(now.QuadPart - g_title_t.QuadPart) / qpf.QuadPart;
-        char t[256];
-        char ov[160];
-        snprintf(t, sizeof t, "v" PCX_VERSION " - %s - %.0f Hz%s - audio: %s, peak %d%s", g_game_title, g_real_frames / secs,
+        char t[320];
+        char ov[200], ti[96];
+        ti[0] = 0;
+        if (g_core->title_info) g_core->title_info(ti, sizeof ti);
+        /* "VBlank/s" counts emulated video frames (one per pass of the frame loop), not the pictures the game shows */
+        snprintf(t, sizeof t, "v" PCX_VERSION " - %s - %.0f VBlank/s%s%s%s - audio: %s, peak %d%s", g_game_title, g_real_frames / secs,
+                 ti[0] ? ", " : "", ti,
                  (g_fast_forward || g_turbo) ? " [FAST-FORWARD]" : "",
                  g_audio_ok ? "on" : "NO DEVICE", g_audio_peak, g_audio_drops ? " (drops)" : g_audio_stretched ? " (stretched)" : "");
         SetWindowTextA(g_hwnd, t);
@@ -328,8 +332,12 @@ void host_frame_pace(void) {
     /* one video frame: 50 Hz (PAL) or about 59.8 Hz (NTSC) */
     LONGLONG period = qpf.QuadPart * g_core->frame_cycles() / g_core->clock_hz;   /* PS1: PAL ~49.76 Hz, NTSC ~59.8 Hz */
     if (g_fast_forward || g_turbo) { next_frame = now; return; }
-    if (next_frame.QuadPart == 0 || now.QuadPart - next_frame.QuadPart > period * 5) next_frame = now;
+    if (next_frame.QuadPart == 0) next_frame = now;
     next_frame.QuadPart += period;
+    /* Behind schedule: a short lag is made up (a slow frame then fast ones keep the average); a long one is dropped,
+     * and the next frame starts at once. The old code reset to "now" and then added a whole period, so a machine
+     * that was too slow still slept up to 16 ms every few frames. */
+    if (now.QuadPart - next_frame.QuadPart > period * 2) next_frame = now;
     for (;;) {
         QueryPerformanceCounter(&now);
         LONGLONG left = next_frame.QuadPart - now.QuadPart;
@@ -415,7 +423,8 @@ void host_poll(PadState *p) {
             { VK_RETURN, B_START }, { VK_BACK, B_SELECT }, { VK_RSHIFT, B_SELECT },
         };
         for (size_t i = 0; i < sizeof km / sizeof km[0]; i++)
-            if (g_keys[km[i].vk]) pressed |= 1u << km[i].b;
+            /* the key state now, not as of the last message pump (once per emulated frame, which at 15 frames/s is up to 66 ms old) */
+            if (GetAsyncKeyState(km[i].vk) & 0x8000) pressed |= 1u << km[i].b;
     }
     p->lx = p->ly = p->rx = p->ry = 128;
     p->analog = 0;

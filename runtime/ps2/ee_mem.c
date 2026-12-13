@@ -6,6 +6,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "ipu.h"
+#include "ee_priv.h"
 
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
@@ -15,6 +16,7 @@ static uint32_t g_io[0x4000];          /* 0x10000000-0x1000FFFF registers that s
 void ee_mem_init(void) {
     if (!g_ee_ram) g_ee_ram = calloc(1, 32u << 20);
     memset(g_ee_ram, 0, 32u << 20);
+    ee_code_dirty();
     memset(g_ee_spr, 0, sizeof g_ee_spr);
     memset(g_io, 0, sizeof g_io);
     g_intc_stat = g_intc_mask = 0;
@@ -131,7 +133,10 @@ int ee_read_is_pure(uint32_t va) {
 uint8_t *ee_ptr(uint32_t va, uint32_t len) {
     uint32_t o;
     switch (xlate(va, &o)) {
-    case M_RAM: return (o + len <= (32u << 20)) ? g_ee_ram + o : NULL;
+    case M_RAM:   /* the caller may write through the pointer: code built from this range is dropped */
+        if (o + len > (32u << 20)) return NULL;
+        ee_code_range(o, len);
+        return g_ee_ram + o;
     case M_SPR: return (o + len <= 16384) ? g_ee_spr + o : NULL;
     case M_IOPRAM: return (o + len <= (2u << 20)) ? iop_ram() + o : NULL;
     default: return NULL;
@@ -189,6 +194,7 @@ void ee_wr(uint32_t va, int size, uint64_t v) {
     uint8_t *p = backing(k, o, size);
     if (!p) { log_once("write", va, size, v); return; }
     memcpy(p, &v, size);
+    if (k == M_RAM) ee_code_wr(o, size);
 }
 void ee_rd128(uint32_t va, Reg128 *out) {
     uint32_t o;
@@ -211,6 +217,7 @@ void ee_wr128(uint32_t va, const Reg128 *v) {
     uint8_t *p = backing(k, o, 16);
     if (!p) { log_once("write", va, 16, v->d[0]); return; }
     memcpy(p, v, 16);
+    if (k == M_RAM) ee_code_wr(o, 16);
 }
 uint32_t ee_fetch(uint32_t va) {
     uint32_t o;

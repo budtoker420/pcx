@@ -36,6 +36,7 @@ static Fmt g_fmt[64];
 static uint8_t g_valid[64];
 static int g_init;
 
+static void loc_build(void);
 static int ilog2(int v) { int n = 0; while (v > 1) { v >>= 1; n++; } return n; }
 
 static void fmt_set(int psm, int kind, const uint8_t *tab) {
@@ -69,6 +70,7 @@ static void mem_init(void) {
     fmt_set(GS_PSMZ24, K32, &g_blk32z[0][0]);
     fmt_set(GS_PSMZ16, K16, &g_blk16z[0][0]);
     fmt_set(GS_PSMZ16S, K16, &k_blk16sz[0][0]);
+    loc_build();
 }
 
 int gs_psm_valid(int psm) { mem_init(); return psm >= 0 && psm < 64 && g_valid[psm]; }
@@ -97,100 +99,63 @@ static inline int sub_word(int bx, int by, int *sub) {
     return w;
 }
 
-/* Byte offset of pixel (x, y) in the 32-bit-per-pixel formats (CT32, CT24, Z32, Z24: 64 x 32 pixel pages of 8 x 8
- * pixel blocks, tab = the block order). The same as locate() followed by the word position inside the block, with
- * the page and block sizes as constants: this is the path nearly every drawn pixel takes. */
-static inline uint32_t addr32(const uint8_t *tab, uint32_t bp, int bw, int x, int y) {
-    int ppr = bw < 1 ? 1 : bw;                     /* pages per row: bw * 64 pixels / 64 */
-    int page, blk;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    page = (y >> 5) * ppr + (x >> 6);
-    blk = tab[((y & 31) >> 3) * 8 + ((x & 63) >> 3)];
-    return (((bp + (uint32_t)page * 32 + (uint32_t)blk) & 0x3FFF) << 8) + (uint32_t)(((y & 7) >> 1) * 16 + k_col32[y & 1][x & 7]) * 4;
+/* ---- pixel position tables ----
+ * For each format the position of every pixel of a page, as one 16-bit entry: bits 9-13 the block, bit 8 the
+ * nibble (PSMT4), bits 0-7 the byte inside the block. They are filled with the layout code above (the column
+ * orderings in k_col32/sub_word), so they hold exactly what that code gives; gs_mem_rd/wr and the rasteriser's
+ * Surf (gs_draw.h) only look them up. Formats with the same kind and block order share a table. */
+static uint16_t g_locbuf[8][16384];
+static const uint16_t *g_loc[64];
+static void loc_build(void) {
+    const Fmt *seen[8]; int n = 0, psm;
+    for (psm = 0; psm < 64; psm++) {
+        const Fmt *f; int i, x, y;
+        uint16_t *t = NULL;
+        if (!g_valid[psm]) continue;
+        f = &g_fmt[psm];
+        for (i = 0; i < n; i++) if (seen[i]->kind == f->kind && seen[i]->tab == f->tab) { t = g_locbuf[i]; break; }
+        if (!t) {
+            t = g_locbuf[n]; seen[n++] = f;
+            for (y = 0; y < f->ph; y++) for (x = 0; x < f->pw; x++) {
+                int bx = x & (f->bwid - 1), by = y & (f->bhei - 1), w, sub, nib = 0, off;
+                int blk = f->tab[(y >> f->bhei_sh << f->bcols_sh) + (x >> f->bwid_sh)];
+                switch (f->kind) {
+                case K32: off = ((by >> 1) * 16 + k_col32[by & 1][bx]) * 4; break;
+                case K16: off = (((by >> 1) * 16 + k_col32[by & 1][bx & 7]) * 2 + (bx >> 3)) * 2; break;
+                case K8: w = sub_word(bx, by, &sub); off = w * 4 + sub; break;
+                default: w = sub_word(bx, by, &sub); off = w * 4 + (sub >> 1); nib = sub & 1; break;
+                }
+                t[(y << f->pw_sh) | x] = (uint16_t)((blk << 9) | (nib << 8) | off);
+            }
+        }
+        g_loc[psm] = t;
+    }
+}
+
+void gs_surf(Surf *s, int psm, uint32_t bp, int bw) {
+    const Fmt *f;
+    if (!g_init) mem_init();
+    f = (psm >= 0 && psm < 64 && g_valid[psm]) ? &g_fmt[psm] : NULL;
+    s->bp = bp;
+    s->loc = f ? g_loc[psm] : NULL;
+    if (!f) { s->pw_sh = s->ph_sh = 0; s->ppr = 1; return; }
+    s->pw_sh = f->pw_sh; s->ph_sh = f->ph_sh;
+    s->ppr = (bw * 64) >> f->pw_sh;      /* pages per row */
+    if (s->ppr < 1) s->ppr = 1;
 }
 
 uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y) {
-    const Fmt *f; int bx, by, w, sub; uint32_t base;
+    Surf s;
     if (!g_gs_mem) return 0;
-    if (!g_init) mem_init();     /* tested here so the per-pixel path makes no call */
-    switch (psm) {               /* the 32-bit formats take the short path above */
-    case GS_PSMCT32: return *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y));
-    case GS_PSMCT24: return *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y)) & 0xFFFFFF;
-    case GS_PSMZ32: return *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y));
-    case GS_PSMZ24: return *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y)) & 0xFFFFFF;
-    default: break;
-    }
-    if (psm < 0 || psm >= 64 || !g_valid[psm]) return 0;
-    f = &g_fmt[psm];
-    base = locate(f, bp, bw, x, y, &bx, &by);
-    switch (f->kind) {
-    case K32: {
-        uint32_t v = *(uint32_t *)(g_gs_mem + base + ((by >> 1) * 16 + k_col32[by & 1][bx]) * 4);
-        switch (psm) {
-        case GS_PSMCT24: case GS_PSMZ24: return v & 0xFFFFFF;
-        case GS_PSMT8H: return v >> 24;
-        case GS_PSMT4HL: return (v >> 24) & 15;
-        case GS_PSMT4HH: return v >> 28;
-        default: return v;
-        }
-    }
-    case K16:
-        return *(uint16_t *)(g_gs_mem + base + (((by >> 1) * 16 + k_col32[by & 1][bx & 7]) * 2 + (bx >> 3)) * 2);
-    case K8:
-        w = sub_word(bx, by, &sub);
-        return g_gs_mem[base + w * 4 + sub];
-    default:
-        w = sub_word(bx, by, &sub);
-        return (g_gs_mem[base + w * 4 + (sub >> 1)] >> ((sub & 1) * 4)) & 15;
-    }
+    gs_surf(&s, psm, bp, bw);
+    return surf_rd(&s, psm, x < 0 ? 0 : x, y < 0 ? 0 : y);
 }
 
 void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v) {
-    const Fmt *f; int bx, by, w, sub; uint32_t base;
+    Surf s;
     if (!g_gs_mem) return;
-    if (!g_init) mem_init();
-    switch (psm) {               /* the 32-bit formats take the short path (see addr32) */
-    case GS_PSMCT32: *(uint32_t *)(g_gs_mem + addr32(&k_blk32[0][0], bp, bw, x, y)) = v; return;
-    case GS_PSMZ32: *(uint32_t *)(g_gs_mem + addr32(&g_blk32z[0][0], bp, bw, x, y)) = v; return;
-    case GS_PSMCT24: case GS_PSMZ24: {
-        uint32_t *p = (uint32_t *)(g_gs_mem + addr32(psm == GS_PSMCT24 ? &k_blk32[0][0] : &g_blk32z[0][0], bp, bw, x, y));
-        *p = (*p & 0xFF000000u) | (v & 0xFFFFFF);
-        return;
-    }
-    default: break;
-    }
-    if (psm < 0 || psm >= 64 || !g_valid[psm]) return;
-    f = &g_fmt[psm];
-    base = locate(f, bp, bw, x, y, &bx, &by);
-    switch (f->kind) {
-    case K32: {
-        uint32_t *p = (uint32_t *)(g_gs_mem + base + ((by >> 1) * 16 + k_col32[by & 1][bx]) * 4);
-        switch (psm) {
-        case GS_PSMCT24: case GS_PSMZ24: *p = (*p & 0xFF000000u) | (v & 0xFFFFFF); break;
-        case GS_PSMT8H: *p = (*p & 0x00FFFFFFu) | (v << 24); break;
-        case GS_PSMT4HL: *p = (*p & 0xF0FFFFFFu) | ((v & 15) << 24); break;
-        case GS_PSMT4HH: *p = (*p & 0x0FFFFFFFu) | ((v & 15) << 28); break;
-        default: *p = v; break;
-        }
-        break;
-    }
-    case K16:
-        *(uint16_t *)(g_gs_mem + base + (((by >> 1) * 16 + k_col32[by & 1][bx & 7]) * 2 + (bx >> 3)) * 2) = (uint16_t)v;
-        break;
-    case K8:
-        w = sub_word(bx, by, &sub);
-        g_gs_mem[base + w * 4 + sub] = (uint8_t)v;
-        break;
-    default: {
-        uint8_t *p;
-        w = sub_word(bx, by, &sub);
-        p = g_gs_mem + base + w * 4 + (sub >> 1);
-        if (sub & 1) *p = (uint8_t)((*p & 0x0F) | ((v & 15) << 4));
-        else *p = (uint8_t)((*p & 0xF0) | (v & 15));
-        break;
-    }
-    }
+    gs_surf(&s, psm, bp, bw);
+    surf_wr(&s, psm, x < 0 ? 0 : x, y < 0 ? 0 : y, v);
 }
 
 /* One pixel as 32-bit ABGR (CT32 word order: R in the low byte). 16-bit
@@ -198,6 +163,7 @@ void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v) {
  * bit becomes 0x80 or 0; 24-bit pixels get alpha 0x80. bp is in 64-word
  * blocks (a frame buffer pointer FBP is 32 blocks). */
 uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) {
+    gs_sync();
     uint32_t v = gs_mem_rd(psm, bp, bw, x, y);
     switch (psm) {
     case GS_PSMCT24: case GS_PSMZ24: return 0x80000000u | v;
@@ -211,6 +177,7 @@ uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) {
  * the block is located once for the (up to 16) pixels of the row that fall in it. The other formats, and negative coordinates, take the per-pixel path, so the result is always the same. */
 void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out) {
     const Fmt *f; int i = 0;
+    gs_sync();
     mem_init();
     f = (psm >= 0 && psm < 64) ? &g_fmt[psm] : NULL;
     if (!g_gs_mem || !f || !g_valid[psm] || x < 0 || y < 0 ||
@@ -233,6 +200,7 @@ void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *ou
         }
         i += run;
     }
+    if (psm == GS_PSMCT32) return;     /* stored as it is read */
     for (i = 0; i < n; i++) {   /* the same conversions as gs_read_pixel (the per-pixel path above already did them) */
         uint32_t v = out[i];
         switch (psm) {
@@ -271,7 +239,7 @@ static void trx_put(uint32_t raw) {
     if (++T.cnt >= T.total) T.mode = 0;
 }
 
-void gs_write_hwreg(uint64_t v) {
+void gs_exec_hwreg(uint64_t v) {
     int i, n;
     if (T.mode != 1) return;
     n = psm_bytes(T.dpsm);
@@ -298,6 +266,7 @@ static int64_t trx_get(void) {
 int gs_read_hwreg(uint64_t *out) {
     uint64_t v = 0;
     int i, n;
+    gs_sync();
     if (T.mode != 2) return 0;
     n = psm_bytes(T.spsm);
     for (i = 0; i < 8; i++) {
@@ -369,6 +338,7 @@ void gs_trx_reg(int reg, uint64_t v) {
 }
 
 void gs_reset(void) {
+    gs_sync();
     mem_init();
     if (!g_gs_mem) g_gs_mem = calloc(1, GS_MEM_SIZE);
     if (g_gs_mem) memset(g_gs_mem, 0, GS_MEM_SIZE);

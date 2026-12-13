@@ -8,17 +8,20 @@
 #include "ps2_hw.h"
 #include "vu.h"
 #include "ee_loop.h"
+#include "ee_priv.h"
 
 /* 64-byte aligned so the hot fields stay in one cache line and one page: the compiler merges the two
  * neighbouring flags branch_next and exc into one 8-byte store, which was slow when the pair straddled a 4 KB page */
 __declspec(align(64)) EE g_ee;
-static uint32_t g_ipc;      /* address of the instruction being executed */
+uint32_t g_ee_ipc;          /* address of the instruction being executed */
+#define g_ipc g_ee_ipc
 
 #define R(n) (g_ee.r[n].d[0])
 #define SR(n) (g_ee.r[n].sd[0])
 #define SEXT32(x) ((int64_t)(int32_t)(x))
 
 void ee_cpu_reset(uint32_t pc) {
+    ee_code_dirty();
     memset(&g_ee, 0, sizeof g_ee);
     g_ee.pc = pc;
     g_ee.npc = pc + 4;
@@ -45,46 +48,10 @@ void ee_exception(int code, uint32_t badva) {
     e->halted = 1;
 }
 
-/* ---------------------------------------------------------- memory helpers */
-/* Fast path for main RAM. It applies when the address is in kuseg, kseg0 or kseg1 (top nibble 0, 2, 8 or A:
- * bits 30, 28 and 27-25 clear) and the access lies inside the 32 MB: that is exactly what ee_mem.c's address
- * translation gives for M_RAM, so the result is the same as the general path (ee_rd, ee_wr, ee_fetch). */
-static inline uint8_t *ram_ptr(uint32_t va, int size) {
-    if ((va & 0x5E000000u) == 0 && (va & 0x01FFFFFFu) <= 0x02000000u - (uint32_t)size) return g_ee_ram + (va & 0x01FFFFFFu);
-    return NULL;
-}
-/* The access size is a switch, not a memcpy of a variable length: that was a library call, and building the
- * value in a zeroed temporary and loading it back stalled on store forwarding. */
-static __forceinline int rd_ok(uint32_t a, int size, uint64_t *v) {
-    uint8_t *p;
-    if (a & (size - 1)) { ee_exception(4, a); g_ee.exc = 1; return 0; }
-    if ((p = ram_ptr(a, size)) != NULL) {
-        switch (size) {
-        case 1: *v = *p; break;
-        case 2: { uint16_t t; memcpy(&t, p, 2); *v = t; break; }
-        case 4: { uint32_t t; memcpy(&t, p, 4); *v = t; break; }
-        default: { uint64_t t; memcpy(&t, p, 8); *v = t; break; }
-        }
-        return 1;
-    }
-    *v = ee_rd(a, size);
-    return 1;
-}
-static __forceinline int wr_ok(uint32_t a, int size, uint64_t v) {
-    uint8_t *p;
-    if (a & (size - 1)) { ee_exception(5, a); g_ee.exc = 1; return 0; }
-    if ((p = ram_ptr(a, size)) != NULL) {
-        switch (size) {
-        case 1: *p = (uint8_t)v; break;
-        case 2: { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); break; }
-        case 4: { uint32_t t = (uint32_t)v; memcpy(p, &t, 4); break; }
-        default: memcpy(p, &v, 8); break;
-        }
-        return 1;
-    }
-    ee_wr(a, size, v);
-    return 1;
-}
+/* ---------------------------------------------------------- memory helpers (ee_priv.h) */
+#define ram_ptr ee_ram_ptr
+#define rd_ok ee_rd_ok
+#define wr_ok ee_wr_ok
 
 /* ------------------------------------------------------------------ MMI */
 static int32_t sat32(int64_t v) { return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int32_t)v; }
@@ -288,6 +255,8 @@ static void mmi3(uint32_t op) {
     if (rd) g_ee.r[rd] = d;
 }
 
+static void mmi(uint32_t op);
+void ee_mmi(uint32_t op) { mmi(op); }
 static void mmi(uint32_t op) {
     EE *e = &g_ee;
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
@@ -435,6 +404,7 @@ static void cop1(uint32_t op) {
 }
 
 /* ------------------------------------------------------------ main step */
+void ee_exec_op(uint32_t op);
 static void exec(uint32_t op) {
     EE *e = &g_ee;
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
@@ -583,7 +553,7 @@ static void exec(uint32_t op) {
     }
     case 31: {   /* SQ */
         uint32_t a = ADDR() & ~15u; uint8_t *p = ram_ptr(a, 16);
-        if (p) memcpy(p, &e->r[rt], 16); else ee_wr128(a, &e->r[rt]);
+        if (p) { memcpy(p, &e->r[rt], 16); ee_code_wr((uint32_t)(p - g_ee_ram), 16); } else ee_wr128(a, &e->r[rt]);
         break;
     }
     case 32: LD(1, (uint64_t)(int64_t)(int8_t)v); break;
@@ -672,7 +642,7 @@ static inline void run_instr(EE *e, uint32_t op) {   /* the cycle bookkeeping an
 
 /* The backward branch from b to t has just been executed (its delay slot is next); n instructions are left in
  * the slice. Returns the new n. */
-static int loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
+int ee_loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
     static EELoopPath path;
     Reg128 s0[32];
     int used = 0, k = (int)((b * 31u + t) & 31);
@@ -714,22 +684,32 @@ static int loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
     return n;
 }
 
+void ee_exec_op(uint32_t op) { exec(op); }
+
 void ee_run_slice(int n) {
     EE *e = &g_ee;
     static long trace = -1;
     static uint64_t trace_skip;
-    static int spin_on = 1;
+    static int spin_on = 1, blocks_on;
     if (trace < 0) {
         const char *s = getenv("PCX_EE_TRACE"), *k = getenv("PCX_EE_TRACE_SKIP"), *ns = getenv("PCX_NO_SPIN_SKIP");
         trace = s ? atol(s) : 0; trace_skip = k ? (uint64_t)atoll(k) : 0;
         spin_on = !(ns && *ns == '1') && !s;
+        blocks_on = !s && ee_block_enabled();
     }
     g_loop.t = g_loop.b = 0; g_loop.hits = 0;   /* a slice starts counting afresh */
-    while (n-- > 0 && !e->halted && !e->idle) {
-        uint32_t op = begin_instr(e);
+    while (n > 0 && !e->halted && !e->idle) {
+        uint32_t op;
+        /* a cached block runs whole when the CPU is at a clean point and the slice has room for all of it */
+        if (blocks_on && !e->branch_next && !e->fcc_wait && !e->perf_en) {
+            const struct Block *b = ee_block_find(e->pc);
+            if (b && !ee_block_steps(b) && n >= ee_block_size(b)) { n = ee_block_run(b, n, spin_on); continue; }
+        }
+        n--;
+        op = begin_instr(e);
         if (trace > 0 && e->cycles >= trace_skip) { trace--; LOG("ee: %08X: %08X  v0=%llX a0=%llX ra=%llX", g_ipc, op, (unsigned long long)R(2), (unsigned long long)R(4), (unsigned long long)R(31)); }
         run_instr(e, op);
-        if (e->branch_next && !e->in_delay && e->npc < g_ipc && spin_on) n = loop_hit(e, g_ipc, e->npc, n);
+        if (e->branch_next && !e->in_delay && e->npc < g_ipc && spin_on) n = ee_loop_hit(e, g_ipc, e->npc, n);
         if (e->branch_next && e->npc == g_ipc && !e->in_delay) {   /* ".": nothing can ever change it (no interrupts yet) */
             LOG("ee: infinite loop at %08X: stopping", g_ipc);
             e->halted = 1;

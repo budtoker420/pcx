@@ -71,6 +71,7 @@ typedef struct Core {
     void (*stats)(char *out, int n);           /* one line for the status log */
     void (*crash_report)(void);                /* native crash: log the core's state */
     void (*shutdown)(void);
+    void (*title_info)(char *out, int n);      /* short text for the title bar (may be NULL), called once a second before stats */
 } Core;
 
 extern const Core ps1_core;   /* runtime/ps1_core.c */

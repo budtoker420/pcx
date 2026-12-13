@@ -1,7 +1,7 @@
 /* Developer self-test for the PS2 GS local memory and software rasteriser.
  * Not part of pcx.exe. Build (from a VS developer prompt, in the repo root):
  *   cl /nologo /W3 /Iruntime /D_CRT_SECURE_NO_WARNINGS tools\gs_selftest.c ^
- *      runtime\ps2\gs_mem.c runtime\ps2\gs_draw.c /Fe:<out>\gs_selftest.exe
+ *      runtime\ps2\gs_mem.c runtime\ps2\gs_draw.c runtime\ps2\gs_thread.c /Fe:<out>\gs_selftest.exe
  * Run: gs_selftest.exe <output folder>   (writes scene*.bmp there, prints PASS/FAIL).
  * The memory tests check that every pixel format round-trips through the
  * swizzled layout, through host transfers and local-to-local copies. The

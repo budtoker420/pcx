@@ -11,13 +11,76 @@ enum {
     GS_PSMZ32 = 0x30, GS_PSMZ24 = 0x31, GS_PSMZ16 = 0x32, GS_PSMZ16S = 0x3A
 };
 
+extern uint8_t *g_gs_mem;                   /* 4 MB local memory (ps2_hw.h) */
+
 int gs_psm_valid(int psm);
+/* A surface in local memory: the base block and page geometry of one pixel format, with the table that gives
+ * the block and the place inside it for a pixel of a page (built in gs_mem.c from the layouts there). The
+ * drawing code makes one per frame buffer, depth buffer and texture level once per primitive and then reads
+ * and writes pixels with no per-pixel format decisions beyond the access width. x and y must not be negative. */
+typedef struct { const uint16_t *loc; uint32_t bp; int pw_sh, ph_sh, ppr; } Surf;
+void gs_surf(Surf *s, int psm, uint32_t bp, int bw);    /* loc is NULL when psm is not a pixel format */
+#define SURF_NIB (1u << 23)                             /* in an offset: the pixel is the high nibble of its byte (PSMT4) */
+static inline uint32_t surf_off(const Surf *s, int x, int y) {
+    uint32_t e = s->loc[((y & ((1 << s->ph_sh) - 1)) << s->pw_sh) | (x & ((1 << s->pw_sh) - 1))];
+    uint32_t page = (uint32_t)((y >> s->ph_sh) * s->ppr + (x >> s->pw_sh));
+    return ((((s->bp + page * 32 + (e >> 9)) & 0x3FFF) << 8) + (e & 255)) | ((e & 256) << 15);
+}
+/* the same value gs_mem_rd gives for the pixel */
+static inline uint32_t surf_rd(const Surf *s, int psm, int x, int y) {
+    uint32_t o, v;
+    if (!s->loc) return 0;
+    o = surf_off(s, x, y);
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: return *(const uint32_t *)(g_gs_mem + o);
+    case GS_PSMCT24: case GS_PSMZ24: return *(const uint32_t *)(g_gs_mem + o) & 0xFFFFFF;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return *(const uint16_t *)(g_gs_mem + o);
+    case GS_PSMT8: return g_gs_mem[o];
+    case GS_PSMT4: return (g_gs_mem[o & (SURF_NIB - 1)] >> ((o >> 23) * 4)) & 15;
+    case GS_PSMT8H: return *(const uint32_t *)(g_gs_mem + o) >> 24;
+    case GS_PSMT4HL: return (*(const uint32_t *)(g_gs_mem + o) >> 24) & 15;
+    case GS_PSMT4HH: return *(const uint32_t *)(g_gs_mem + o) >> 28;
+    default: v = *(const uint32_t *)(g_gs_mem + o); return v;
+    }
+}
+/* the same effect as gs_mem_wr */
+static inline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t v) {
+    uint32_t o;
+    uint32_t *p;
+    if (!s->loc) return;
+    o = surf_off(s, x, y);
+    p = (uint32_t *)(g_gs_mem + o);
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: *p = v; break;
+    case GS_PSMCT24: case GS_PSMZ24: *p = (*p & 0xFF000000u) | (v & 0xFFFFFF); break;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: *(uint16_t *)(g_gs_mem + o) = (uint16_t)v; break;
+    case GS_PSMT8: g_gs_mem[o] = (uint8_t)v; break;
+    case GS_PSMT4: {
+        uint8_t *b = g_gs_mem + (o & (SURF_NIB - 1));
+        if (o & SURF_NIB) *b = (uint8_t)((*b & 0x0F) | ((v & 15) << 4)); else *b = (uint8_t)((*b & 0xF0) | (v & 15));
+        break;
+    }
+    case GS_PSMT8H: *p = (*p & 0x00FFFFFFu) | (v << 24); break;
+    case GS_PSMT4HL: *p = (*p & 0xF0FFFFFFu) | ((v & 15) << 24); break;
+    case GS_PSMT4HH: *p = (*p & 0x0FFFFFFFu) | ((v & 15) << 28); break;
+    default: *p = v; break;
+    }
+}
+
 /* One pixel in its stored form (CT32 word, CT24 low 24 bits, 16-bit halfword,
  * index byte/nibble, ...). bp is in 64-word blocks, bw in 64-pixel units. */
 uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y);
 void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v);
 /* n pixels of a row as gs_read_pixel (ps2_hw.h) gives them: the PCRTC read-out */
 void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out);
+
+/* The drawing thread (gs_thread.c). gs_write_reg and gs_write_hwreg (ps2_hw.h) queue their work for it; these two
+ * apply one write, in the thread. gs_sync waits until everything queued has been applied: call it before reading
+ * local memory or the transfer state from anywhere else. */
+void gs_exec_reg(int reg, uint64_t v);
+void gs_exec_hwreg(uint64_t v);
+void gs_sync(void);
+void gs_thread_times(double *busy_ms, double *wait_ms);   /* stats: since the last call */
 
 /* transfer registers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53) */
 void gs_trx_reg(int reg, uint64_t v);

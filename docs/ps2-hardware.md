@@ -138,7 +138,7 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 | Undefined VIFcode | approximate | sets ER1; unless ERR.ME1 is set it raises the interrupt and stalls like an i bit; MPG is code 0x4A (the test emitter's 0x46 is not used) |
 | VIF1 local-to-host (STAT.FDR, DMA channel 1 DIR 0, FIFO read) | approximate | a doubleword pair per quadword straight from `gs_read_hwreg`; FDR is not required, FQC does not count the data waiting in the GS |
 | DMAtag ER0 (mismatch), MFIFO, DMA stalling by STAT.FDR, double buffering checks against UNPACK overflow, VU data memory busy during an XGKICK | missing | |
-| Timing | approximate | commands take no time; they run when the data arrives or when the VU / GIF they wait for is done (`vif_run`, once per slice) |
+| Timing | approximate | commands take no time; they run when the data arrives or when the VU / GIF they wait for is done (`vif_run`; DMA, VU and VIF run in 40 sub-steps of each 20000-cycle slice, `PCX_SUBSTEPS=1` for one pass: with one pass a game that starts a VU1 program per mesh was capped at one program per slice, which made the test disc's title screen show a new picture every 26 VBlanks instead of every 5) |
 
 ## HLE kernel (no BIOS)
 

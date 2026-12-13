@@ -6,12 +6,14 @@
  * runtime/ps2/ never include psx.h. */
 #include <stdlib.h>
 #include <string.h>
+#include <windows.h>
 #include "host.h"
 #include "recomp.h"      /* GameInfo, g_game */
 #include "ee.h"
 #include "ps2_hw.h"
 #include "gs_priv.h"
 #include "ipu.h"
+#include "gs_draw.h"
 
 static const char *g_elf;
 static GameInfo g_elf_game;
@@ -125,15 +127,56 @@ static int ps2_boot(const char *disc_path) {
     return 1;
 }
 
+/* Honest speed numbers. A "VBlank" is one pass of the frame loop below (1/60 or 1/50 s of
+ * emulated time). A "picture" is a VBlank whose displayed image differs from the one before:
+ * what the game really shows, so a game that draws at 15 pictures/s on a 60 Hz display
+ * reads 15 however fast the loop turns. The times are host milliseconds per VBlank. */
+static LARGE_INTEGER g_qpf;
+static double g_ms_run, g_ms_present, g_ms_wait;   /* since the last status line */
+static int g_vblanks, g_pictures;
+static uint64_t g_pic_hash;
+static char g_stats_text[160];
+
+static uint64_t hash_picture(const uint32_t *px, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i + 1 < n; i += 2) h = (h ^ (*(const uint64_t *)(px + i))) * 0xFF51AFD7ED558CCDull, h ^= h >> 29;
+    return h;
+}
+
+static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b) { return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)g_qpf.QuadPart; }
+
+static void ps2_title_info(char *out, int n) {
+    if (g_vblanks <= 0) { out[0] = 0; return; }
+    double v = g_vblanks, gb, gw;
+    gs_thread_times(&gb, &gw);
+    snprintf(out, n, "%d pictures/s", g_pictures);   /* the counters cover about one second */
+    snprintf(g_stats_text, sizeof g_stats_text, "frame %d: pictures %d / vblanks %d | per vblank (ms): run %.1f, present %.1f, wait %.1f | gs worker busy %.1f, main waited for it %.1f",
+             g_frame_no, g_pictures, g_vblanks, g_ms_run / v, g_ms_present / v, g_ms_wait / v, gb / v, gw / v);
+    g_vblanks = g_pictures = 0; g_ms_run = g_ms_present = g_ms_wait = 0;
+}
+
+static int g_substeps = 40;   /* PCX_SUBSTEPS overrides (1 = the old one pass per slice) */
+
 static void ps2_run(void) {
+    { const char *e = getenv("PCX_SUBSTEPS"); if (e && atoi(e) > 0 && 20000 % atoi(e) == 0) g_substeps = atoi(e); }
+    QueryPerformanceFrequency(&g_qpf);
+    LARGE_INTEGER t0, t1, t2, t3;
+    QueryPerformanceCounter(&t3);
     const int slice = 20000;
     for (;;) {
+        t0 = t3;
         int per_frame = g_gs_vmode == 3 ? 5898240 : 4915200;   /* 294.912 MHz / 50 (PAL) or / 60 */
         /* VBLANK ends at the start of the frame and starts at its end (the blanking length is approximate) */
         gs_vblank(0); timer_vblank(0); iop_vblank(0);
         for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
             if (!g_ee.idle) ee_run_slice(slice);
-            dmac_run(slice); timer_run(slice); vu_run(slice); vif_run(slice); ipu_run(slice); ee_kernel_run(slice); iop_run(slice);
+            timer_run(slice);
+            /* DMA, VU and VIF hand data to each other: a VIF1 packet waits for the VU1 program before it, a DMA chain waits
+             * for room in the VIF FIFO (eight quadwords). One pass per slice let a short VU1 program cost a whole slice
+             * (68 us, 10000 VU cycles) however few cycles it needed, which capped a game that starts a program per
+             * mesh at one mesh per slice. The three run in sub-steps of the slice instead. */
+            for (int k = 0; k < g_substeps; k++) { dmac_run(slice / g_substeps); vu_run(slice / g_substeps); vif_run(slice / g_substeps); }
+            ipu_run(slice); ee_kernel_run(slice); iop_run(slice);
         }
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
@@ -142,8 +185,13 @@ static void ps2_run(void) {
         }
         gs_vblank(1); timer_vblank(1); iop_vblank(1);
         ee_kernel_vblank();
+        QueryPerformanceCounter(&t1);
         host_present();
+        QueryPerformanceCounter(&t2);
         host_frame_pace();
+        QueryPerformanceCounter(&t3);
+        g_ms_run += qpc_ms(t0, t1); g_ms_present += qpc_ms(t1, t2); g_ms_wait += qpc_ms(t2, t3);
+        g_vblanks++;
         if (host_quit_requested()) return;
     }
 }
@@ -151,9 +199,11 @@ static void ps2_run(void) {
 static void ps2_present(HostFrame *f, int capture) {
     (void)capture;
     gs_present(f);
+    uint64_t h = hash_picture(f->px, (size_t)f->w * f->h);
+    if (h != g_pic_hash) { g_pic_hash = h; g_pictures++; }
 }
 
-static void ps2_stats(char *out, int n) { snprintf(out, n, "ee pc=%08X", g_ee.pc); }
+static void ps2_stats(char *out, int n) { snprintf(out, n, "%s | ee pc=%08X", g_stats_text, g_ee.pc); }
 static uint32_t ps2_frame_cycles(void) { return 294912000u / (g_gs_vmode == 3 ? 50 : 60); }
 static void ps2_shutdown(void) { ee_tty_flush(); }
 
@@ -161,5 +211,5 @@ const Core ps2_core = {
     "PlayStation 2", 294912000u,
     ps2_open_file, ps2_option, NULL, ps2_boot, NULL, ps2_run,
     ps2_present, NULL, NULL, NULL, NULL, ps2_frame_cycles,
-    ps2_stats, NULL, ps2_shutdown,
+    ps2_stats, NULL, ps2_shutdown, ps2_title_info,
 };
