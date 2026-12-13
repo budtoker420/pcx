@@ -18,8 +18,8 @@ PlayStation 2 support is being built in rounds, BIOS-free like the
 PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
 boot, but games are not playable yet: the first test disc shows its boot
-screen, plays its 3D intro with sound and reaches its title screen, but
-does not react to Start yet.
+screen, plays its 3D intro with sound, reaches its title screen and, with
+Start, its main menu.
 
 | Round | Part | Status |
 |---|---|---|
@@ -29,15 +29,16 @@ does not react to Start yet.
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
-| R7 | GS completeness: the test disc in game | in progress: the test disc plays its 3D intro with sound and reaches its title screen; about 3x faster (36 fps) |
+| R7 | GS completeness: the test disc in game | in progress: the test disc plays its 3D intro with sound and reaches its title screen and main menu; about 3x faster (36 fps) |
 | R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
 | R9+ | Speed (translator) and a Direct3D 11 GS renderer | planned |
 
 ### Current roadblocks
 
-- **Start does nothing at the title screen.** The game polls the controller
-  only once, in its simplest mode, and then ignores the buttons. The next
-  round looks at the controller handshake and how pad state reaches the game.
+- **Beyond the main menu is untested.** Start at the title now reaches the
+  menu: the game's pad module sets up the DualShock 2 and polls it every
+  frame (the controller port's status register had reported a connected pad
+  as failed). Starting a new game has not been tried yet.
 - **Not checked in detail yet.** The intro and title are drawn in 3D with
   sound, but the picture has not been compared with a real console; some
   textures and edges may be wrong.

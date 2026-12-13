@@ -12,7 +12,7 @@
  * pad id bytes. No emulator source was used.
  *
  * Approximations: a transfer takes time in proportion to the bytes sent
- * (about 33 us each); RECV1 reports the last command's device; the multitap
+ * (about 33 us each); RECV1 accumulates the failed commands of a batch; the multitap
  * is not modelled (ports 0 and 1 only). The controller in port 1 is the
  * host's keyboard and XInput pad 1, port 2 is XInput pad 2 when connected.
  * Without a gamepad the arrow keys also move the left stick, so a game that
@@ -50,6 +50,7 @@ static void xinput_load(void) {
 typedef struct Pad {
     int config, analog, locked;       /* config mode (2 = entering, -1 = leaving), analog mode, mode locked by the game */
     uint32_t native;                  /* 4Fh: which of the 18 analog values the game asked for */
+    uint8_t attr[12];                 /* 40h: the button attributes, default 02h */
     uint8_t vib[6];                   /* 4Dh: motor mapping, 00h small, 01h large, FFh none */
     uint8_t motor_s, motor_l;
     int rumbling;
@@ -71,7 +72,7 @@ static void rumble(int n) {
 
 static void pad_reset(void) {
     memset(g_pad, 0, sizeof g_pad);
-    for (int i = 0; i < 2; i++) memset(g_pad[i].vib, 0xFF, 6);
+    for (int i = 0; i < 2; i++) { memset(g_pad[i].vib, 0xFF, 6); memset(g_pad[i].attr, 2, 12); }
 }
 
 /* the host pad, button bit set = pressed (PS1 order: select l3 r3 start up right down left l2 r2 l1 r1 tri circle cross square) */
@@ -103,9 +104,9 @@ static int pad_poll(int n, int config, uint8_t *r) {
     r[0] = 0xFF; r[2] = 0x5A;
     r[3] = (uint8_t)~pr; r[4] = (uint8_t)(~pr >> 8);
     r[1] = config ? 0xF3 : (analog ? (pressure ? 0x79 : 0x73) : 0x41);
-    int len = (analog || config) ? 9 : 5;
+    int len = (analog || config) ? 9 : 5;   /* 5 digital, 9 analog or config, 21 with the DualShock 2 pressures */
     r[5] = rx; r[6] = ry; r[7] = lx; r[8] = ly;
-    if ((analog && pressure) || config) {
+    if (analog && pressure && !config) {   /* config mode answers are always 9 bytes (psx-spx) */
         static const int bit[12] = { 5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9 };   /* right left up down triangle circle cross square l1 r1 l2 r2 */
         for (int i = 0; i < 12; i++) r[9 + i] = (pr >> bit[i]) & 1 ? 0xFF : 0;
         len = 21;
@@ -125,16 +126,20 @@ static int pad_xfer(int port, const uint8_t *tx, int txn, uint8_t *rx, int rxn) 
         r[0] = 0xFF; r[1] = 0xF3; r[2] = 0x5A;
         switch (cmd) {
         case 0x42: len = pad_poll(n, 1, r); break;
-        case 0x41: { static const uint8_t d6[6] = { 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A }; memcpy(r + 3, d6, 6); break; }
+        case 0x41: {   /* the last byte is 5Ah: the disc's PADMAN stops its setup when it is 00h (psx-spx lists 00h) */
+             static const uint8_t d6[6] = { 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x5A }; memcpy(r + 3, d6, 6); break; }
         case 0x43: if (txn > 3) finish = tx[3] ? 2 : 3; break;
         case 0x44: if (txn > 3 && !p->locked) p->analog = tx[3] & 1; if (txn > 4) p->locked = tx[4] == 3; break;
         case 0x45: { uint8_t d6[6] = { 0x03, 0x02, (uint8_t)p->analog, 0x02, 0x01, 0x00 }; memcpy(r + 3, d6, 6); break; }
         case 0x46: { uint8_t d6[6] = { 0, 0, 1, 2, 0, 0x0A }; if (txn > 3 && tx[3] == 1) { d6[3] = 1; d6[4] = 1; d6[5] = 0x14; } memcpy(r + 3, d6, 6); break; }
         case 0x47: { static const uint8_t d6[6] = { 0, 0, 2, 0, 1, 0 }; memcpy(r + 3, d6, 6); break; }
         case 0x48: r[7] = (txn > 3 && tx[3] <= 1) ? 1 : 0; break;
-        case 0x4C: { uint8_t d6[6] = { 0, 0, 0, 4, 0, 0 }; if (txn > 3 && tx[3]) d6[3] = 7; memcpy(r + 3, d6, 6); break; }
+        case 0x40: if (txn > 4) { uint8_t i = tx[3]; if (i > 0x0B) r[5] = 0xFF; else { r[5] = p->attr[i]; if (tx[4] <= 3) p->attr[i] = tx[4]; } } break;   /* the reply carries the old value */
+        case 0x4C: { uint8_t d6[6] = { 0, 0, 0, 0, 0, 0 }; if (txn > 3) d6[3] = tx[3] == 0 ? 4 : tx[3] == 1 ? 7 : 0; memcpy(r + 3, d6, 6); break; }
         case 0x4D: memcpy(r + 3, p->vib, 6); for (int i = 0; i < 6 && 3 + i < txn; i++) p->vib[i] = tx[3 + i]; break;
-        case 0x4F: if (txn > 5) p->native = tx[3] | (uint32_t)tx[4] << 8 | (uint32_t)tx[5] << 16; r[8] = 0x5A; break;
+        case 0x4F:   /* a 48-bit enable mask; it is ignored when bits 18-39 are set */
+            if (txn > 8 && !(tx[5] & 0xFC) && !tx[6] && !tx[7] && !tx[8]) p->native = tx[3] | (uint32_t)tx[4] << 8 | (uint32_t)tx[5] << 16;
+            break;
         }
         if (cmd == 0x43 && finish == 3) p->config = -1;
     } else {
@@ -162,7 +167,7 @@ static int pad_xfer(int port, const uint8_t *tx, int txn, uint8_t *rx, int rxn) 
 /* ---- the engine */
 void sio2_reset(void) {
     memset(g_send3, 0, sizeof g_send3); memset(g_port1, 0, sizeof g_port1); memset(g_port2, 0, sizeof g_port2);
-    g_ctrl = 0; g_recv1 = 0x1D100; g_recv2 = 0xF; g_recv3 = 0; g_stat78 = 0;
+    g_ctrl = 0; g_recv1 = 0x1100; g_recv2 = 0xF; g_recv3 = 0; g_stat78 = 0;
     g_txn = g_txr = g_rxn = g_rxr = 0; g_busy = 0; g_cmd = 0; g_wait = 0;
     pad_reset();
     mc_reset();
@@ -196,7 +201,10 @@ static int run_command(void) {
         while (i < n && seen[i] != key) i++;
         if (i == n && n < 64) { seen[n++] = key; LOG("sio2: port %d device %02X command %02X, %d bytes out, %d in%s", port, tx[0], txn > 1 ? tx[1] : 0, txn, rxn, ok ? "" : " (nothing connected)"); }
     }
-    g_recv1 = ok ? (tx[0] == 0x81 ? 0x11100 : 0x1D100) : 0x1F000;   /* MCMAN accepts an answer when bits 12-15 of RECV1 are 1; a pad's 0x1D100 is for PADMAN */
+    /* RECV1 is the status of the whole batch (ps2tek: 1100h for a connected device, 1D100h for a disconnected one). PADMAN
+     * fails a command when bit 13 or bit 16 + its index is set, MCMAN when bits 12-15 are not 1, so a missing device
+     * sets bits 14-15 (D000h) and its own bit 16 + index, and the other commands of the batch stay untouched */
+    if (!ok) g_recv1 |= 0xD000u | 1u << (16 + (g_cmd & 15));
     rx_push(rx, rxn);
     if (g_rxblk > rxn) { uint8_t z[0x200]; memset(z, 0, sizeof z); rx_push(z, g_rxblk - rxn); }   /* and the receive block is as big as the transmit block */
     g_cmd++;
@@ -242,7 +250,7 @@ void sio2_wr(uint32_t off, int size, uint32_t v) {
     case 0x60: g_txblk = 0; if (g_txn < FIFO_SIZE) g_tx[g_txn++] = (uint8_t)v; (void)size; return;
     case 0x68:
         g_ctrl = v;
-        if (v & 1) { g_busy = 1; g_cmd = 0; g_wait = 0; g_rxn = g_rxr = 0; }
+        if (v & 1) { g_busy = 1; g_cmd = 0; g_recv1 = 0x1100; g_wait = 0; g_rxn = g_rxr = 0; }
         return;
     case 0x78: g_stat78 = v; return;
     }

@@ -282,8 +282,8 @@ for real on the emulated IOP.
 | VBLANK, EVBLANK | implemented | INTC bits 0 and 11 at the start and end of the blanking interval; the VBLANK module's waits and handlers |
 | CDVD registers (0x1F402000) | forwarded | to `cdvd_io_rd/wr` |
 | SPU2 (0x1F900000), DEV9 (0x1F802000) | stand-ins | plain storage; any other unknown register is logged once |
-| SIO2 (0x1F808200, `sio2.c`) | implemented | SEND3 (16 commands: port in bits 0-1, bytes out in 8-16, bytes in in 18-26), port settings, FIFO_OUT (0x260) and FIFO_IN (0x264) by register or DMA 11/12, CTRL bit 0 starts, interrupt on INTC bit 17 after about 33 us per byte; RECV1 is 0x1D100 for a connected device, 0x1F000 otherwise. First byte 01h = controller, 81h = memory card |
-| Controllers (`sio2.c`) | implemented | DualShock 2 in port 1 (keyboard and XInput 1; arrow keys also move the left stick when no gamepad is present), port 2 is XInput 2 when connected. Commands 40-4F: poll (id 41h digital, 73h analog, 79h with 12 pressure bytes, F3h in config mode), enter/leave config, set mode, model, act, comb, mode queries, motor mapping (rumble goes to XInput) and native mode. Pressures are 0 or FFh. Only the poll was exercised by the test disc |
+| SIO2 (0x1F808200, `sio2.c`) | implemented | SEND3 (16 commands: port in bits 0-1, bytes out in 8-16, bytes in in 18-26), port settings, FIFO_OUT (0x260) and FIFO_IN (0x264) by register or DMA 11/12, CTRL bit 0 starts, interrupt on INTC bit 17 after about 33 us per byte; RECV1 is the status of the whole batch: 0x1100 when every command found its device (ps2tek), and each command without a device adds 0xD000 and its own bit 16 + its index (one missing device alone gives ps2tek's 0x1D100). The disc's PADMAN treats bit 13 and bit 16 + the command index as a failed command and reads RECV1 once per batch (port 0 and port 1 polled together), so "the last command decides" made it report an error every frame and give up; RECV2 is 0xF. First byte 01h = controller, 81h = memory card |
+| Controllers (`sio2.c`) | implemented | DualShock 2 in port 1 (keyboard and XInput 1; arrow keys also move the left stick when no gamepad is present), port 2 is XInput 2 when connected. Commands 40-4F: poll (id 41h digital, 73h analog, 79h with 12 pressure bytes, F3h in config mode), enter/leave config, set mode, model, act, comb, mode queries, motor mapping (rumble goes to XInput) and native mode. Pressures are 0 or FFh. The test disc's PADMAN now runs its whole setup (43h, 45h, 46h, 47h, 4Ch, 4Dh, 41h, 44h, 4Fh, 40h) and then polls with 21 bytes every frame. Replies follow psx-spx (config-mode polls are 9 bytes, 4Ch answers 04h/07h/00h for index 0/1/other, 40h keeps the button attributes, 4Fh ignores masks with bits 18-39 set); 41h ends in 5Ah, which the disc's PADMAN needs and psx-spx lists as 00h. CTRL bits 2-3 (reset) are not modelled |
 | Memory cards (`memcard.c`) | implemented (R6) | an 8 MB card in each port, RECV1 0x1D100; see "Memory cards" below |
 | SIF: MSCOM, SMCOM, MSFLG, SMFLG, CTRL, BD6 | implemented | MSFLG and SMFLG set bits from their own side and clear from the other; CTRL is stored |
 | SIF0 (IOP DMA 9 to EE DMAC channel 5) | implemented | the IOP's tag is four words (address, end/IRQ in bits 31/30, word count, then the EE's 64-bit DMAtag); the EE side reads the tag from the FIFO (destination chain) |
@@ -375,9 +375,8 @@ registers; the memories repeat every 4 KB (VU0) in the EE window.
 ## Memory cards (R6: runtime/ps2/memcard.c)
 
 SIO2 hands every packet that starts with 81h on SIO2 port 2 or 3 to `mc_xfer` (the cards are SIO2 ports 2 and 3, the pads ports 0
-and 1; the disc's MCMAN sends only these). Each slot holds a card. A card answers RECV1 0x11100 (MCMAN accepts an answer when bits
-12-15 are 1; a pad's is 0x1D100); a command it does not know (the PS1-style 52h/53h/57h) is not answered and RECV1 becomes
-0x1F000.
+and 1; the disc's MCMAN sends only these). Each slot holds a card. A card answers RECV1 0x1100 (MCMAN accepts an answer when bits
+12-15 are 1); a command it does not know (the PS1-style 52h/53h/57h) is not answered and RECV1 gets 0xD000 added.
 
 **DMA blocks.** MCMAN fills the transmit buffer with one 0x24-word (144-byte) block per command and starts DMA 11 (and 12 for
 the answers) with that block size and one block per command (BCR = count << 16 | 0x24). The SIO2 takes each command's bytes
