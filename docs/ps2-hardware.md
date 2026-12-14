@@ -616,7 +616,9 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   is skipped, only when: loop skipping (analysis, recording, hit handling) went from about 5% of the main thread to about 1% (gameplay, screenshots identical).
 - **GS** (`gs_mem.c`, `gs_draw.c`, `pcrtc.c`): the block lookup uses shifts instead of six divisions, and the
   32-bit-per-pixel formats (CT32, CT24, Z32, Z24, nearly every pixel drawn) have a short path with constant page and block
-  sizes; the PCRTC reads the displayed row block by block (`gs_read_row`); a fragment only reads the old frame buffer
+  sizes; the PCRTC reads the displayed row block by block (`gs_read_row`); a host-to-local transfer works out its
+  destination layout once and steps the pixel position instead of dividing by the width per pixel, and takes 32- and
+  16-bit IMAGE data a whole pixel at a time; a fragment only reads the old frame buffer
   pixel when something uses it; sprites build the fixed part of the fragment once and compute texture coordinates per
   column and per row; triangles step the integer edge functions and interpolate only the attributes they use;
   `log2` is skipped when Q is exactly 1.
@@ -648,7 +650,6 @@ That holds as long as no thread touches memory another thread writes at the same
 | Texture page with writes still running | waits for them; pages are bounded by the primitive's own texture coordinates (a convex combination of the vertex values, every reachable mip level, the wrap modes) |
 | Write to a page a running primitive reads as a texture | waits for those reads |
 | Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn alone on the GS thread after a full wait |
-| Sprite whose texture is its own frame buffer (same layout, one mip level, no depth write) and every texel it reads inside itself lies below its pixel's row, or on it and not to the left | after a full wait its texture pages are copied; the band threads draw it reading the copy (in drawing order each read sees the old value anyway) |
 | Sprite whose texture is its own frame buffer (same layout, one mip level, no depth write) and every texel it reads inside itself lies below its pixel's row, or on it and not to the left | after a full wait its texture pages are copied; the band threads draw it reading the copy (in drawing order each read sees the old value anyway) |
 | Block mode: from a set-up block's fifth primitive, when its whole scissor rectangle (frame and depth pages) and whole texture (every level and wrap range) pass the checks above as one primitive | checked and waited for once; its later primitives skip the per-page work, the pages count as written by the block's last command |
 | CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; expanded CLUTs live in 64 copies so running primitives keep theirs |

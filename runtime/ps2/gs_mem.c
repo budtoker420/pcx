@@ -222,7 +222,14 @@ static struct {
     uint32_t cnt, total, part; int partn;
 } T;
 
-void gs_trx_reset(void) { memset(&T, 0, sizeof T); }
+/* Host-to-local writes go through the destination surface and the position of the next pixel, worked out once and
+ * then stepped (the same pixels as the division by the width gives). Rebuilt when a transfer register is written, after
+ * a state load, and whenever the count is not where the step left it. */
+static Surf g_tdst;
+static int g_tdst_ok;
+static uint32_t g_tpos_cnt = ~0u, g_tpos_x, g_tpos_y;
+
+void gs_trx_reset(void) { memset(&T, 0, sizeof T); g_tdst_ok = 0; g_tpos_cnt = ~0u; }
 
 static int psm_bytes(int psm) {      /* bytes per pixel in the host stream, 0 = 4-bit */
     switch (psm) {
@@ -235,9 +242,14 @@ static int psm_bytes(int psm) {      /* bytes per pixel in the host stream, 0 = 
 }
 
 static void trx_put(uint32_t raw) {
-    uint32_t xi = T.rrw ? T.cnt % (uint32_t)T.rrw : 0, yi = T.rrw ? T.cnt / (uint32_t)T.rrw : 0;
-    gs_mem_wr(T.dpsm, T.dbp, T.dbw, T.dsax + (int)xi, T.dsay + (int)yi, raw);
-    if (++T.cnt >= T.total) T.mode = 0;
+    if (!g_tdst_ok) { gs_surf(&g_tdst, T.dpsm, T.dbp, T.dbw); g_tdst_ok = 1; }
+    if (g_tpos_cnt != T.cnt) {
+        g_tpos_x = T.rrw ? T.cnt % (uint32_t)T.rrw : 0; g_tpos_y = T.rrw ? T.cnt / (uint32_t)T.rrw : 0;
+    }
+    if (g_gs_mem) surf_wr(&g_tdst, T.dpsm, T.dsax + (int)g_tpos_x, T.dsay + (int)g_tpos_y, raw);   /* as gs_mem_wr (never negative) */
+    g_tpos_cnt = ++T.cnt;
+    if (T.rrw && ++g_tpos_x >= (uint32_t)T.rrw) { g_tpos_x = 0; g_tpos_y++; }   /* width 0 (TRXREG rewritten mid-transfer): stays at 0,0 */
+    if (T.cnt >= T.total) T.mode = 0;
 }
 
 void gs_exec_hwreg(uint64_t v) {
@@ -245,6 +257,10 @@ void gs_exec_hwreg(uint64_t v) {
     if (T.mode != 1) return;
     gs_bands_trx_write();
     n = psm_bytes(T.dpsm);
+    if ((n == 4 || n == 2) && T.partn == 0) {   /* whole pixels in the doubleword: what the byte loop below gives */
+        for (i = 0; i < 64 && T.mode == 1; i += n * 8) trx_put((uint32_t)(v >> i) & (n == 4 ? 0xFFFFFFFFu : 0xFFFFu));
+        return;
+    }
     for (i = 0; i < 8 && T.mode == 1; i++) {
         uint32_t b = (uint32_t)(v >> (i * 8)) & 0xFF;
         if (n == 0) { trx_put(b & 15); if (T.mode == 1) trx_put(b >> 4); }
@@ -312,6 +328,7 @@ static void trx_copy(void) {
 }
 
 void gs_trx_reg(int reg, uint64_t v) {
+    g_tdst_ok = 0; g_tpos_cnt = ~0u;
     switch (reg) {
     case 0x50:
         T.sbp = (uint32_t)(v & 0x3FFF); T.sbw = (int)((v >> 16) & 63); T.spsm = (int)((v >> 24) & 63);
@@ -358,4 +375,5 @@ void gs_mem_state(StIO *s) {
     if (!g_gs_mem) { st_fail(s, "out of memory"); return; }
     st_io(s, g_gs_mem, GS_MEM_SIZE);
     ST(s, T);
+    if (st_loading(s)) { g_tdst_ok = 0; g_tpos_cnt = ~0u; }
 }
