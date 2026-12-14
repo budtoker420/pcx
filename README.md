@@ -19,8 +19,8 @@ PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
 boot, but games are not playable yet: the first test disc plays its 3D intro
 with sound, goes through its title screen and main menu, formats a memory card
-and creates its save file (or skips saving), plays the new-game cutscene and
-reaches gameplay with the player character under control, far below real speed.
+and creates its save file (broken on current main, see below; or skips saving), plays the new-game cutscene and
+reaches gameplay with the player character walking the level, below real speed.
 
 | Round | Part | Status |
 |---|---|---|
@@ -30,24 +30,23 @@ reaches gameplay with the player character under control, far below real speed.
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
-| R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player character falls through the ground |
+| R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player stays on the ground and the streaks across gameplay are gone |
 | R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
-| R9+ | Speed (VU1 recompiler) and a Direct3D 11 GS renderer | in progress: the VU1 recompiler is being written |
+| R9+ | Speed (recompilers) and a Direct3D 11 GS renderer | in progress: x64 recompilers for the EE and both vector units are done (checked against the interpreters), the software GS renderer draws on several threads; the Direct3D 11 renderer is not started |
 
 ### Current roadblocks
 
-- **Falling through the ground.** Once gameplay starts, the player character
-  drops through the level and the game keeps respawning it. Being worked on.
-- **Speed.** The status line now counts what the game really shows: about
-  4-6 pictures per second at the title in a window (real speed is 25-60,
-  depending on the game). Emulating one VBlank takes about 30 ms on the main
-  thread (the budget is 16.7 ms), half of it in the VU1 interpreter, and the
-  software GS renderer needs about 20 ms per VBlank on its own thread. The VU1
-  recompiler and a Direct3D 11 GS renderer are the planned cures. Until then a
-  short key press is held until the game has drawn 2 new pictures, so it is
-  not lost between two pad reads.
-- **Slow memory card writes.** Formatting a card and creating the test disc's
-  save file take a few minutes; the card's byte timing is an assumption.
+- **Memory cards.** Formatting a card hangs on current main: the card checks
+  stop partway through boot, so the game never sends the format. An earlier
+  build (f6635ca) still formats, and the change that broke it is being tracked
+  down. Card writes are also too slow: formatting and the first save took
+  minutes even when they worked. Both are being fixed.
+- **Speed.** Headless test runs on a quiet machine reach about 49 VBlanks per
+  second at boot and about 36 in gameplay (real speed is 60). The software GS
+  renderer takes about 12 ms per VBlank on its own threads; a Direct3D 11 GS
+  renderer is still to come. A short
+  key press is held until the game has drawn 2 new pictures, so it is not lost
+  between two pad reads.
 - **Not checked in detail yet.** The picture has not been compared with a real
   console. Black specks in text (a depth rounding error) are fixed; reports of
   dark dots on distant scenery and black streaks in fast camera moves are not
