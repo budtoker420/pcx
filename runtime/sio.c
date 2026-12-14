@@ -48,6 +48,7 @@ int sio_pad2_poll(PadState *p) {
         { XINPUT_GAMEPAD_A, 14 }, { XINPUT_GAMEPAD_X, 15 },
     };
     XINPUT_STATE st;
+    if (host_headless()) return 0;   /* --fast test runs never read a real pad (see host_poll) */
     xinput_init();
     if (!xget || retry > 0) { if (retry > 0) retry--; return 0; }
     if (xget(1, &st) != ERROR_SUCCESS) { retry = 50; return 0; }

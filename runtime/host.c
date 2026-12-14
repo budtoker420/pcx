@@ -481,7 +481,10 @@ void host_poll(PadState *p) {
     for (int i = 0; i < g_script_n; i++)
         if (script_active(i))
             pressed |= 1u << g_script[i].button;
-    int fg = GetForegroundWindow() == g_hwnd;
+    /* --fast runs are tests: only the --input script presses buttons, never a real keyboard or pad on
+     * the PC running them, so a run gives the same result on every machine and every time */
+    int real = !host_headless();
+    int fg = real && GetForegroundWindow() == g_hwnd;
     if (fg) {
         struct { int vk, b; } km[] = {
             { VK_UP, B_UP }, { VK_DOWN, B_DOWN }, { VK_LEFT, B_LEFT }, { VK_RIGHT, B_RIGHT },
@@ -495,7 +498,7 @@ void host_poll(PadState *p) {
     }
     p->lx = p->ly = p->rx = p->ry = 128;
     p->analog = 0;
-    if (pXInputGetState) {
+    if (real && pXInputGetState) {
         XINPUT_STATE st;
         if (pXInputGetState(0, &st) == ERROR_SUCCESS) {
             WORD b = st.Gamepad.wButtons;
