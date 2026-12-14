@@ -243,6 +243,8 @@ Games run without one. Profiles are not kept in git: write your own in
   memory card files are not in it. Example: reach gameplay once with
   `--fast --frames 27000 --input "..." --save-state play.pcxs`, then test from
   there with `--fast --load-state play.pcxs --frames 300 --shot 50`.
+  `PCX_STATE_CHECK=1` loads every state back right after saving it and logs
+  any section that does not come out the same.
 - `--tty <file>` writes the program's console output (BIOS putchar, puts,
   printf, putc and write to fd 1) to a file unchanged; it is also in the log
   as `console:` lines. Output stops at 64 MB.

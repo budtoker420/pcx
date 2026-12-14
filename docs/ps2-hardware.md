@@ -651,7 +651,8 @@ statics (their lines are logged again after a load) and the `--tty`/WAV files.
 **Refused** with a `state:` log line: another game's serial, another PCX version or state format, a missing section or
 one whose size differs from what the build reads (its structures changed: bump `STATE_FORMAT` when a stored structure
 changes). Loading keeps a copy of the running machine and puts it back if the state turns out unusable, so a failed
-F7 changes nothing.
+F7 changes nothing. `PCX_STATE_CHECK=1` loads each state back as it is saved, saves again and logs any section
+that differs (a pointer or field that does not survive the trip).
 
 **Checked:** from the test disc's title screen (frame 3300), after the memory card prompt (4600) and in the intro
 (8000), a run from the state gives byte-identical screenshots, `--tty` output and log lines to the run that saved it

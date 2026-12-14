@@ -146,6 +146,28 @@ static uint8_t *read_file(const char *path, size_t *n) {
     return b;
 }
 
+static void roundtrip_check(const StIO *a) {
+    StIO b;
+    size_t pa = sizeof(Header), pb = sizeof(Header);
+    int bad = 0;
+    uint8_t *copy = malloc(a->len);
+    if (!copy) return;
+    memcpy(copy, a->buf, a->len);
+    if (!load_all(copy, a->len)) { LOG("state check: the state does not load back"); free(copy); return; }
+    memset(&b, 0, sizeof b);
+    save_all(&b);
+    for (int i = 0; i < NSEC && pa + 12 <= a->len && pb + 12 <= b.len; i++) {
+        uint32_t na, nb;
+        memcpy(&na, a->buf + pa + 8, 4); memcpy(&nb, b.buf + pb + 8, 4);
+        if (na != nb) { LOG("state check: %.8s: %u bytes, then %u", k_sections[i].tag, na, nb); bad++; }
+        else for (uint32_t k = 0; k < na; k++)
+            if (a->buf[pa + 12 + k] != b.buf[pb + 12 + k]) { LOG("state check: %.8s differs at byte %u (%02X, then %02X)", k_sections[i].tag, k, a->buf[pa + 12 + k], b.buf[pb + 12 + k]); bad++; break; }
+        pa += 12 + na; pb += 12 + nb;
+    }
+    LOG("state check: %s", bad ? "the state does not come back the same" : "every section comes back the same");
+    free(b.buf); free(copy);
+}
+
 int ps2_state_save(const char *path) {
     StIO s;
     FILE *f;
@@ -153,6 +175,10 @@ int ps2_state_save(const char *path) {
     memset(&s, 0, sizeof s);
     save_all(&s);
     if (s.err) { free(s.buf); LOG("state: not saved"); return 0; }
+    {   /* PCX_STATE_CHECK=1: load the state back and save again; every section must come out the same */
+        const char *e = getenv("PCX_STATE_CHECK");
+        if (e && *e == '1') roundtrip_check(&s);
+    }
     f = fopen(path, "wb");
     ok = f && fwrite(s.buf, 1, s.len, f) == s.len;
     if (f && fclose(f)) ok = 0;
