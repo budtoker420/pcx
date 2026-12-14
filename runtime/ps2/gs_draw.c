@@ -662,6 +662,8 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    by the dispatching thread alone once every earlier command is done. The exception is a sprite whose texture is
  *    its own frame buffer and which only reads texels it has not drawn yet (sprite_reads_ahead): once every earlier
  *    command is done its texture pages are copied and the band threads draw it reading the copy.
+ *  - A block that has drawn a few primitives can switch to block mode: its whole scissor rectangle and its whole
+ *    texture are checked and waited for once, and its later primitives skip the per-page work (block_enter).
  *  - The dispatching thread's own memory work waits for the commands it overlaps: CLUT loads (the pages they read),
  *    host-to-local transfers (the pages they write, also between two IMAGE words when a command touching them was
  *    queued in between), local-to-local copies (everything). Reads from outside (PCRTC, local-to-host, gs_sync) wait
@@ -887,7 +889,7 @@ static int tex_range(const Draw *d, int type, const Vtx *q, int *ulo, int *uhi, 
 static int tex_pages(const Draw *d, int type, const Vtx *q, uint32_t *mk, uint32_t stamp, uint16_t *ls) {
     const Tex *t = &d->tx;
     int l, n = 0, top = t->mmin >= 2 ? t->mxl : 0, ulo = 0, uhi = 0, vlo = 0, vhi = 0;
-    int known = tex_range(d, type, q, &ulo, &uhi, &vlo, &vhi);
+    int known = q ? tex_range(d, type, q, &ulo, &uhi, &vlo, &vhi) : 0;   /* no vertices: every page any primitive can read */
     for (l = 0; l <= top; l++) {
         int a0, a1, b0, b1;
         if (known) {
@@ -973,10 +975,83 @@ static int sprite_reads_ahead(const Draw *d, const Vtx *a, const Vtx *b, int x0,
     return dv > 0 || (dv == 0 && du >= 0);
 }
 
+/* Block mode. A block that has drawn BLOCK_AFTER primitives stops tracking pages per primitive when that can be done
+ * once for all its primitives: every page its scissor rectangle covers in the frame and depth buffers counts as
+ * written by each of them, every page its texture can reach (all levels, the whole wrap range) as read. That is checked
+ * like one big primitive (one-to-one layouts, no texture page among the written ones, not two layouts over one page)
+ * and its waits are made once; a primitive then only needs its rows. The writes go into the per-page table when the
+ * block ends (or whenever something asks, last_write). A superset of each primitive's pages can only add waits. */
+#define BLOCK_AFTER 4
+static int g_bmode;                         /* the current block: 0 per primitive so far, 1 block mode, -1 cannot */
+static int g_bprims;                        /* primitives the current block has drawn */
+static uint64_t g_bseq;                     /* its last command in block mode (0 none yet) */
+static int g_bhit;                          /* its pages overlap the open host-to-local transfer */
+static uint32_t g_bstamp, g_mkBF[512], g_mkBZ[512];
+static uint16_t g_lsBF[512], g_lsBZ[512];
+static int g_nBF, g_nBZ;
+
+/* a page's last pending write: the per-page table, or the current block if it writes the page in block mode */
+static inline uint64_t last_write(int p) {
+    uint64_t w = g_lastW[p];
+    return (g_bmode == 1 && g_bseq > w && (g_mkBF[p] == g_bstamp || g_mkBZ[p] == g_bstamp)) ? g_bseq : w;
+}
+
+static int block_enter(StateBlk *b) {
+    const Draw *d = &b->d;
+    int i, n;
+    uint64_t wait = 0;
+    if (!layout_ok(&d->fs, d->fpsm, d->sx1, d->sy1) || (b->zr && !layout_ok(&d->zs, d->zpsm, d->sx1, d->sy1))) return 0;
+    if (++g_bstamp == 0) { memset(g_mkBF, 0, sizeof g_mkBF); memset(g_mkBZ, 0, sizeof g_mkBZ); g_bstamp = 1; }
+    g_nBF = rect_pages(&d->fs, d->sx0, d->sy0, d->sx1, d->sy1, g_mkBF, g_bstamp, g_lsBF, 0);
+    g_nBZ = b->zr ? rect_pages(&d->zs, d->sx0, d->sy0, d->sx1, d->sy1, g_mkBZ, g_bstamp, g_lsBZ, 0) : 0;
+    if (b->zr && (d->zs.loc != d->fs.loc || b->kZ != b->kF))   /* two layouts over one page */
+        for (i = 0; i < g_nBZ; i++) if (g_mkBF[g_lsBZ[i]] == g_bstamp) return 0;
+    n = 0;
+    if (d->tme) {
+        stamp_next();
+        n = tex_pages(d, 0, NULL, g_mkT, g_stamp, g_lsT);
+        for (i = 0; i < n; i++) if (g_mkBF[g_lsT[i]] == g_bstamp || g_mkBZ[g_lsT[i]] == g_bstamp) return 0;
+    }
+    /* the block's reads so far are among these pages (C), so none of its written pages is in C either */
+    for (i = 0; i < n; i++) {
+        int p = g_lsT[i];
+        if (g_mkC[p] == g_cstamp) continue;
+        g_mkC[p] = g_cstamp; b->lsT[b->nT++] = (uint16_t)p;
+        if (g_lastW[p] > wait) wait = g_lastW[p];
+        if (g_trx_on && g_mkX[p] == g_trx_stamp) g_ctrx = 1;
+    }
+    for (i = 0; i < g_nBF; i++) {
+        int p = g_lsBF[i];
+        if (g_lastR[p] > wait) wait = g_lastR[p];
+        if ((g_wloc[p] != d->fs.loc || g_wkey[p] != b->kF) && g_lastW[p] > wait) wait = g_lastW[p];
+    }
+    for (i = 0; i < g_nBZ; i++) {
+        int p = g_lsBZ[i];
+        if (g_lastR[p] > wait) wait = g_lastR[p];
+        if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
+    }
+    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+    for (i = 0; i < g_nBF; i++) { int p = g_lsBF[i]; g_wloc[p] = d->fs.loc; g_wkey[p] = b->kF; }
+    for (i = 0; i < g_nBZ; i++) { int p = g_lsBZ[i]; g_wloc[p] = d->zs.loc; g_wkey[p] = b->kZ; }
+    g_bhit = g_ctrx;
+    if (g_trx_on) {
+        for (i = 0; i < g_nBF && !g_bhit; i++) g_bhit = g_mkX[g_lsBF[i]] == g_trx_stamp;
+        for (i = 0; i < g_nBZ && !g_bhit; i++) g_bhit = g_mkX[g_lsBZ[i]] == g_trx_stamp;
+    }
+    g_bseq = 0;
+    g_bmode = 1;
+    return 1;
+}
+
 /* A new set-up block for the registers as they are now; the old block's texture reads go into the per-page table. */
 static void state_new(void) {
     StateBlk *b = &g_sb[g_sb_cur];
     int i;
+    if (g_bmode == 1 && g_bseq) {           /* the old block's writes in block mode */
+        for (i = 0; i < g_nBF; i++) if (g_lastW[g_lsBF[i]] < g_bseq) g_lastW[g_lsBF[i]] = g_bseq;
+        for (i = 0; i < g_nBZ; i++) if (g_lastW[g_lsBZ[i]] < g_bseq) g_lastW[g_lsBZ[i]] = g_bseq;
+    }
+    g_bmode = 0; g_bprims = 0; g_bseq = 0;
     if (g_cseq) for (i = 0; i < b->nT; i++) if (g_lastR[b->lsT[i]] < g_cseq) g_lastR[b->lsT[i]] = g_cseq;   /* the old block's reads */
     g_cseq = 0;
     g_sb_cur = (g_sb_cur + 1) & (SB_N - 1);
@@ -1024,6 +1099,16 @@ static void bands_dispatch(int type) {
     if (!prim_box(d, type, S.q, &x0, &y0, &x1, &y1)) return;   /* nothing inside the scissor */
     if (g_dl_pend - g_min_done >= DL_SIZE) bands_wait(g_dl_pend - DL_SIZE + 1);   /* the ring is full */
     seq = g_dl_pend + 1;
+    if (g_bmode == 0 && ++g_bprims > BLOCK_AFTER && !block_enter(b)) g_bmode = -1;
+    if (g_bmode == 1) {                     /* block mode: the pages were dealt with for the whole block */
+        g_bseq = seq;
+        if (d->tme) g_cseq = seq;
+        g_sb_use[g_sb_cur] = seq;
+        if (d->tme && d->tx.indexed) g_clx_use[b->clx] = seq;
+        if (g_trx_on && g_bhit) g_trx_wait = seq;
+        push_cmd(type, y0, y1, seq);
+        return;
+    }
     stamp_next();
     nF = rect_pages(&d->fs, x0, y0, x1, y1, g_mkF, g_stamp, g_lsF, 0);
     if (b->zr) nZ = rect_pages(&d->zs, x0, y0, x1, y1, g_mkZ, g_stamp, g_lsZ, 0);
@@ -1105,7 +1190,7 @@ static void bands_mem_read(int psm, uint32_t bp, int bw, int x0, int y0, int x1,
     gs_surf(&s, psm, bp, bw);
     stamp_next();
     n = rect_pages(&s, x0, y0, x1, y1, g_mkT, g_stamp, g_lsT, 0);
-    for (i = 0; i < n; i++) if (g_lastW[g_lsT[i]] > wait) wait = g_lastW[g_lsT[i]];
+    for (i = 0; i < n; i++) if (last_write(g_lsT[i]) > wait) wait = last_write(g_lsT[i]);
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
 }
 
@@ -1127,13 +1212,18 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
         int p = g_lsT[i];
         uint64_t r = last_read(p);
         g_mkX[p] = g_trx_stamp;
-        if (g_lastW[p] > wait) wait = g_lastW[p];
+        if (last_write(p) > wait) wait = last_write(p);
         if (r > wait) wait = r;
     }
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
-    if (!g_dirty) {                         /* the current block's texture against the new transfer */
+    if (!g_dirty) {                         /* the current block's texture (and in block mode its written pages) against the new transfer */
         const StateBlk *b = &g_sb[g_sb_cur];
         for (i = 0; i < b->nT; i++) if (g_mkX[b->lsT[i]] == g_trx_stamp) g_ctrx = 1;
+        if (g_bmode == 1) {
+            g_bhit = g_ctrx;
+            for (i = 0; i < g_nBF && !g_bhit; i++) g_bhit = g_mkX[g_lsBF[i]] == g_trx_stamp;
+            for (i = 0; i < g_nBZ && !g_bhit; i++) g_bhit = g_mkX[g_lsBZ[i]] == g_trx_stamp;
+        }
     }
     g_trx_on = 1;
 }
