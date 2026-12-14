@@ -18,6 +18,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "ps2_state.h"
 
 enum { ST_CODE, ST_REGS, ST_WAIT, ST_MPG, ST_UNPACK, ST_DIRECT };      /* what the unit does with the next word */
 enum { W_VU = 1, W_GIF12 = 2, W_GIFALL = 4 };                          /* ST_WAIT conditions */
@@ -421,4 +422,19 @@ void vif_io_wr(uint32_t a, uint32_t x) {
     case 0x10: case 0x11: case 0x12: case 0x13: v->r[r & 3] = x; break;
     case 0x14: case 0x15: case 0x16: case 0x17: v->c[r & 3] = x; break;
     }
+}
+
+/* save states: both units with their word queues; ST_REGS's destination pointer is stored as its offset in the unit */
+void vif_state(StIO *s) {
+    for (int u = 0; u < 2; u++) {
+        Vif *v = &g[u];
+        int32_t off = v->dst ? (int32_t)((uint8_t *)v->dst - (uint8_t *)v) : -1;
+        uint32_t *keep = v->dst;
+        ST(s, off);
+        v->dst = NULL;
+        ST(s, *v);
+        if (!st_loading(s)) v->dst = keep;
+        else v->dst = off >= 0 && off + 4 <= (int32_t)sizeof *v ? (uint32_t *)((uint8_t *)v + off) : NULL;
+    }
+    ST(s, g_busy);
 }

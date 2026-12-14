@@ -11,6 +11,7 @@
  * equal priorities run in the order they became ready; there is no time
  * slicing. Waits have no time-outs (the IOP kernel has none). */
 #include "iop_hle.h"
+#include "ps2_state.h"
 
 #define MAXT 128
 enum { TS_RUN = 1, TS_READY = 2, TS_WAIT = 4, TS_SUSPEND = 8, TS_WAITSUSP = 12, TS_DORMANT = 0x10 };
@@ -575,4 +576,24 @@ void hle_tick(void) {
         }
     if (g_want) thr_resched();
     g_next_due = earliest_due();
+}
+
+/* save states: THREADMAN. A thread's exit hook (a module's start thread) is stored through hle_exit_hook_enc. */
+static const HleExp k_thr_fns[] = { { 1, h_exit_stub }, { 0, NULL } };
+void thr_fn_tables(void) { hle_fn_table("thrstub", k_thr_fns); }
+void iop_thread_state(StIO *s) {
+    for (int i = 0; i < MAXT; i++) {
+        Thr *t = &g_t[i];
+        int32_t hook[4];
+        void (*fn)(int, uint32_t, void *) = t->on_exit;
+        void *ud = t->ud;
+        if (!st_loading(s) && !hle_exit_hook_enc(fn, ud, hook)) { LOG("state: IOP thread %d has an exit hook that cannot be stored", i); st_fail(s, "an IOP thread cannot be stored"); return; }
+        if (st_loading(s)) hle_exit_hook_free(t->on_exit, t->ud);
+        t->on_exit = NULL; t->ud = NULL;
+        ST(s, *t); ST(s, hook);
+        if (st_loading(s)) hle_exit_hook_dec(hook, &t->on_exit, &t->ud);
+        else { t->on_exit = fn; t->ud = ud; }
+    }
+    ST(s, g_cur); ST(s, g_seq); ST(s, g_disp_off); ST(s, g_want); ST(s, g_exit_stub); ST(s, g_next_due);
+    ST(s, g_al); ST(s, g_sem); ST(s, g_evf); ST(s, g_mbx); ST(s, g_fpl); ST(s, g_vb_phase);
 }

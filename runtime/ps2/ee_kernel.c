@@ -6,6 +6,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "ps2_state.h"
 
 #define MAX_THREADS 256
 #define MAX_SEMAS 256
@@ -754,4 +755,13 @@ void ee_kernel_init(void) {
     m->used = 1; m->status = TS_RUN; m->prio = m->init_prio = 0;
     g_cur = 1;
     ee_sif_init();
+}
+
+/* save states: threads, semaphores, INTC and DMAC handlers, alarms, syscall overrides, argv (all plain data) */
+void ee_kernel_state(StIO *s) {
+    ST(s, g_th); ST(s, g_sema); ST(s, g_cur); ST(s, g_seq); ST(s, g_ended); ST(s, g_exit_code);
+    ST(s, g_heap_start); ST(s, g_heap_end); ST(s, g_stack_base); ST(s, g_root_stub); ST(s, g_main_gp); ST(s, g_dispatch_off);
+    ST(s, g_args); ST(s, g_argc); ST(s, g_usys); ST(s, g_osd); ST(s, g_vsync_f1); ST(s, g_vsync_f2);
+    ST(s, g_ih); ST(s, g_ih_n); ST(s, g_ih_enabled); ST(s, g_ih_next_id); ST(s, g_dh); ST(s, g_dh_n);
+    ST(s, g_in_cb); ST(s, g_alarm);
 }

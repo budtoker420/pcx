@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include "iop_hle.h"
 #include "ee.h"
+#include "ps2_state.h"
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -90,6 +91,7 @@ static int g_nlib;
 
 uint32_t hle_lib(const char *name, int version, const HleExp *e) {
     int max = 3;
+    hle_fn_table(name, e);
     for (const HleExp *p = e; p->fn; p++) if (p->id > max) max = p->id;
     uint32_t t = sys_kzalloc(20 + 4 * (uint32_t)(max + 2));
     if (!t) return 0;
@@ -425,9 +427,10 @@ int mod_stop_unload(int modid) {
 static int g_img_n;
 static struct { char name[16]; const uint8_t *data; uint32_t size; } g_img[48];
 static uint8_t *g_img_buf;
-static void img_free(void) { free(g_img_buf); g_img_buf = NULL; g_img_n = 0; }
+static uint32_t g_img_size;
+static void img_free(void) { free(g_img_buf); g_img_buf = NULL; g_img_n = 0; g_img_size = 0; }
 static void img_parse(uint8_t *buf, uint32_t size) {
-    img_free(); g_img_buf = buf;
+    img_free(); g_img_buf = buf; g_img_size = size;
     uint32_t pos = 0;
     int entries = 0;
     while ((uint32_t)(entries + 1) * 16 <= size && buf[entries * 16]) entries++;
@@ -560,4 +563,105 @@ void iop_boot_begin(const char *img_path) {
     }
     g_boot_idx = 0;
     boot_next();
+}
+
+/* ---- save states */
+/* Every C function a trap can run, by table: the libraries' export tables (hle_lib) and the files' other trap
+ * functions. A process boots the ROM modules before any state is saved or loaded, so every table is known. */
+static struct { const char *name; const HleExp *e; } g_fntab[64];
+static int g_nfntab;
+static const HleExp k_hle_fns[] = { { 1, hle_noop }, { 2, h_unimplemented }, { 0, NULL } };
+void hle_fn_table(const char *name, const HleExp *e) {
+    for (int i = 0; i < g_nfntab; i++) if (!strcmp(g_fntab[i].name, name)) { g_fntab[i].e = e; return; }
+    if (g_nfntab < 64) { g_fntab[g_nfntab].name = name; g_fntab[g_nfntab].e = e; g_nfntab++; }
+}
+typedef struct { char tab[12]; int32_t id; } FnRef;
+static int fn_enc(HleFn fn, FnRef *r) {
+    memset(r, 0, sizeof *r);
+    for (int i = 0; i < g_nfntab; i++)
+        for (const HleExp *p = g_fntab[i].e; p->fn; p++)
+            if (p->fn == fn) { strncpy(r->tab, g_fntab[i].name, sizeof r->tab - 1); r->id = p->id; return 1; }
+    return 0;
+}
+static int fntab_find(const char *name) {
+    for (int i = 0; i < g_nfntab; i++) if (!strncmp(g_fntab[i].name, name, 11)) return i;
+    return -1;
+}
+static HleFn fn_dec(const FnRef *r) {
+    int t = fntab_find(r->tab);
+    if (t < 0) return NULL;
+    for (const HleExp *p = g_fntab[t].e; p->fn; p++) if (p->id == r->id) return p->fn;
+    return NULL;
+}
+
+/* a module's start thread ends: start_exit with a StartCtx */
+int hle_exit_hook_enc(void (*fn)(int, uint32_t, void *), void *ud, int32_t out[4]) {
+    memset(out, 0, 4 * sizeof *out);
+    if (!fn) return 1;
+    if (fn != start_exit || !ud) return 0;
+    const StartCtx *c = ud;
+    if (c->ud) return 0;
+    out[0] = 1; out[1] = c->modid; out[3] = (int32_t)c->argmem;
+    if (!c->done) out[2] = 0;
+    else if (c->done == boot_done) out[2] = 1;
+    else if (c->done == sif_lf_done_fn()) out[2] = 2;
+    else return 0;
+    return 1;
+}
+void hle_exit_hook_dec(const int32_t in[4], void (**fn)(int, uint32_t, void *), void **ud) {
+    *fn = NULL; *ud = NULL;
+    if (in[0] != 1) return;
+    StartCtx *c = calloc(1, sizeof *c);
+    if (!c) return;
+    c->modid = in[1]; c->argmem = (uint32_t)in[3];
+    c->done = in[2] == 1 ? boot_done : in[2] == 2 ? sif_lf_done_fn() : NULL;
+    *fn = start_exit; *ud = c;
+}
+void hle_exit_hook_free(void (*fn)(int, uint32_t, void *), void *ud) { if (fn == start_exit) free(ud); }
+
+/* traps by function reference, libraries, SYSMEM, modules, the boot position and the disc's module image */
+void iop_hle_state(StIO *s) {
+    hle_fn_table("hle", k_hle_fns);
+    thr_fn_tables();
+    sif_hle_fn_tables();
+    ST(s, g_ntraps);
+    if (g_ntraps < 0 || g_ntraps > MAX_TRAPS) { st_fail(s, "bad trap count"); return; }
+    for (int i = 0; i < g_ntraps && !s->err; i++) {
+        Trap *t = &g_traps[i];
+        FnRef fr; char lib[12] = { 0 };
+        if (!st_loading(s)) {
+            if (!fn_enc(t->fn, &fr)) { LOG("state: IOP trap %d (%s function %d) runs a C function that has no name", i, t->lib ? t->lib : "-", t->id); st_fail(s, "an IOP trap cannot be stored"); return; }
+            if (t->lib) strncpy(lib, t->lib, sizeof lib - 1);
+        }
+        ST(s, fr); ST(s, lib); ST(s, t->id);
+        if (st_loading(s) && !s->err) {
+            int k = lib[0] ? fntab_find(lib) : -1;
+            t->fn = fn_dec(&fr);
+            t->lib = k >= 0 ? g_fntab[k].name : NULL;
+            if (!t->fn || (lib[0] && k < 0)) { LOG("state: IOP trap %d needs %.12s function %d, which this build does not have", i, fr.tab, fr.id); st_fail(s, "an IOP trap cannot be restored"); return; }
+        }
+    }
+    ST(s, g_cur_trap); ST(s, g_kptr); ST(s, g_noop_stub); ST(s, g_boots);
+    ST(s, g_lib); ST(s, g_nlib); ST(s, g_blk); ST(s, g_nblk); ST(s, g_mod); ST(s, g_boot_idx); ST(s, g_eesync_ran);
+    /* the module image: its bytes, and each entry as an offset into them */
+    {
+        uint32_t size = g_img_size;
+        ST(s, size);
+        if (st_loading(s)) {
+            if (s->err) return;
+            img_free();
+            if (size) {
+                g_img_buf = malloc(size);
+                if (!g_img_buf) { st_fail(s, "out of memory"); return; }
+                g_img_size = size;
+            }
+        }
+        if (size) st_io(s, g_img_buf, size);
+        ST(s, g_img_n);
+        for (int i = 0; i < 48; i++) {
+            int32_t off = g_img[i].data ? (int32_t)(g_img[i].data - g_img_buf) : -1;
+            ST(s, g_img[i].name); ST(s, g_img[i].size); ST(s, off);
+            if (st_loading(s)) g_img[i].data = off >= 0 && (uint32_t)off < g_img_size ? g_img_buf + off : NULL;
+        }
+    }
 }

@@ -16,6 +16,7 @@
 #include <time.h>
 #include "ee.h"
 #include "ps2_hw.h"
+#include "ps2_state.h"
 
 #define MS 36864                         /* IOP cycles per millisecond */
 #define FIFO_SZ (128 * 1024)
@@ -297,4 +298,13 @@ int cdvd_dma_read(uint8_t *out, uint32_t bytes) {
     g_fn -= n;
     if (g_pend > 0 && !g_fn) { g_pend = 0; irq(IR_DONE); }
     return n;
+}
+
+/* save states: the command state, the laser position, the read in progress and its FIFO, NVM (the disc data
+ * itself is not part of a state) */
+void cdvd_state(StIO *s) {
+    ST(s, g_ncmd); ST(s, g_nparam); ST(s, g_nparams); ST(s, g_sin); ST(s, g_sins); ST(s, g_sout); ST(s, g_souts); ST(s, g_sread);
+    ST(s, g_intr); ST(s, g_error); ST(s, g_status); ST(s, g_phase); ST(s, g_cmd); ST(s, g_sbusy); ST(s, g_pend); ST(s, g_wait);
+    ST(s, g_pos); ST(s, g_lsn); ST(s, g_left); ST(s, g_ssize); ST(s, g_dvd_read); ST(s, g_spin);
+    ST(s, g_fifo); ST(s, g_fh); ST(s, g_ft); ST(s, g_fn); ST(s, g_nvm); ST(s, g_keystate); ST(s, g_keyxor); ST(s, g_dec);
 }

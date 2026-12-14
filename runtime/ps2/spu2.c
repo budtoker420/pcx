@@ -11,6 +11,7 @@
 #include "ps2_hw.h"
 #include "host.h"
 #include "spu2_gauss.h"
+#include "ps2_state.h"
 
 #define IRQ_SPU2 9
 static uint16_t g_ram[0x100000];      /* 2 MB, addressed in halfwords (20 bits) */
@@ -458,4 +459,11 @@ int spu2_dma_read(int core, uint16_t *out, uint32_t hw) {
     k->statx |= 0x80;
     RG(core, 0x1A8) = (uint16_t)(k->tsa >> 16); RG(core, 0x1AA) = (uint16_t)k->tsa;
     return (int)hw;
+}
+
+/* save states: sound RAM, registers, both cores' voices, ADMA and reverb state, and the 48 to 44.1 kHz resampler
+ * (so the audio pushed after a load continues the stream exactly) */
+void spu2_state(StIO *s) {
+    ST(s, g_ram); ST(s, g_reg); ST(s, g_c); ST(s, g_acc); ST(s, g_kon_logged); ST(s, g_nonsilent);
+    ST(s, g_prev); ST(s, g_obuf); ST(s, g_on); ST(s, g_phase);
 }

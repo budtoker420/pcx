@@ -101,6 +101,9 @@ rumble. A second controller is player 2 (controller port 2).
   in folders whose names differ only by "(Disc N)" (e.g.
   `games\ps1\My Game (Disc 1)\` and `...(Disc 2)\`), or give one
   with `--disc2 <disc image>`. Saves stay with the first disc's serial.
+- **F5** / **F7** (PlayStation 2 only): save state / load state, one slot per
+  game in `saves\<serial>\quick.pcxs`. Memory cards are not part of a state:
+  a loaded state sees the card files as they are now.
 
 Settings live in `pcx.ini` next to the exe, section `[video]`:
 
@@ -228,6 +231,18 @@ Games run without one. Profiles are not kept in git: write your own in
   frames, default 3), `first..last:button+hold every N` (a press every N frames
   from first to last) or `first..last:button` (held throughout). Buttons:
   `select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square`.
+- Save states (PlayStation 2): `--save-state <file> --save-at <frame>` saves
+  the whole machine when that frame has been shown, then exits, unless
+  `--frames` asks for more (`--save-state` alone saves at the `--frames`
+  frame). `--load-state <file>` starts from a state: `--frames` then counts on
+  from the state's frame, while `--shot` and `--input` keep counting absolute
+  frames, so the same input script works with or without the state. A run
+  from a state gives the same screenshots, log and `--tty` output as the run
+  that saved it. A state is refused (with a `state:` log line) when it is from
+  another game, another PCX version or a build whose structures differ; the
+  memory card files are not in it. Example: reach gameplay once with
+  `--fast --frames 27000 --input "..." --save-state play.pcxs`, then test from
+  there with `--fast --load-state play.pcxs --frames 300 --shot 50`.
 - `--tty <file>` writes the program's console output (BIOS putchar, puts,
   printf, putc and write to fd 1) to a file unchanged; it is also in the log
   as `console:` lines. Output stops at 64 MB.

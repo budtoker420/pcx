@@ -10,6 +10,7 @@
  * line is up. There is no instruction cache or write buffer; every
  * instruction takes one cycle. */
 #include "iop.h"
+#include "ps2_state.h"
 
 IopCpu g_iop;
 static uint8_t g_ram[IOP_RAM_SIZE];
@@ -264,4 +265,9 @@ uint32_t iop_call_guest_n(uint32_t fn, int n, const uint32_t *a) {
     uint32_t v = iop_call_guest(fn, n > 0 ? a[0] : 0, n > 1 ? a[1] : 0, n > 2 ? a[2] : 0, n > 3 ? a[3] : 0);
     g_iop.r[29] = sp;
     return v;
+}
+
+/* save states: registers, RAM, scratchpad (a state is taken outside any nested guest call) */
+void iop_cpu_state(StIO *s) {
+    ST(s, g_iop); ST(s, g_ram); ST(s, g_spr); ST(s, g_nested); ST(s, g_ctx_changed); ST(s, g_ret_stub);
 }

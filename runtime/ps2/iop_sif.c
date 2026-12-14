@@ -15,6 +15,7 @@
  * MSFLG/SMFLG set bits from the owning side and clear them from the other. */
 #include "iop.h"
 #include "ee.h"
+#include "ps2_state.h"
 
 #define FIFO_WORDS 128
 typedef struct Fifo { uint32_t w[FIFO_WORDS]; int rd, wr, n; } Fifo;
@@ -150,4 +151,10 @@ int sif_dma_run(int ch, uint32_t *regs) {
         return 1;
     }
     return 1;
+}
+
+/* save states: the FIFOs, the SBUS registers and the transfers in progress */
+void iop_sif_state(StIO *s) {
+    ST(s, g_fifo); ST(s, g_mscom); ST(s, g_smcom); ST(s, g_msflg); ST(s, g_smflg); ST(s, g_ctrl); ST(s, g_bd6);
+    ST(s, g_s0); ST(s, g_s1); ST(s, g_s2left);
 }

@@ -9,6 +9,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "vu.h"
+#include "ps2_state.h"
 
 /* the EE FPU's divide and square root are shared (round to nearest; ee_fpu.c) */
 uint32_t ee_f_div(uint32_t a, uint32_t b);
@@ -879,4 +880,13 @@ void vu0_ctc(int n, uint32_t v) {
     case 31: g_vu[1].cmsar = v & 0xFFFF; vu_start(1, (int)((v & 0xFFFF) << 3)); break;
     default: if (n > 0 && n < 16) u->vi[n] = (uint16_t)v; break;
     }
+}
+
+/* save states: micro and data memory, both units' registers and pipelines (Vu is plain data). The recompiler's
+ * blocks are dropped after a load (vu_jit_reset); the stall table keeps the words it was made from, so it needs
+ * nothing. */
+void vu_state(StIO *s) {
+    ST(s, g_micro0); ST(s, g_data0); ST(s, g_micro1); ST(s, g_data1);
+    ST(s, g_vu); ST(s, g_jx_tmp);
+    if (st_loading(s)) vu_jit_reset();
 }

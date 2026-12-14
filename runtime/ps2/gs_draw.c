@@ -10,6 +10,7 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
+#include "ps2_state.h"
 
 typedef struct { int32_t x, y; uint32_t z; int r, g, b, a, f; float s, t, q; int u, v; } Vtx;
 
@@ -662,4 +663,11 @@ void gs_exec_reg(int reg, uint64_t v) {
     case 0x60: case 0x61: case 0x62: gs_priv_event(reg, v); break;
     default: break;
     }
+}
+
+/* save states: the general registers with the vertex queue, and the CLUT (the caller has drained the worker with
+ * gs_sync). The expanded CLUT is a cache: a new generation number makes the next textured draw rebuild it. */
+void gs_draw_state(StIO *s) {
+    ST(s, S); ST(s, g_clut);
+    if (st_loading(s)) g_clut_gen++;
 }

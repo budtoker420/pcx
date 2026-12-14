@@ -128,4 +128,15 @@ uint32_t iop_call_guest_n(uint32_t fn, int n, const uint32_t *args);
 void thr_post(void);                            /* after a trap or an interrupt: switch threads if one with a better priority became ready */
 void iop_dma_irq(int ch);
 
+/* save states: C functions held in the HLE state are stored as (table name, entry id), never as addresses.
+ * hle_lib registers each library's table; the files register their other trap functions (hle_*_fn_tables). */
+void hle_fn_table(const char *name, const HleExp *e);
+void thr_fn_tables(void);
+void sif_hle_fn_tables(void);
+int hle_exit_hook_enc(void (*fn)(int, uint32_t, void *), void *ud, int32_t out[4]);           /* 0: cannot be stored */
+void hle_exit_hook_dec(const int32_t in[4], void (**fn)(int, uint32_t, void *), void **ud);
+void hle_exit_hook_free(void (*fn)(int, uint32_t, void *), void *ud);
+void (*sif_lf_done_fn(void))(int, int, void *);   /* LOADFILE's module-started callback */
+void (*sif_sif1_irq_fn(void))(uint32_t);           /* SIFMAN's C interrupt handler */
+
 

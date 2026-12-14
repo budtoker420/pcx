@@ -9,6 +9,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "iop.h"
+#include "ps2_state.h"
 
 #define TAG_RING 0x00004000u        /* kernel scratch in the BIOS area of EE RAM: tag chains */
 #define TAG_RING_SIZE 0x2000u
@@ -89,3 +90,9 @@ void ee_sif_set_reg(uint32_t n, uint32_t v) {
 uint32_t ee_sif_reg_rd(int off) {
      return sif_reg_rd(0, (uint32_t)off); }
 void ee_sif_reg_wr(int off, uint32_t v) { sif_reg_wr(0, (uint32_t)off, v); }
+
+/* save states */
+void ee_sif_state(StIO *s) {
+    ST(s, g_sreg); ST(s, g_q); ST(s, g_qn); ST(s, g_next_id); ST(s, g_done_id); ST(s, g_cur_id); ST(s, g_running);
+    ST(s, g_ring_pos); ST(s, g_copy_pos);
+}

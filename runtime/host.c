@@ -40,6 +40,7 @@ static int g_fullscreen;
 static WINDOWPLACEMENT g_wp = { sizeof g_wp };
 static int g_fast_forward, g_turbo;
 static int g_keys[256];
+static int g_state_req;           /* save-state hotkey: 1 save (F5), 2 load (F7), served at the end of host_present */
 
 static void toggle_fullscreen(void);
 
@@ -196,6 +197,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (wp == VK_F11 || (wp == VK_RETURN && (lp & (1 << 29)))) { toggle_fullscreen(); return 0; }
         if (wp == VK_ESCAPE && g_fullscreen) { toggle_fullscreen(); return 0; }
+        if ((wp == VK_F5 || wp == VK_F7) && g_core && g_core->state_save) { if (!(lp & (1 << 30))) g_state_req = wp == VK_F5 ? 1 : 2; return 0; }
         if (g_core && g_core->hotkey && g_core->hotkey((int)wp, (lp & (1 << 30)) != 0)) return 0;
         if (wp < 256) g_keys[wp] = 1;
         if (m == WM_SYSKEYDOWN && wp == VK_F4) break;
@@ -251,6 +253,29 @@ static void pump_messages(void) {
 static int g_exit_after, g_shot_every;
 int g_frame_no;   /* frames presented (debug logs use it) */
 
+/* Save states (cores with state_save/state_load). --save-state <file> --save-at <frame> saves when that frame has
+ * been presented (frame numbers are absolute) and then exits, unless --frames asks for more; --save-state alone
+ * saves at the --frames frame. --load-state <file> starts from a state: --frames then counts on from its frame,
+ * --shot and --input keep counting absolute frames. F5 saves to saves\<serial>\quick.pcxs, F7 loads it. A state
+ * is saved and loaded only here, at the end of host_present: a frame boundary for every core. */
+static const char *g_state_save_path, *g_state_load_path;
+static int g_state_save_at = -1, g_frames_given;
+
+static void state_point(void) {
+    int req = g_state_req;
+    g_state_req = 0;
+    if (!g_core->state_save) return;
+    if (g_state_save_path && g_frame_no == g_state_save_at) {
+        if (!g_core->state_save(g_state_save_path)) { fprintf(stderr, "save state failed (see the log)\n"); LOG("state: saving %s failed", g_state_save_path); }
+        if (!g_frames_given) {
+            if (g_core->shutdown) g_core->shutdown();
+            exit(0);
+        }
+    }
+    if (req == 1) g_core->state_save(host_save_path("quick.pcxs"));
+    else if (req == 2) g_core->state_load(host_save_path("quick.pcxs"));
+}
+
 void host_write_bmp(const char *path, const uint32_t *px, int w, int h) {
     FILE *f = fopen(path, "wb");
     if (!f) return;
@@ -290,6 +315,7 @@ void host_present(void) {
         LOG("frame %d: %s", g_frame_no, f.info);
     }
     if (g_core->frame_done) g_core->frame_done(g_frame_no);
+    state_point();
     if (g_exit_after && g_frame_no >= g_exit_after) {
         if (g_core->shutdown) g_core->shutdown();
         exit(0);
@@ -420,21 +446,34 @@ static int script_active(int i) {
 #define HOLD_MAX 45
 static unsigned g_pic_count;
 static int g_pic_reported;
+static uint16_t g_hold_prev, g_hold_held;          /* hold_presses: the buttons down last time, and the ones held */
+static unsigned g_hold_pic_at[16];
+static int g_hold_frame_at[16];
 void host_picture_shown(void) { g_pic_count++; g_pic_reported = 1; }
 
+/* save states: what decides the presses a game sees */
+void host_state_get(HostState *s) {
+    memset(s, 0, sizeof *s);
+    s->frame_no = g_frame_no; s->pic_count = g_pic_count; s->pic_reported = g_pic_reported;
+    s->hold_prev = g_hold_prev; s->hold_held = g_hold_held;
+    for (int b = 0; b < 16; b++) { s->hold_pic_at[b] = g_hold_pic_at[b]; s->hold_frame_at[b] = g_hold_frame_at[b]; }
+}
+void host_state_set(const HostState *s) {
+    g_frame_no = s->frame_no; g_pic_count = s->pic_count; g_pic_reported = s->pic_reported;
+    g_hold_prev = s->hold_prev; g_hold_held = s->hold_held;
+    for (int b = 0; b < 16; b++) { g_hold_pic_at[b] = s->hold_pic_at[b]; g_hold_frame_at[b] = s->hold_frame_at[b]; }
+}
+
 static uint16_t hold_presses(uint16_t live) {
-    static uint16_t prev, held;
-    static unsigned pic_at[16];
-    static int frame_at[16];
     for (int b = 0; b < 16; b++) {
         uint16_t m = (uint16_t)(1u << b);
-        if ((live & m) && !(prev & m)) { held |= m; pic_at[b] = g_pic_count; frame_at[b] = g_frame_no; }
-        else if ((held & m) && !(live & m)
-                 && (!g_pic_reported || g_pic_count - pic_at[b] >= HOLD_PICTURES || g_frame_no - frame_at[b] >= HOLD_MAX))
-            held &= (uint16_t)~m;
+        if ((live & m) && !(g_hold_prev & m)) { g_hold_held |= m; g_hold_pic_at[b] = g_pic_count; g_hold_frame_at[b] = g_frame_no; }
+        else if ((g_hold_held & m) && !(live & m)
+                 && (!g_pic_reported || g_pic_count - g_hold_pic_at[b] >= HOLD_PICTURES || g_frame_no - g_hold_frame_at[b] >= HOLD_MAX))
+            g_hold_held &= (uint16_t)~m;
     }
-    prev = live;
-    return live | held;
+    g_hold_prev = live;
+    return live | g_hold_held;
 }
 
 void host_poll(PadState *p) {
@@ -716,7 +755,10 @@ int main(int argc, char **argv) {
     for (int c = 0; c < N_CORES; c++) if (g_cores[c]->settings) g_cores[c]->settings();
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--tty") && i + 1 < argc) g_tty_arg = argv[i + 1];   /* a core still consumes it */
-        if (!strcmp(argv[i], "--frames") && i + 1 < argc) g_exit_after = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--frames") && i + 1 < argc) { g_exit_after = atoi(argv[++i]); g_frames_given = 1; }
+        else if (!strcmp(argv[i], "--save-state") && i + 1 < argc) g_state_save_path = argv[++i];
+        else if (!strcmp(argv[i], "--save-at") && i + 1 < argc) g_state_save_at = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) g_state_load_path = argv[++i];
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) g_shot_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_level = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fast")) g_turbo = 1;
@@ -756,6 +798,16 @@ int main(int argc, char **argv) {
     if (g_core->video_start) g_core->video_start(g_d3d);
     audio_init();
 
+    if (g_state_load_path) {
+        if (!g_core->state_load) host_fatal("This console has no save states.");
+        if (!g_core->state_load(g_state_load_path)) host_fatal("The save state could not be loaded (the log says why).");
+        if (g_exit_after) g_exit_after += g_frame_no;   /* --frames counts on from the state's frame */
+    }
+    if (g_state_save_path && g_state_save_at < 0) {   /* --save-state alone: at the last frame */
+        if (g_exit_after) g_state_save_at = g_exit_after;
+        else LOG("state: --save-state needs --save-at or --frames: nothing will be saved");
+    }
+    if (g_state_save_path && g_state_save_at >= 0 && g_state_save_at <= g_frame_no) LOG("state: --save-at %d is not after the start frame %d: nothing will be saved", g_state_save_at, g_frame_no);
     g_core->run();
     if (g_core->shutdown) g_core->shutdown();
     return 0;

@@ -45,6 +45,16 @@ void host_message_box(const char *msg);        /* warning dialog (not when headl
 void host_prof_code(const void *base, size_t len);   /* PSX_PROFILE: count samples in generated code separately */
 extern int g_frame_no;                         /* frames presented (debug logs use it) */
 
+/* save states: the host's part of what a game sees (the frame counter, held key presses); a core stores it in
+ * its state file. --input scripts count absolute frames, so they carry on after a loaded state. */
+typedef struct HostState {
+    int32_t frame_no;
+    uint32_t pic_count; int32_t pic_reported;
+    uint16_t hold_prev, hold_held; uint32_t hold_pic_at[16]; int32_t hold_frame_at[16];
+} HostState;
+void host_state_get(HostState *s);
+void host_state_set(const HostState *s);
+
 /* What a core hands back from present(). */
 typedef struct HostFrame {
     uint32_t *px;        /* host-owned buffer, room for 4096 x 2048 pixels, 0x00RRGGBB */
@@ -74,6 +84,8 @@ typedef struct Core {
     void (*crash_report)(void);                /* native crash: log the core's state */
     void (*shutdown)(void);
     void (*title_info)(char *out, int n);      /* short text for the title bar (may be NULL), called once a second before stats */
+    int  (*state_save)(const char *path);      /* save state at a frame boundary (inside host_present): 1 = written */
+    int  (*state_load)(const char *path);      /* load one (after boot, or inside host_present): 1 = loaded; on 0 the machine is as before */
 } Core;
 
 extern const Core ps1_core;   /* runtime/ps1_core.c */

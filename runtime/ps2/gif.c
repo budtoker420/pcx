@@ -24,6 +24,7 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "ps2_state.h"
 
 enum { FLG_PACKED = 0, FLG_REGLIST = 1, FLG_IMAGE = 2 };
 
@@ -302,4 +303,27 @@ void gif_io_wr(uint32_t a, uint32_t v) {
     case 0x010: g_mode = v & 5; process(); break;
     default: break;
     }
+}
+
+/* save states: the three path queues (their quadwords, not the buffers), the packet being decoded, the paused
+ * PATH3 image packet and the registers */
+void gif_state(StIO *s) {
+    for (int i = 0; i < 3; i++) {
+        Q *q = &g_qs[i];
+        uint32_t n = (uint32_t)q->n;
+        ST(s, n);
+        if (st_loading(s)) {
+            if (s->err) return;
+            q->head = q->n = 0;
+            if ((size_t)n * 2 > q->cap) {
+                uint64_t *p = realloc(q->d, (size_t)n * 16);
+                if (!p) { st_fail(s, "out of memory"); return; }
+                q->d = p; q->cap = (size_t)n * 2;
+            }
+            if (n) st_io(s, q->d, (size_t)n * 16);
+            q->n = n;
+        } else if (n) st_io(s, q->d + q->head * 2, (size_t)n * 16);
+    }
+    ST(s, g_cur); ST(s, g_mode); ST(s, g_vif_mask); ST(s, g_tstop); ST(s, g_busdir);
+    ST(s, P); ST(s, g_p3save); ST(s, g_p3saved); ST(s, g_tag_w); ST(s, g_q_bits); ST(s, g_rgbaq); ST(s, g_in_proc);
 }

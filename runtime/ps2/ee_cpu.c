@@ -9,6 +9,7 @@
 #include "vu.h"
 #include "ee_loop.h"
 #include "ee_priv.h"
+#include "ps2_state.h"
 
 /* 64-byte aligned so the hot fields stay in one cache line and one page: the compiler merges the two
  * neighbouring flags branch_next and exc into one 8-byte store, which was slow when the pair straddled a 4 KB page */
@@ -715,4 +716,11 @@ void ee_run_slice(int n) {
             e->halted = 1;
         }
     }
+}
+
+/* save states: the registers (the whole EE structure is plain data) and the loop-skip memory. The block cache
+ * (ee_block.c) is dropped after a load. */
+void ee_cpu_state(StIO *s) {
+    ST(s, g_ee); ST(s, g_ee_ipc); ST(s, g_loop); ST(s, g_nope);
+    if (st_loading(s)) ee_code_dirty();
 }

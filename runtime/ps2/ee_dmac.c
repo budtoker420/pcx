@@ -22,6 +22,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "ipu.h"
+#include "ps2_state.h"
 
 typedef struct DCh {
     uint32_t chcr, madr, qwc, tadr, asr[2], sadr;
@@ -317,4 +318,11 @@ void dmac_run(int ee_cycles) {
         }
     }
     if (g_irq_pending) { g_irq_pending = 0; ee_kernel_dmac_irq(); }
+}
+
+/* save states */
+void ee_dmac_state(StIO *s) {
+    ST(s, g_ch); ST(s, g_ctrl); ST(s, g_stat); ST(s, g_mask);
+    ST(s, g_pcr); ST(s, g_sqwc); ST(s, g_rbsr); ST(s, g_rbor); ST(s, g_stadr); ST(s, g_enabler);
+    ST(s, g_irq_prev); ST(s, g_irq_pending); ST(s, g_rr); ST(s, g_warned);
 }

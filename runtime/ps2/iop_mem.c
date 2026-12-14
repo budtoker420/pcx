@@ -10,6 +10,7 @@
  * gating (mode bits 0-2) is ignored; the pixel-clock and HBLANK timer sources
  * run at fixed NTSC rates. */
 #include "iop.h"
+#include "ps2_state.h"
 
 static uint32_t g_istat, g_imask, g_ictrl;
 static uint32_t g_dpcr, g_dicr, g_dpcr2, g_dicr2, g_dmaen;
@@ -270,4 +271,10 @@ void iop_dev_run(int cycles) {
     cdvd_run(cycles);
     sio2_run(cycles);
     spu2_run(cycles);
+}
+
+/* save states: INTC, DMA, timers and the plain register windows (SIO2 and the cards have sections of their own) */
+void iop_mem_state(StIO *s) {
+    ST(s, g_istat); ST(s, g_imask); ST(s, g_ictrl); ST(s, g_dpcr); ST(s, g_dicr); ST(s, g_dpcr2); ST(s, g_dicr2); ST(s, g_dmaen);
+    ST(s, g_dma); ST(s, g_dma_irq_prev); ST(s, g_tm); ST(s, g_dev9); ST(s, g_io); ST(s, g_warned_pa); ST(s, g_warned_n);
 }

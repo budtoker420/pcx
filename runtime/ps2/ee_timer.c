@@ -22,6 +22,7 @@
 #include <string.h>
 #include "ee.h"
 #include "ps2_hw.h"
+#include "ps2_state.h"
 
 #define EE_PER_LINE 18740     /* NTSC: 9370 bus cycles */
 
@@ -138,4 +139,9 @@ void timer_vblank(int start) {
         int gm = (t->mode >> 4) & 3;
         if ((start && (gm == 1 || gm == 3)) || (!start && (gm == 2 || gm == 3))) t->count = 0;
     }
+}
+
+/* save states */
+void ee_timer_state(StIO *s) {
+    ST(s, g_tm); ST(s, g_mark); ST(s, g_credited); ST(s, g_line_acc); ST(s, g_vblank); ST(s, g_pend);
 }

@@ -18,6 +18,7 @@
 #include "host.h"
 #include "ipu.h"
 #include "ipu_dec.h"
+#include "ps2_state.h"
 
 void ee_intc_raise(uint32_t bits);
 void ee_kernel_intc_irq(int cause);
@@ -400,4 +401,10 @@ void ipu_io_wr(uint32_t a, uint32_t v) {
         g.idp = v >> 16 & 3; g.as = v >> 20 & 1; g.ivf = v >> 21 & 1; g.qst = v >> 22 & 1; g.mp1 = v >> 23 & 1; g.pct = v >> 24 & 7;
         break;
     }
+}
+
+/* save states: registers, FIFOs, the bitstream held, the command in progress, the quantiser matrices (the VLC
+ * and IDCT tables are built from constants and not stored) */
+void ipu_state(StIO *s) {
+    ST(s, g); ST(s, g_ipu_iq); ST(s, g_ipu_starved); ST(s, g_ipu_err);
 }

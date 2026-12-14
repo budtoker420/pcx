@@ -15,6 +15,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "ps2_state.h"
 
 #define R_CSR 0x1000
 #define R_IMR 0x1010
@@ -124,4 +125,10 @@ void gs_set_crt(int interlaced, int mode, int frame) {
     *smode2 = (*smode2 & ~3ull) | (interlaced ? 1u : 0u) | (frame ? 2u : 0u);
     *pmode = (*pmode & ~(7ull << 2)) | (1ull << 2);   /* CRTMD = 1 */
     g_gs_vmode = mode ? mode : 2;
+}
+
+/* save states */
+void gs_priv_state(StIO *s) {
+    ST(s, g_priv); ST(s, g_csr); ST(s, g_imr); ST(s, g_field); ST(s, g_irq_pending); ST(s, g_sig_stall); ST(s, g_sig_val);
+    ST(s, g_gs_vmode);
 }

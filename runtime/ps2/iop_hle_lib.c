@@ -3,6 +3,7 @@
  * SSBUSC, DMACMAN, SECRMAN, SYSCLIB, HEAPLIB, STDIO, VBLANK and TIMRMAN.
  * Function numbers and structures are the public ps2sdk header values. */
 #include "iop_hle.h"
+#include "ps2_state.h"
 
 #define h_noop hle_noop
 
@@ -339,3 +340,20 @@ static HleExp g_timrman[] = { { 3, h_noop }, { 4, h_AllocHardTimer }, { 5, h_lc_
 void init_timeman(void) { hle_lib("timrman", 0x101, g_timrman); memset(g_tm_used, 0, sizeof g_tm_used); }
 
 void hle_libs_reset(void) { memset(g_vbh, 0, sizeof g_vbh); memset(g_heap_used, 0, sizeof g_heap_used); memset(g_tm_used, 0, sizeof g_tm_used); }
+
+/* save states: boot callbacks, interrupt handlers (the one C handler, SIFMAN's, stored as a flag), SSBUS delays,
+ * the ctype table address, heaps, VBLANK handlers, hardware timers in use */
+void iop_hle_lib_state(StIO *s) {
+    ST(s, g_boot_cb); ST(s, g_boot_cb_n);
+    for (int i = 0; i < 64; i++) {
+        IntrH *h = &g_ih[i];
+        int32_t c = 0;
+        if (!st_loading(s) && h->cfn) {
+            if (h->cfn != sif_sif1_irq_fn()) { st_fail(s, "an IOP interrupt handler in C cannot be stored"); return; }
+            c = 1;
+        }
+        ST(s, h->used); ST(s, h->fn); ST(s, h->arg); ST(s, c);
+        if (st_loading(s)) h->cfn = c == 1 ? sif_sif1_irq_fn() : NULL;
+    }
+    ST(s, g_ssbus); ST(s, g_ctype); ST(s, g_heap); ST(s, g_heap_used); ST(s, g_vbh); ST(s, g_tm_used);
+}

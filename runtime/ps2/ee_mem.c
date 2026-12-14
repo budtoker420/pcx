@@ -7,6 +7,7 @@
 #include "ps2_hw.h"
 #include "ipu.h"
 #include "ee_priv.h"
+#include "ps2_state.h"
 
 uint8_t *g_ee_ram;
 uint8_t g_ee_spr[16384];
@@ -226,4 +227,12 @@ uint32_t ee_fetch(uint32_t va) {
     MemKind k = xlate(va, &o);
     if (k == M_RAM || k == M_SPR) { uint32_t v; memcpy(&v, backing(k, o, 4), 4); return v; }
     return (uint32_t)ee_rd(va, 4);
+}
+
+/* save states: RAM, scratchpad, INTC, the plain registers, the log-once list and the console line being built */
+void ee_mem_state(StIO *s) {
+    st_io(s, g_ee_ram, 32u << 20);
+    ST(s, g_ee_spr); ST(s, g_intc_stat); ST(s, g_intc_mask); ST(s, g_io);
+    ST(s, g_seen); ST(s, g_nseen); ST(s, g_tty_line); ST(s, g_tty_len); ST(s, g_tty_bytes);
+    if (st_loading(s)) ee_code_dirty();
 }

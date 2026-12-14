@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "recomp.h"
+#include "ps2_state.h"
 
 #define MC_PAGE 512
 #define MC_RAW (MC_PAGE + 16)
@@ -198,4 +199,12 @@ int mc_xfer(int port, const uint8_t *tx, int txn, uint8_t *rx, int rxn) {
     Card *c = port >= 0 && port < 2 ? card_get(port) : NULL;
     if (!c || txn < 2 || rxn < 2) return 0;
     return mc_cmd(c, tx, txn, rx, rxn);
+}
+
+/* save states: only the cards' protocol state (terminator, page, position). Their contents stay in the card files:
+ * pending changes are written out before saving and before loading, and a loaded state reads whatever the files
+ * hold then. */
+void mc_state(StIO *s) {
+    mc_flush();
+    for (int p = 0; p < 2; p++) { ST(s, g_card[p].term); ST(s, g_card[p].addr); ST(s, g_card[p].pos); }
 }

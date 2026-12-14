@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include "iop.h"
+#include "ps2_state.h"
 
 void iop_intc_raise(int bit);
 int sio_pad2_poll(PadState *p);   /* sio.c: XInput user 2, 1 if connected */
@@ -289,4 +290,12 @@ int sio2_busy(void) { return g_busy; }
 void sio2_dma_setup(int ch, uint32_t bcr) {
     int blk = (int)(bcr & 0xFFFF) * 4, n = (int)(bcr >> 16);
     if (ch == 11) { g_txblk = blk; g_txblkn = n; } else { g_rxblk = blk; g_rxblkn = n; }
+}
+
+/* save states: registers, FIFOs, the command in progress and both pads' modes */
+void sio2_state(StIO *s) {
+    ST(s, g_send3); ST(s, g_port1); ST(s, g_port2); ST(s, g_ctrl); ST(s, g_recv1); ST(s, g_recv2); ST(s, g_recv3); ST(s, g_stat78);
+    ST(s, g_tx); ST(s, g_rx); ST(s, g_txn); ST(s, g_txr); ST(s, g_rxn); ST(s, g_rxr);
+    ST(s, g_txblk); ST(s, g_rxblk); ST(s, g_txblkn); ST(s, g_rxblkn); ST(s, g_busy); ST(s, g_cmd); ST(s, g_wait); ST(s, g_cost);
+    ST(s, g_pad);
 }

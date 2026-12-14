@@ -4,6 +4,7 @@
  * (see iop_cpu.c, iop_mem.c, iop_hle.c). */
 #include "iop_hle.h"
 #include "ee.h"
+#include "ps2_state.h"
 
 static int g_acc;
 static int g_reset_pending;
@@ -50,4 +51,9 @@ void iop_run(int ee_cycles) {
         if (g_iop.cycles - c0 < (uint64_t)chunk) g_iop.cycles = c0 + (uint64_t)chunk;
         n -= chunk;
     }
+}
+
+/* save states: the run loop's cycle remainder and a pending reboot */
+void iop_state(StIO *s) {
+    ST(s, g_acc); ST(s, g_reset_pending); ST(s, g_reset_img);
 }

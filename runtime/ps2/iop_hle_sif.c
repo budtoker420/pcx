@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include "iop_hle.h"
 #include "ee.h"
+#include "ps2_state.h"
 
 #ifdef _MSC_VER
 #define strcasecmp _stricmp
@@ -530,7 +531,7 @@ void sif_init_ioman(void) { hle_lib("ioman", 0x101, g_ioman); }
 static HleExp g_modload[] = { { 3, hle_noop }, { 0, NULL } };
 void sif_init_modload(void) { hle_lib("modload", 0x101, g_modload); }
 /* rom0: and tty: as IOMAN devices (iop_device_t: name, type, version, desc, ops; iop_file_t: mode, unit, device, privdata) */
-typedef struct RomFile { int used; const uint8_t *d; uint32_t size, pos; } RomFile;
+typedef struct RomFile { int used; const uint8_t *d; uint32_t size, pos; char name[64]; } RomFile;   /* name: to find d again after a state is loaded */
 static RomFile g_rf[16];
 static uint32_t h_dev_ok(void) { return 0; }
 static uint32_t h_dev_err(void) { return (uint32_t)-5; }
@@ -538,7 +539,7 @@ static uint32_t h_rom_open(void) {
     char name[64]; iop_cstr(ARG(1), name, sizeof name);
     uint32_t sz; const uint8_t *d = rom_file_lookup(name, &sz);
     if (!d) { LOG("iop: rom0:%s does not exist", name); return (uint32_t)-2; }
-    for (int i = 0; i < 16; i++) if (!g_rf[i].used) { g_rf[i] = (RomFile){ 1, d, sz, 0 }; WR32(ARG(0) + 12, (uint32_t)i + 1); return 0; }
+    for (int i = 0; i < 16; i++) if (!g_rf[i].used) { g_rf[i] = (RomFile){ 1, d, sz, 0, { 0 } }; strncpy(g_rf[i].name, name, sizeof g_rf[i].name - 1); WR32(ARG(0) + 12, (uint32_t)i + 1); return 0; }
     return (uint32_t)-24;
 }
 static RomFile *rom_of(void) { uint32_t i = RD32(ARG(0) + 12); return i >= 1 && i <= 16 && g_rf[i - 1].used ? &g_rf[i - 1] : NULL; }
@@ -584,4 +585,54 @@ void sif_init_romdrv(void) {
 void sif_init_ttydrv(void) {
     static const HleFn ops[17] = { h_dev_ok, h_dev_ok, h_dev_err, h_dev_ok, h_dev_ok, h_dev_err, h_tty_write, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err, h_dev_err };
     add_device("tty", 0x03, "TTY via SIO", ops);
+}
+
+/* ---- save states */
+static const HleExp k_sif_fns[] = {
+    { 1, h_rpc_cont }, { 2, h_fileio }, { 3, h_ioheap }, { 4, h_loadfile }, { 5, h_cdv_null }, { 6, h_dev_ok }, { 7, h_dev_err },
+    { 8, h_rom_open }, { 9, h_rom_close }, { 10, h_rom_read }, { 11, h_rom_lseek }, { 12, h_tty_write }, { 0, NULL }
+};
+void sif_hle_fn_tables(void) { hle_fn_table("hlesif", k_sif_fns); }
+void (*sif_lf_done_fn(void))(int, int, void *) { return lf_start_done; }
+void (*sif_sif1_irq_fn(void))(uint32_t) { return sif1_irq; }
+
+/* SIFMAN/SIFCMD state, the RPC servers, FILEIO's open files (a rom0: file's bytes are stored; a host: file cannot
+ * be and is closed, with a log line) and the ROM driver's open files (found again by name) */
+void iop_hle_sif_state(StIO *s) {
+    ST(s, g_cmdbuf); ST(s, g_ee_cmdbuf); ST(s, g_sreg); ST(s, g_sifman_up); ST(s, g_sifcmd_up); ST(s, g_sif1cb); ST(s, g_sif1arg);
+    ST(s, g_user_tab); ST(s, g_user_n); ST(s, g_sys_tab); ST(s, g_sys_n); ST(s, g_cont_stub);
+    ST(s, g_sq); ST(s, g_sqn); ST(s, g_sid); ST(s, g_sdone); ST(s, g_scur); ST(s, g_srun);
+    ST(s, g_tagring); ST(s, g_tagpos); ST(s, g_pktring); ST(s, g_pktpos);
+    ST(s, g_queues); ST(s, g_nq); ST(s, g_rpc_sd); ST(s, g_rpc_ra); ST(s, g_loop_stub_addr);
+    ST(s, g_fio); ST(s, g_heap); ST(s, g_lf); ST(s, g_lf_tid); ST(s, g_cdv); ST(s, g_zero);
+    for (int i = 0; i < 32; i++) {
+        Fd *f = &g_fd[i];
+        int32_t used = f->used, kind = f->kind;
+        if (!st_loading(s) && used && kind == 1) { LOG("state: FILEIO host file %d is open: it is not part of the state", i); used = 0; }
+        if (st_loading(s)) {
+            if (f->used && f->f) fclose(f->f);
+            if (f->used) free(f->mem);
+            memset(f, 0, sizeof *f);
+        }
+        ST(s, used); ST(s, kind); ST(s, f->lsn); ST(s, f->size); ST(s, f->pos);
+        if (used && kind == 3) {
+            if (st_loading(s)) {
+                if (s->err) return;
+                f->mem = malloc(f->size ? f->size : 1);
+                if (!f->mem) { st_fail(s, "out of memory"); return; }
+            }
+            st_io(s, f->mem, f->size);
+        }
+        if (st_loading(s)) { f->used = used; f->kind = kind; }
+    }
+    for (int i = 0; i < 16; i++) {
+        RomFile *r = &g_rf[i];
+        ST(s, r->used); ST(s, r->size); ST(s, r->pos); ST(s, r->name);
+        if (st_loading(s)) {
+            uint32_t sz = 0;
+            r->name[sizeof r->name - 1] = 0;
+            r->d = r->used ? rom_file_lookup(r->name, &sz) : NULL;
+            if (r->used && !r->d) { LOG("state: rom0:%s is not there any more", r->name); r->used = 0; }
+        }
+    }
 }

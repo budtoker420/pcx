@@ -8,6 +8,7 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
+#include "ps2_state.h"
 
 uint8_t *g_gs_mem;
 
@@ -344,4 +345,14 @@ void gs_reset(void) {
     if (g_gs_mem) memset(g_gs_mem, 0, GS_MEM_SIZE);
     gs_trx_reset();
     gs_draw_reset();
+}
+
+/* save states: local memory and the image transfer in progress (the caller has drained the worker with gs_sync;
+ * the layout tables are built from constants and not stored) */
+void gs_mem_state(StIO *s) {
+    mem_init();
+    if (!g_gs_mem) g_gs_mem = calloc(1, GS_MEM_SIZE);
+    if (!g_gs_mem) { st_fail(s, "out of memory"); return; }
+    st_io(s, g_gs_mem, GS_MEM_SIZE);
+    ST(s, T);
 }

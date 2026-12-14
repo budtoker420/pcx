@@ -618,3 +618,41 @@ step, a JIT is R9+); the rasteriser still handles each fragment through the gene
 textured Z-tested alpha-blended sprites, the main load of this disc, would give the next 2x there);
 `hle_tick()` (IOP thread scheduler, `iop_thread.c`) scans every thread and alarm every 32 IOP cycles and now takes
 about 10% of the run: a cached next-wake time would remove it.
+
+## Save states (`runtime/ps2/ps2_state.c`)
+
+Not hardware: a snapshot of the whole emulated machine at a frame boundary (the end of `host_present`), so a test can
+start where it needs to instead of replaying the boot. Switches and hotkeys: README, "Testing and debugging".
+
+**File.** A 64-byte header (magic `PCXSTATE`, format version, the PCX version that wrote it, the game's serial, the
+frame), then one section per module, each an 8-byte tag, a byte count and the bytes, in this order: `CORE` (the host's
+frame counter and held presses, the picture hash), `EECPU`, `EEMEM` (32 MB RAM, scratchpad, INTC, plain registers),
+`EEKERN` (threads, semaphores, INTC/DMAC handlers, alarms, syscall overrides, argv), `DMAC`, `TIMER`, `EESIF`, `GIF` (the
+three path queues by content, the packet being decoded), `GSPRIV` (privileged registers, CSR/IMR, SIGNAL stall, video
+mode), `GSMEM` (4 MB local memory, the image transfer in progress), `GSDRAW` (general registers with the vertex queue,
+CLUT), `VU` (micro and data memory, registers, pipelines and pending flag/Q/P results), `VIF` (both units with their
+word queues and unpack state), `IPU`, `IOP` (run-loop remainder, pending reboot), `IOPCPU` (registers, 2 MB RAM),
+`IOPMEM` (INTC, DMA, timers), `IOPSIF`, `IOPHLE` (traps, libraries, SYSMEM, modules, the disc's module image),
+`HLELIB`, `HLESIF` (SIF RPC state, FILEIO and ROM files), `IOPTHR` (threads, semaphores, event flags, message boxes,
+pools, alarms), `CDVD` (command state, laser position, the read and its FIFO, NVM), `SIO2` (with the pads' modes),
+`MCARD`, `SPU2` (sound RAM, registers, voices, ADMA, reverb, the output resampler). About 42 MB, uncompressed.
+
+**Rules.** Every module stores its file-scope state through one function used for both directions, so save and load
+cannot drift apart. Pointers are stored as offsets or names: a VIF unit's register destination as an offset in the unit,
+the module image's entries as offsets into its bytes, a ROM file by its name; every C function an IOP trap, a thread's
+exit hook or an interrupt handler holds is stored as (table, entry id) from the libraries' export tables and a few
+small per-file tables, and a state that holds a function with no name is refused at save time. Caches are not stored:
+the EE block cache and the VU recompiler's blocks are dropped after a load, the expanded CLUT is marked stale; the GS
+layout tables, IPU VLC/IDCT tables and VU stall table are built from constants. The GS worker is drained before saving
+and before loading. Not stored: the disc (read from the image), the memory cards (their files; pending writes are
+flushed first), open `host:` files (closed, with a log line), log-once lists and log counters that are function-local
+statics (their lines are logged again after a load) and the `--tty`/WAV files.
+
+**Refused** with a `state:` log line: another game's serial, another PCX version or state format, a missing section or
+one whose size differs from what the build reads (its structures changed: bump `STATE_FORMAT` when a stored structure
+changes). Loading keeps a copy of the running machine and puts it back if the state turns out unusable, so a failed
+F7 changes nothing.
+
+**Checked:** from the test disc's title screen (frame 3300), after the memory card prompt (4600) and in the intro
+(8000), a run from the state gives byte-identical screenshots, `--tty` output and log lines to the run that saved it
+(apart from the log-once and first-N log lines, see above).

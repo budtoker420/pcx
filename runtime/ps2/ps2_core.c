@@ -14,6 +14,7 @@
 #include "gs_priv.h"
 #include "ipu.h"
 #include "gs_draw.h"
+#include "ps2_state.h"
 
 static const char *g_elf;
 static GameInfo g_elf_game;
@@ -207,6 +208,14 @@ static void ps2_present(HostFrame *f, int capture) {
     if (h != g_pic_hash) { g_pic_hash = h; g_pictures++; host_picture_shown(); }
 }
 
+/* save states: the host's frame counter and held presses, and the hash that decides when a new picture was shown */
+void ps2_core_state(StIO *s) {
+    HostState h;
+    if (!st_loading(s)) host_state_get(&h);
+    ST(s, h); ST(s, g_pic_hash); ST(s, g_entry);
+    if (st_loading(s) && !s->err) host_state_set(&h);
+}
+
 static void ps2_stats(char *out, int n) { snprintf(out, n, "%s | ee pc=%08X", g_stats_text, g_ee.pc); }
 static uint32_t ps2_frame_cycles(void) { return 294912000u / (g_gs_vmode == 3 ? 50 : 60); }
 static void ps2_shutdown(void) { ee_tty_flush(); }
@@ -215,5 +224,5 @@ const Core ps2_core = {
     "PlayStation 2", 294912000u,
     ps2_open_file, ps2_option, NULL, ps2_boot, NULL, ps2_run,
     ps2_present, NULL, NULL, NULL, NULL, ps2_frame_cycles,
-    ps2_stats, NULL, ps2_shutdown, ps2_title_info,
+    ps2_stats, NULL, ps2_shutdown, ps2_title_info, ps2_state_save, ps2_state_load,
 };
