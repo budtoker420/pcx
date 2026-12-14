@@ -655,5 +655,7 @@ F7 changes nothing. `PCX_STATE_CHECK=1` loads each state back as it is saved, sa
 that differs (a pointer or field that does not survive the trip).
 
 **Checked:** from the test disc's title screen (frame 3300), after the memory card prompt (4600) and in the intro
-(8000), a run from the state gives byte-identical screenshots, `--tty` output and log lines to the run that saved it
-(apart from the log-once and first-N log lines, see above).
+(8000) and in gameplay (26900, level streaming from disc), a run from the state gives byte-identical screenshots, `--tty` output and log lines to the run that saved it
+(apart from the log-once and first-N log lines, see above). Headless
+runs must not read a real pad (`--fast` ignores it): one attached to the PC steered a run and made a gameplay
+state look broken after load.
