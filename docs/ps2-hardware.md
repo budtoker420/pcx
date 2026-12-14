@@ -44,7 +44,7 @@ not included in this repository).
 | COP0 performance counters (MFPS/MTPS/MFPC/MTPC) | implemented | counts processor cycles only |
 | TLB (TLBR/TLBWI/TLBWR/TLBP, mapped addresses) | missing | kuseg is identity-mapped to RAM; no TLB exceptions |
 | Exceptions (overflow, traps, address error, reserved instruction, break) | partial | raised, logged, and the program stops: there is no handler to run without a BIOS |
-| Interrupts (INTC, DMAC, timers) | partial | VBLANK, DMAC (D_STAT status and mask) and timer (INTC 9-12) interrupts run the handlers registered through the kernel, between instruction slices; COP0 does not take interrupts; BC0F/BC0T read the DMAC's CPCOND |
+| Interrupts (INTC, DMAC, timers) | partial | VBLANK, DMAC (D_STAT status and mask) and timer (INTC 9-12) interrupts run the handlers registered through the kernel, between instruction slices; COP0 does not take interrupts; BC0F/BC0T read the DMAC's CPCOND. A handler (and a SetSyscall routine) runs on the interrupted thread's stack 0x400 (0x100) down, rounded down to 16 bytes (the EE ABI keeps sp 16-byte aligned; the kernel's own handler stack is assumed aligned, not documented): the test disc's SIF command handler copies each packet to its stack with LQ/SQ, and on a stack 8 bytes off it read the command id as 0, dropped an RPC end and its card checks stopped for good |
 | COP2 (VU0 macro mode), LQC2/SQC2, BC2 | implemented | see the VU0 and VU1 section |
 | CACHE, PREF, SYNC | implemented | no-ops (no cache model) |
 | Cycle timing | missing | one instruction = one cycle; no pipeline, no dual issue |

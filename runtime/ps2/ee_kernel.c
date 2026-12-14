@@ -182,12 +182,18 @@ static void thread_release_wait(Thread *t, int tid) {
 static void ret(uint64_t v) { g_ee.r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
 static void ret_to_thread(Thread *t, uint64_t v) { t->r[2].d[0] = (uint64_t)(int64_t)(int32_t)v; }
 
-/* Run guest code at addr(a0) to completion, as an interrupt handler would. */
+/* Run guest code at addr(a0) to completion, as an interrupt handler would. The handler gets a stack 16-byte aligned
+ * whatever the interrupted code's sp was: the EE's ABI keeps sp 16-byte aligned and compiled handlers rely on it (LQ/SQ
+ * drop the low four address bits). Which stack the console's kernel gives a handler is not documented; an aligned one
+ * is assumed. The test disc's SIF command handler copies each packet
+ * to its stack frame with LQ/SQ and reads the command id back with LW; on a stack 8 bytes off the id read 0, an RPC end
+ * was taken for user command 0 and dropped, the RPC's packet stayed allocated, the EE's card library saw its card check as still running, so
+ * the game stopped checking the cards and never sent the format. */
 uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2) {
     EE saved = g_ee;
     g_ee.idle = 0;
     g_ee.r[4].d[0] = a0; g_ee.r[5].d[0] = a1; g_ee.r[6].d[0] = a2;
-    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)((uint32_t)g_ee.r[29].d[0] - 0x400u);
+    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)(((uint32_t)g_ee.r[29].d[0] - 0x400u) & ~15u);
     g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
     ee_set_pc(addr);
     g_in_cb++;
@@ -209,7 +215,7 @@ static uint32_t kernel_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2
     g_ee.idle = 0;
     g_ee.r[4].d[0] = (uint64_t)(int64_t)(int32_t)a0; g_ee.r[5].d[0] = (uint64_t)(int64_t)(int32_t)a1;
     g_ee.r[6].d[0] = (uint64_t)(int64_t)(int32_t)a2; g_ee.r[7].d[0] = (uint64_t)(int64_t)(int32_t)a3;
-    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)((uint32_t)g_ee.r[29].d[0] - 0x100u);
+    g_ee.r[29].d[0] = (uint64_t)(int64_t)(int32_t)(((uint32_t)g_ee.r[29].d[0] - 0x100u) & ~15u);   /* aligned, as for ee_call_guest */
     g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
     ee_set_pc(addr);
     g_in_cb++;
