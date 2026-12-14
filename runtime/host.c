@@ -667,6 +667,45 @@ void host_prof_code_named(const void *base, size_t len, const char *name) {
     if (g_prof_ncode < 4) { g_prof_code[g_prof_ncode].base = (uintptr_t)base; g_prof_code[g_prof_ncode].len = len; g_prof_code[g_prof_ncode].name = name; g_prof_ncode++; }
 }
 void host_prof_code(const void *base, size_t len) { host_prof_code_named(base, len, NULL); }
+/* samples outside the exe: which module they were in, and the exe code that
+ * called into it (found by scanning the stack) */
+#define PROF_MODS 32
+static struct { uintptr_t lo, hi; uint32_t n; } g_prof_mod[PROF_MODS];
+static int g_prof_nmod;
+static uint32_t *g_prof_via;    /* per 16-byte exe bucket: outside samples called from here */
+static uint32_t g_prof_via_code, g_prof_via_none;
+static uintptr_t g_prof_stack_hi;   /* the top of the main thread's stack */
+static void prof_outside(CONTEXT *ctx, uintptr_t base) {
+    int m = 0;
+    while (m < g_prof_nmod && (ctx->Rip < g_prof_mod[m].lo || ctx->Rip >= g_prof_mod[m].hi)) m++;
+    if (m == g_prof_nmod && m < PROF_MODS) {   /* VirtualQuery only: no loader lock while the main thread is stopped */
+        MEMORY_BASIC_INFORMATION mi;
+        if (VirtualQuery((void *)ctx->Rip, &mi, sizeof mi) && mi.Type == MEM_IMAGE) {
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)mi.AllocationBase + ((IMAGE_DOS_HEADER *)mi.AllocationBase)->e_lfanew);
+            g_prof_mod[m].lo = (uintptr_t)mi.AllocationBase;
+            g_prof_mod[m].hi = g_prof_mod[m].lo + nt->OptionalHeader.SizeOfImage;
+        } else {
+            g_prof_mod[m].lo = ctx->Rip & ~(uintptr_t)0xFFF;   /* not an image: one page */
+            g_prof_mod[m].hi = g_prof_mod[m].lo + 0x1000;
+        }
+        g_prof_nmod++;
+    }
+    if (m < g_prof_nmod) g_prof_mod[m].n++;
+    /* the caller: the first word on the stack that is a return address into the exe (just after a CALL) or the
+     * generated code. A stack scan, not an unwind: the unwinder takes the loader's lock, which a stopped main
+     * thread may hold. */
+    for (uintptr_t sp = ctx->Rsp & ~(uintptr_t)7; sp + 8 <= g_prof_stack_hi && sp < ctx->Rsp + 16384; sp += 8) {
+        uintptr_t ra = *(const uintptr_t *)sp, o = (ra - base) >> 4;
+        const uint8_t *q = (const uint8_t *)ra;
+        if (o && o < g_prof_n && ra - base >= 0x1000 + 6) {
+            if (q[-5] == 0xE8 || (q[-6] == 0xFF && (q[-5] & 0x38) == 0x10) || (q[-2] == 0xFF && (q[-1] & 0x38) == 0x10)
+                || (q[-3] == 0xFF && (q[-2] & 0x38) == 0x10)) { g_prof_via[o]++; return; }
+        }
+        for (int c = 0; c < g_prof_ncode; c++)
+            if (ra - g_prof_code[c].base < g_prof_code[c].len) { g_prof_via_code++; return; }
+    }
+    g_prof_via_none++;
+}
 static DWORD WINAPI prof_main(LPVOID arg) {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     (void)arg;
@@ -681,7 +720,7 @@ static DWORD WINAPI prof_main(LPVOID arg) {
             while (c < g_prof_ncode && ctx.Rip - g_prof_code[c].base >= g_prof_code[c].len) c++;
             if (c < g_prof_ncode) g_prof_code[c].n++;
             else if (o < g_prof_n) g_prof[o]++;
-            else g_prof[0]++;   /* outside the exe (system DLLs, drivers) */
+            else { g_prof[0]++; prof_outside(&ctx, base); }   /* outside the exe (system DLLs, drivers) */
         }
         ResumeThread(g_prof_thread_main);
     }
@@ -697,6 +736,18 @@ static void prof_write(void) {
         if (g_prof[i]) fprintf(f, "%llX %u\n", (unsigned long long)(i << 4), g_prof[i]);
     for (int c = 0; c < g_prof_ncode; c++)   /* generated code (host_prof_code): "code n", or "code:name n" */
         if (g_prof_code[c].n) fprintf(f, g_prof_code[c].name ? "code:%s %u\n" : "code%s %u\n", g_prof_code[c].name ? g_prof_code[c].name : "", g_prof_code[c].n);
+    /* samples outside the exe: "mod:<dll> n" per module, "via <exe offset> n" for the exe code that called out */
+    for (int m = 0; m < g_prof_nmod; m++)
+        if (g_prof_mod[m].n) {
+            char path[MAX_PATH], *nm = path;
+            if (GetModuleFileNameA((HMODULE)g_prof_mod[m].lo, path, sizeof path)) { char *sl = strrchr(path, '\\'); if (sl) nm = sl + 1; }
+            else snprintf(path, sizeof path, "(not a module)");
+            fprintf(f, "mod:%s %u\n", nm, g_prof_mod[m].n);
+        }
+    for (size_t i = 0; i < g_prof_n; i++)
+        if (g_prof_via[i]) fprintf(f, "via %llX %u\n", (unsigned long long)(i << 4), g_prof_via[i]);
+    if (g_prof_via_code) fprintf(f, "via code %u\n", g_prof_via_code);
+    if (g_prof_via_none) fprintf(f, "via none %u\n", g_prof_via_none);
     fclose(f);
 }
 static void prof_start(void) {
@@ -706,6 +757,8 @@ static void prof_start(void) {
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
     g_prof_n = nt->OptionalHeader.SizeOfImage >> 4;
     g_prof = calloc(g_prof_n, sizeof *g_prof);
+    g_prof_via = calloc(g_prof_n, sizeof *g_prof_via);
+    { ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi); g_prof_stack_hi = hi; }
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_prof_thread_main,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0);
     g_prof_on = 1;

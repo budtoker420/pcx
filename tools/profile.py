@@ -1,4 +1,6 @@
 """Summarise a PSX_PROFILE=1 run: profile.txt resolved against the .map file.
+Samples outside the exe are also listed by system module and by the exe
+function that called out (the first exe frame on the stack).
 
 Usage: python profile.py <build/ID or folder with the exe> [--top N]
 (the folder must contain <ID>.map -- or pass --map -- and profile.txt)
@@ -41,8 +43,24 @@ def main():
     syms.sort()
     keys = [s[0] for s in syms]
     per_sym = collections.Counter()
+    per_mod = collections.Counter()   # outside samples by module
+    per_via = collections.Counter()   # outside samples by the exe function that called out
     outside = total = 0
+
+    def sym_at(off):
+        i = bisect.bisect_right(keys, off) - 1
+        return syms[i][1] if i >= 0 else '?'
+
     for ln in open(os.path.join(a.dir, 'profile.txt')):
+        if ln.startswith('mod:'):
+            name, n = ln[4:].rsplit(None, 1)
+            per_mod[name] += int(n)
+            continue
+        if ln.startswith('via '):
+            _, off, n = ln.split()
+            per_via['(generated code)' if off == 'code' else '(no exe frame)' if off == 'none'
+                    else sym_at(int(off, 16))] += int(n)
+            continue
         off, n = ln.split()
         if off.startswith('code'):   # generated code: 'code' (the VU recompiler's buffer) or 'code:name'
             total += int(n)
@@ -53,8 +71,7 @@ def main():
         if off == 0:
             outside += n
             continue
-        i = bisect.bisect_right(keys, off) - 1
-        per_sym[syms[i][1] if i >= 0 else '?'] += n
+        per_sym[sym_at(off)] += n
     per_cat = collections.Counter()
     for s, n in per_sym.items():
         for cat, rx in CATEGORIES:
@@ -70,6 +87,14 @@ def main():
     print('top symbols:')
     for s, n in per_sym.most_common(a.top):
         print(f'  {100.0 * n / total:5.1f}%  {s}')
+    if per_mod:
+        print('outside the exe, by module:')
+        for s, n in per_mod.most_common(a.top):
+            print(f'  {100.0 * n / total:5.1f}%  {s}')
+    if per_via:
+        print('outside the exe, by the exe function that called out:')
+        for s, n in per_via.most_common(a.top):
+            print(f'  {100.0 * n / total:5.1f}%  {s}')
 
 
 if __name__ == '__main__':

@@ -219,6 +219,8 @@ Games run without one. Profiles are not kept in git: write your own in
   translated against interpreted runs byte for byte.
 - `PSX_PROFILE=1` samples where the time goes; summarise with
   `python tools\profile.py <folder of the run>\<serial> --map build\pcx.map`.
+  Time outside the exe (system DLLs, the graphics driver, waiting) is listed by
+  module and by the function in the exe that called out.
 - `pcx.exe <program.exe>` runs a homebrew or test program (a bare PS-X EXE)
   without a disc: the text section, entry point, gp and stack come from the
   EXE header, the BIOS is set up as for a disc boot, and the header's region
