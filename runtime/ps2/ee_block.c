@@ -10,8 +10,8 @@
  * instructions left as the block has; otherwise ee_cpu.c steps instructions the old way. An instruction that starts
  * a compare or changes the counters, a syscall, and every COP0 instruction end a block.
  *
- * Code that is overwritten is noticed through a bitmap with one bit per 128 bytes of RAM that a block was built
- * from: a store, an I/O write or a DMA touching such a granule drops the whole cache (it is rebuilt as the code
+ * Code that is overwritten is noticed through the code map (ee_priv.h: one byte per word of RAM that a block was
+ * built from): a store, an I/O write or a DMA touching such a word drops the whole cache (it is rebuilt as the code
  * runs again) and stops the running block after the writing instruction. */
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +21,8 @@
 #include "vu.h"
 #include "ee_priv.h"
 
-uint32_t g_ee_code_bm[(32u << 20) / 128 / 32];
+uint8_t g_ee_code_map[(32u << 20) / 4];
+uint8_t g_ee_code_pg[(32u << 20) / 4096];
 static uint32_t g_smc_gen, g_run_gen;   /* g_smc_gen counts cache flushes; a running block stops when it changed since it started */
 static int g_depth;                     /* blocks running (a nested run happens when an instruction calls a guest callback) */
 static int g_reset_pending;
@@ -53,24 +54,35 @@ static uint32_t g_n_blocks, g_n_ops;
 #define MAX_BLOCKS 60000
 static int g_enabled = -1;
 
+static void mark(uint32_t pc, uint32_t words, uint8_t set, uint8_t clear) {   /* the code map for the words a block was built from */
+    uint32_t w0 = (pc & 0x01FFFFFFu) >> 2, w1 = w0 + (words ? words : 1);
+    if (w1 > (32u << 20) / 4) w1 = (32u << 20) / 4;
+    for (uint32_t w = w0; w < w1; w++) g_ee_code_map[w] = (uint8_t)((g_ee_code_map[w] & ~clear) | set);
+    if (set) for (uint32_t p = w0 >> 10; p <= (w1 - 1) >> 10; p++) g_ee_code_pg[p] |= set;
+}
+static uint32_t block_words(const struct Block *b);
+
 /* Drop every block. The operations of a block that is running stay where they are until it has ended. */
 static void flush_all(void) {
     memset(g_hash, 0, sizeof g_hash);
-    memset(g_ee_code_bm, 0, sizeof(uint32_t) * ((32u << 20) / 128 / 32));
+    for (uint32_t i = 0; i < g_n_blocks; i++) mark(g_blocks[i].pc, block_words(&g_blocks[i]), 0, EE_CODE_BLOCK);
+    for (uint32_t p = 0; p < (32u << 20) / 4096; p++) g_ee_code_pg[p] &= (uint8_t)~EE_CODE_BLOCK;
     if (g_depth) g_reset_pending = 1; else g_n_blocks = g_n_ops = 0;
 }
 void ee_code_dirty(void) { flush_all(); g_smc_gen++; }
+void ee_code_hit(uint32_t off, uint32_t len) {
+    uint8_t f = 0;
+    for (uint32_t w = off >> 2; w <= (off + len - 1) >> 2 && w < (32u << 20) / 4; w++) f |= g_ee_code_map[w];
+    if (f & EE_CODE_BLOCK) { flush_all(); g_smc_gen++; }
+}
 void ee_code_range(uint32_t off, uint32_t len) {
     if (!len || off >= (32u << 20)) return;
-    uint32_t g0 = off >> 7, g1 = (off + len - 1) >> 7;
-    if (g1 > (32u << 20) / 128 - 1) g1 = (32u << 20) / 128 - 1;
-    for (uint32_t g = g0; g <= g1; g++) {
-        if ((g & 31) == 0 && g + 31 <= g1) {   /* whole words at a time */
-            if (g_ee_code_bm[g >> 5]) { ee_code_dirty(); return; }
-            g += 31;
-            continue;
-        }
-        if ((g_ee_code_bm[g >> 5] >> (g & 31)) & 1) { ee_code_dirty(); return; }
+    if (len > (32u << 20) - off) len = (32u << 20) - off;
+    for (uint32_t p = off >> 12; p <= (off + len - 1) >> 12; p++) {
+        if (!g_ee_code_pg[p]) continue;
+        uint32_t a = p << 12 > off ? p << 12 : off, b = ((p + 1) << 12) < off + len ? (p + 1) << 12 : off + len;
+        for (uint32_t w = a >> 2; w <= (b - 1) >> 2; w++)
+            if (g_ee_code_map[w]) { ee_code_hit(off, len); return; }
     }
 }
 
@@ -95,6 +107,14 @@ int ee_block_enabled(void) {
 /* before anything that can look at pc/npc or raise an exception: what the one-at-a-time loop has set at that point */
 #define SYNC(d) do { IPC = (d)->pc; if (!e->in_delay) { e->pc = (d)->pc + 4; e->npc = (d)->pc + 8; } } while (0)
 #define STOP() (e->halted | e->idle | (g_smc_gen != g_run_gen))
+/* a store to main RAM went to marked words: drop what was built from them; the block stops after the store */
+static __forceinline int code_hit(uint32_t off, int size) {
+    const uint8_t *m = g_ee_code_map + (off >> 2);
+    uint32_t v = size <= 4 ? m[0] : size == 8 ? (uint32_t)(m[0] | m[1]) : (uint32_t)(m[0] | m[1] | m[2] | m[3]);
+    if (!v) return 0;
+    ee_code_hit(off, (uint32_t)size);
+    return 1;
+}
 
 static int h_nop(EE *e, const DOp *d) { (void)e; (void)d; return 0; }
 static int h_generic(EE *e, const DOp *d) {
@@ -204,7 +224,7 @@ LOADH(h_ld, 8, uint64_t, t)
         uint32_t a = ADDR(); uint8_t *p; \
         if (!(a & (size - 1)) && (p = ee_ram_ptr(a, size)) != NULL) { \
             ctype t = (ctype)(val); memcpy(p, &t, size); \
-            if ((g_ee_code_bm[(uint32_t)(p - g_ee_ram) >> 12] >> (((uint32_t)(p - g_ee_ram) >> 7) & 31)) & 1) { ee_code_dirty(); SYNC(d); return 1; } \
+            if (code_hit((uint32_t)(p - g_ee_ram), size)) { SYNC(d); return 1; } \
             return 0; \
         } \
         SYNC(d); \
@@ -235,7 +255,7 @@ static int h_sq(EE *e, const DOp *d) {
     if (p) {
         uint32_t o = (uint32_t)(p - g_ee_ram);
         memcpy(p, &e->r[d->rt], 16);
-        if ((g_ee_code_bm[o >> 12] >> ((o >> 7) & 31)) & 1) { ee_code_dirty(); SYNC(d); return 1; }
+        if (code_hit(o, 16)) { SYNC(d); return 1; }
         return 0;
     }
     SYNC(d);
@@ -438,17 +458,13 @@ static const Block *compile(uint32_t pc) {
     if (kind == BK_BR) b->n = nb + 2;
     else b->n = nb;
     if (b->n == 0) { b->kind = BK_STEP; b->n = 1; }
-    {
-        uint32_t cnt = (uint32_t)nb + (kind == BK_BR ? 2u : 0u);
-        uint32_t o0 = pc & 0x01FFFFFFu, o1 = o0 + 4 * (cnt ? cnt : 1) - 1;
-        for (uint32_t g = o0 >> 7; g <= (o1 >> 7) && g < (32u << 20) / 128; g++) g_ee_code_bm[g >> 5] |= 1u << (g & 31);
-    }
+    mark(pc, block_words(b), EE_CODE_BLOCK, 0);
     g_n_ops += (uint32_t)nb + (kind == BK_BR ? 2u : 0u);
     return b;
 }
 
 const Block *ee_block_find(uint32_t pc) {
-    if (g_reset_pending && !g_depth) { g_reset_pending = 0; g_n_blocks = g_n_ops = 0; }
+    if (g_reset_pending && !g_depth) { g_reset_pending = 0; flush_all(); }   /* blocks made since the flush go too */
     uint32_t h = ((pc >> 2) ^ (pc >> 16)) & (HASH_N - 1);
     Block *b = g_hash[h];
     if (b && b->pc == pc) return b;
@@ -456,6 +472,7 @@ const Block *ee_block_find(uint32_t pc) {
     if (b) g_hash[((pc >> 2) ^ (pc >> 16)) & (HASH_N - 1)] = b;   /* compile may have flushed the table */
     return b;
 }
+static uint32_t block_words(const Block *b) { return (uint32_t)b->nbody + (b->kind == BK_BR ? 2u : 0u); }
 int ee_block_size(const Block *b) { return b->n; }
 int ee_block_steps(const Block *b) { return b->kind == BK_STEP; }
 

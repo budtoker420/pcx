@@ -5,13 +5,22 @@
 #include "ee.h"
 
 extern uint32_t g_ee_ipc;       /* address of the instruction being executed */
-extern uint32_t g_ee_code_bm[]; /* one bit per 128 bytes of main RAM that a cached block was built from */
+
+/* Which words of main RAM cached code was built from: one byte per 32-bit word (EE_CODE_BLOCK: a block of
+ * ee_block.c, EE_CODE_JIT: a recompiled block of ee_jit.c), and per 4 KB page the same flags for any word in it.
+ * Word-exact, so data that sits next to code (common: constants and variables between functions) can be written
+ * without dropping the code. */
+enum { EE_CODE_BLOCK = 1, EE_CODE_JIT = 2 };
+extern uint8_t g_ee_code_map[(32u << 20) / 4];
+extern uint8_t g_ee_code_pg[(32u << 20) / 4096];
 
 void ee_code_dirty(void);                              /* guest code changed: drop every cached block; a running block stops after the instruction */
-void ee_code_range(uint32_t off, uint32_t len);        /* RAM offset range written: dirty if it touches cached code */
-static __forceinline void ee_code_wr(uint32_t off, int size) {   /* an aligned access of at most 16 bytes lies in one granule */
-    (void)size;
-    if ((g_ee_code_bm[off >> 12] >> ((off >> 7) & 31)) & 1) ee_code_dirty();
+void ee_code_range(uint32_t off, uint32_t len);        /* RAM offset range written: drops what was built from it */
+void ee_code_hit(uint32_t off, uint32_t len);          /* a write touched marked words: drops what was built from them */
+static __forceinline void ee_code_wr(uint32_t off, int size) {   /* an aligned access of at most 16 bytes */
+    const uint8_t *m = g_ee_code_map + (off >> 2);
+    uint32_t v = size <= 4 ? m[0] : size == 8 ? (uint32_t)(m[0] | m[1]) : (uint32_t)(m[0] | m[1] | m[2] | m[3]);
+    if (v) ee_code_hit(off, (uint32_t)size);
 }
 
 /* Fast path for main RAM. It applies when the address is in kuseg, kseg0 or kseg1 (top nibble 0, 2, 8 or A:
