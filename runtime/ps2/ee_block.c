@@ -69,11 +69,12 @@ static void flush_all(void) {
     for (uint32_t p = 0; p < (32u << 20) / 4096; p++) g_ee_code_pg[p] &= (uint8_t)~EE_CODE_BLOCK;
     if (g_depth) g_reset_pending = 1; else g_n_blocks = g_n_ops = 0;
 }
-void ee_code_dirty(void) { flush_all(); g_smc_gen++; }
+void ee_code_dirty(void) { flush_all(); g_smc_gen++; ee_jit_flush(); }
 void ee_code_hit(uint32_t off, uint32_t len) {
     uint8_t f = 0;
     for (uint32_t w = off >> 2; w <= (off + len - 1) >> 2 && w < (32u << 20) / 4; w++) f |= g_ee_code_map[w];
     if (f & EE_CODE_BLOCK) { flush_all(); g_smc_gen++; }
+    if (f & ~EE_CODE_BLOCK) ee_jit_invalidate(off, len);
 }
 void ee_code_range(uint32_t off, uint32_t len) {
     if (!len || off >= (32u << 20)) return;

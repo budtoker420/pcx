@@ -43,6 +43,7 @@ void host_leave_fullscreen(void);
 void host_clear_keys(void);
 void host_message_box(const char *msg);        /* warning dialog (not when headless) */
 void host_prof_code(const void *base, size_t len);   /* PSX_PROFILE: count samples in generated code separately */
+void host_prof_code_named(const void *base, size_t len, const char *name);   /* the same, reported under its own name */
 extern int g_frame_no;                         /* frames presented (debug logs use it) */
 
 /* save states: the host's part of what a game sees (the frame counter, held key presses); a core stores it in

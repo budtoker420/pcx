@@ -274,6 +274,9 @@ Games run without one. Profiles are not kept in git: write your own in
 - PlayStation 2 vector units: `PCX_VU_INTERP=1` runs VU micro programs on the
   interpreter instead of the recompiler, `PCX_VU_CHECK=1` runs every
   recompiled block in both and logs the first difference.
+- PlayStation 2 Emotion Engine: `PCX_EE_INTERP=1` runs the EE on the
+  interpreter instead of the recompiler, `PCX_EE_CHECK=1` compares every
+  recompiled block with the interpreter and logs the first differences.
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
   word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
   with `PSX_CD_RAW=1`, `PSX_SPU_RAW=1` (writes the mixed audio output,

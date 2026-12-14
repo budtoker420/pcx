@@ -616,7 +616,8 @@ static void exec(uint32_t op) {
  * iteration is run while its instructions are recorded, and ee_loop_skip() may then apply many further
  * iterations at once, exactly. A loop that cannot be skipped is remembered (g_nope) so it is not analysed again
  * and again. PCX_NO_SPIN_SKIP=1 turns this off; a PCX_EE_TRACE run never skips, so traces stay complete. */
-static struct { uint32_t t, b; int hits; } g_loop;
+EELoopHits g_ee_loop_hits;   /* the recompiler (ee_jit.c) counts the hits inline */
+#define g_loop g_ee_loop_hits
 static struct { uint32_t t, b; int fails; } g_nope[32];
 
 static inline uint32_t begin_instr(EE *e) {   /* fetch the next instruction and advance pc/npc */
@@ -691,20 +692,28 @@ void ee_run_slice(int n) {
     EE *e = &g_ee;
     static long trace = -1;
     static uint64_t trace_skip;
-    static int spin_on = 1, blocks_on;
+    static int spin_on = 1, blocks_on, jit_on;
+    int blocks;
     if (trace < 0) {
         const char *s = getenv("PCX_EE_TRACE"), *k = getenv("PCX_EE_TRACE_SKIP"), *ns = getenv("PCX_NO_SPIN_SKIP");
         trace = s ? atol(s) : 0; trace_skip = k ? (uint64_t)atoll(k) : 0;
         spin_on = !(ns && *ns == '1') && !s;
         blocks_on = !s && ee_block_enabled();
+        jit_on = blocks_on && ee_jit_enabled(spin_on);
     }
     g_loop.t = g_loop.b = 0; g_loop.hits = 0;   /* a slice starts counting afresh */
+    blocks = blocks_on;
     while (n > 0 && !e->halted && !e->idle) {
         uint32_t op;
-        /* a cached block runs whole when the CPU is at a clean point and the slice has room for all of it */
-        if (blocks_on && !e->branch_next && !e->fcc_wait && !e->perf_en) {
-            const struct Block *b = ee_block_find(e->pc);
-            if (b && !ee_block_steps(b) && n >= ee_block_size(b)) { n = ee_block_run(b, n, spin_on); continue; }
+        /* a recompiled or cached block runs whole when the CPU is at a clean point and the slice has room for all of it */
+        if (blocks && !e->branch_next && !e->fcc_wait && !e->perf_en) {
+            int r = jit_on ? ee_jit_run(&n) : 0;
+            if (r > 0) continue;
+            if (r < 0) blocks = 0;   /* the slice ends inside the next recompiled block: step the rest of it */
+            else {
+                const struct Block *b = ee_block_find(e->pc);
+                if (b && !ee_block_steps(b) && n >= ee_block_size(b)) { n = ee_block_run(b, n, spin_on); continue; }
+            }
         }
         n--;
         op = begin_instr(e);
@@ -716,6 +725,20 @@ void ee_run_slice(int n) {
             e->halted = 1;
         }
     }
+}
+
+/* PCX_EE_CHECK (ee_jit.c): the reference, the instruction steps of ee_run_slice above for k instructions */
+int ee_ref_steps(int k, int n, int spin) {
+    EE *e = &g_ee;
+    for (int i = 0; i < k && n > 0 && !e->halted && !e->idle; i++) {
+        uint32_t op;
+        n--;
+        op = begin_instr(e);
+        run_instr(e, op);
+        if (e->branch_next && !e->in_delay && e->npc < g_ipc && spin) n = ee_loop_hit(e, g_ipc, e->npc, n);
+        if (e->branch_next && e->npc == g_ipc && !e->in_delay) { LOG("ee: infinite loop at %08X: stopping", g_ipc); e->halted = 1; }
+    }
+    return n;
 }
 
 /* save states: the registers (the whole EE structure is plain data) and the loop-skip memory. The block cache

@@ -655,14 +655,18 @@ void host_audio_push(const int16_t *s, int frames) {
  * build writes next to it. */
 /* PSX_PROFILE=1: sampling profiler. A thread samples the main thread's
  * instruction pointer every millisecond; at exit the histogram goes to
- * profile.txt ("exe-offset count" per 16-byte bucket, "code count" for generated code), resolved by
+ * profile.txt ("exe-offset count" per 16-byte bucket, "code count" or "code:name count" for generated code), resolved by
  * tools/profile.py against the build's .map file. */
 static uint32_t *g_prof;
 static size_t g_prof_n;
 static HANDLE g_prof_thread_main;
 static volatile LONG g_prof_on;
-static uintptr_t g_prof_code; static size_t g_prof_code_len; static uint32_t g_prof_code_n;
-void host_prof_code(const void *base, size_t len) { g_prof_code = (uintptr_t)base; g_prof_code_len = len; }
+static struct { uintptr_t base; size_t len; uint32_t n; const char *name; } g_prof_code[4];   /* generated code areas */
+static int g_prof_ncode;
+void host_prof_code_named(const void *base, size_t len, const char *name) {
+    if (g_prof_ncode < 4) { g_prof_code[g_prof_ncode].base = (uintptr_t)base; g_prof_code[g_prof_ncode].len = len; g_prof_code[g_prof_ncode].name = name; g_prof_ncode++; }
+}
+void host_prof_code(const void *base, size_t len) { host_prof_code_named(base, len, NULL); }
 static DWORD WINAPI prof_main(LPVOID arg) {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     (void)arg;
@@ -673,7 +677,9 @@ static DWORD WINAPI prof_main(LPVOID arg) {
         CONTEXT ctx; ctx.ContextFlags = CONTEXT_CONTROL;
         if (GetThreadContext(g_prof_thread_main, &ctx)) {
             uintptr_t o = (ctx.Rip - base) >> 4;
-            if (ctx.Rip - g_prof_code < g_prof_code_len) g_prof_code_n++;
+            int c = 0;
+            while (c < g_prof_ncode && ctx.Rip - g_prof_code[c].base >= g_prof_code[c].len) c++;
+            if (c < g_prof_ncode) g_prof_code[c].n++;
             else if (o < g_prof_n) g_prof[o]++;
             else g_prof[0]++;   /* outside the exe (system DLLs, drivers) */
         }
@@ -689,7 +695,8 @@ static void prof_write(void) {
     if (!f) return;
     for (size_t i = 0; i < g_prof_n; i++)
         if (g_prof[i]) fprintf(f, "%llX %u\n", (unsigned long long)(i << 4), g_prof[i]);
-    if (g_prof_code_n) fprintf(f, "code %u\n", g_prof_code_n);   /* generated code (host_prof_code) */
+    for (int c = 0; c < g_prof_ncode; c++)   /* generated code (host_prof_code): "code n", or "code:name n" */
+        if (g_prof_code[c].n) fprintf(f, g_prof_code[c].name ? "code:%s %u\n" : "code%s %u\n", g_prof_code[c].name ? g_prof_code[c].name : "", g_prof_code[c].n);
     fclose(f);
 }
 static void prof_start(void) {

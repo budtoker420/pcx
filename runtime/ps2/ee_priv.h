@@ -6,10 +6,10 @@
 
 extern uint32_t g_ee_ipc;       /* address of the instruction being executed */
 
-/* Which words of main RAM cached code was built from: one byte per 32-bit word (EE_CODE_BLOCK: a block of
- * ee_block.c, EE_CODE_JIT: a recompiled block of ee_jit.c), and per 4 KB page the same flags for any word in it.
- * Word-exact, so data that sits next to code (common: constants and variables between functions) can be written
- * without dropping the code. */
+/* Which words of main RAM cached code was built from: one byte per 32-bit word (bit 0, EE_CODE_BLOCK: a block of
+ * ee_block.c; bits 1-7: how many recompiled blocks of ee_jit.c, in steps of EE_CODE_JIT), and per 4 KB page the
+ * OR of those flags for any word in it. Word-exact, so data that sits next to code (common: constants and
+ * variables between functions) can be written without dropping the code. */
 enum { EE_CODE_BLOCK = 1, EE_CODE_JIT = 2 };
 extern uint8_t g_ee_code_map[(32u << 20) / 4];
 extern uint8_t g_ee_code_pg[(32u << 20) / 4096];
@@ -64,10 +64,19 @@ static __forceinline int ee_wr_ok(uint32_t a, int size, uint64_t v) {
     return 1;
 }
 
-/* ee_cpu.c, for the block cache */
+/* ee_cpu.c, for the block cache and the recompiler */
 void ee_exec_op(uint32_t op);                          /* one instruction through the general interpreter (g_ee_ipc and pc/npc set by the caller) */
 int ee_loop_hit(EE *e, uint32_t b, uint32_t t, int n); /* a backward branch was executed: see loop_hit() in ee_cpu.c */
+typedef struct EELoopHits { uint32_t t, b; int hits; } EELoopHits;
+extern EELoopHits g_ee_loop_hits;                      /* the backward branch taken last and how often in a row (ee_loop_hit) */
 void ee_mmi(uint32_t op);                              /* the MMI opcode group */
+int ee_ref_steps(int k, int n, int spin);              /* run k instructions one at a time as ee_run_slice does (n left in the slice); returns n */
+
+/* ee_jit.c: the recompiler */
+int ee_jit_enabled(int spin);                          /* 1 if it runs (PCX_EE_INTERP=1: no); spin: loop skipping is on */
+int ee_jit_run(int *n);                                /* 1 ran blocks, 0 nothing here for it, -1 the next block does not fit in the n left */
+void ee_jit_flush(void);                               /* drop every recompiled block */
+void ee_jit_invalidate(uint32_t off, uint32_t len);    /* RAM [off, off + len) was written: drop the blocks built from it */
 
 /* ee_block.c: the block cache */
 struct Block;
