@@ -243,6 +243,7 @@ static void trx_put(uint32_t raw) {
 void gs_exec_hwreg(uint64_t v) {
     int i, n;
     if (T.mode != 1) return;
+    gs_bands_trx_write();
     n = psm_bytes(T.dpsm);
     for (i = 0; i < 8 && T.mode == 1; i++) {
         uint32_t b = (uint32_t)(v >> (i * 8)) & 0xFF;
@@ -328,6 +329,8 @@ void gs_trx_reg(int reg, uint64_t v) {
         T.mode = 0; T.cnt = 0; T.part = 0; T.partn = 0;
         T.total = (uint32_t)T.rrw * (uint32_t)T.rrh;
         if (!T.total) break;
+        if ((v & 3) == 0) gs_bands_trx_begin(0, T.dpsm, T.dbp, T.dbw, T.dsax, T.dsay, T.dsax + T.rrw - 1, T.dsay + T.rrh - 1);
+        else gs_bands_trx_begin((int)(v & 3), 0, 0, 0, 0, 0, 0, 0);
         switch (v & 3) {
         case 0: T.mode = 1; break;
         case 1: T.mode = 2; break;

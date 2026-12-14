@@ -88,3 +88,12 @@ void gs_trx_reset(void);
 
 /* the drawing side (gs_draw.c) */
 void gs_draw_reset(void);
+
+/* the band threads that draw in parallel (gs_draw.c, PCX_GS_THREADS); all are no-ops with one drawing thread.
+ * TRXDIR and each IMAGE word of a host-to-local transfer first wait for the drawing they overlap; gs_sync waits for
+ * all of it (after the queue is empty). */
+void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, int x1, int y1);
+void gs_bands_trx_write(void);
+void gs_bands_flush(void);                                 /* the dispatching thread: hand over what is written */
+long long gs_bands_sync(void);                           /* returns the QPC ticks it waited */
+void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial);

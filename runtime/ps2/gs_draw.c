@@ -26,12 +26,20 @@ static struct {
 static uint32_t g_clut[512];     /* raw CLUT entries (16-bit or 32-bit as loaded) */
 static uint32_t g_clut_gen = 1;  /* changes whenever g_clut does (the expanded copy below is rebuilt when it is out of date) */
 
+/* the band threads ("several drawing threads" below) */
+static int g_nb;                 /* how many; 0 = the dispatching thread draws everything itself */
+static int g_dirty = 1;         /* a register the set-up depends on changed since the last set-up block */
+static uint64_t g_min_done;     /* the least band thread's progress, as last seen (dispatching thread only) */
+static void bands_wait(uint64_t target);
+static void bands_mem_read(int psm, uint32_t bp, int bw, int x0, int y0, int x1, int y1);
+
 void gs_draw_reset(void) {
     memset(&S, 0, sizeof S);
     S.rgbaq = 0x3F80000000000000ull;     /* Q = 1.0 */
     S.prmodecont = 1;                    /* PRIM supplies the attributes (the state after console start-up) */
     memset(g_clut, 0, sizeof g_clut);
     g_clut_gen++;
+    g_dirty = 1;
 }
 
 /* ---- CLUT loading (TEX0 / TEX2 with CLD) ---- */
@@ -56,6 +64,13 @@ static void clut_load(uint64_t t0) {
     is8 = (psm == GS_PSMT8 || psm == GS_PSMT8H);
     n = is8 ? 256 : 16;
     is32 = (cpsm == 0 || cpsm == 1);
+    if (g_nb) {                 /* the entries below come from local memory: the drawing before this must be in it */
+        if (csm == 0) bands_mem_read(is32 ? GS_PSMCT32 : (cpsm == 0xA ? GS_PSMCT16S : GS_PSMCT16), cbp, 1, 0, 0, 15, 31);
+        else {
+            int cbw = (int)(S.texclut & 63), cou = (int)((S.texclut >> 6) & 63), cov = (int)((S.texclut >> 12) & 0x3FF);
+            bands_mem_read(GS_PSMCT16, cbp, cbw, cou * 16, cov, cou * 16 + n - 1, cov);
+        }
+    }
     for (i = 0; i < n; i++) {
         int dst = is8 ? i : ((csa & (is32 ? 15 : 31)) * 16 + i), x, y;
         uint32_t raw;
@@ -72,6 +87,7 @@ static void clut_load(uint64_t t0) {
         g_clut[dst & 511] = raw;
     }
     g_clut_gen++;
+    g_dirty = 1;
 }
 
 /* ---- textures ---- */
@@ -90,8 +106,13 @@ typedef struct {
 static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw);
 
 /* The CLUT with the stored entries already turned into RGBA (expand_px below), so a CLUT texel is one lookup.
- * It depends on the CLUT contents, its pixel format and TEXA; it is rebuilt when any of them changed. */
-static uint32_t g_clutx[512];
+ * It depends on the CLUT contents, its pixel format and TEXA; it is rebuilt when any of them changed. With band
+ * threads each rebuild goes into the next of several copies (commands still being drawn keep pointing at theirs);
+ * a copy is reused once the last command that used it is done. */
+#define CLX_N 64
+static uint32_t g_clx[CLX_N][512];
+static uint64_t g_clx_use[CLX_N];  /* the last command that reads each copy */
+static int g_clx_cur;
 static uint32_t g_clutx_gen;
 static uint64_t g_clutx_key;
 
@@ -133,10 +154,14 @@ static void tex_setup(Tex *t, int c) {
             uint64_t key = (uint64_t)(t->cpsm == 1 ? 1 : is32 ? 0 : 2) | ((uint64_t)t->ta0 << 2) | ((uint64_t)t->ta1 << 10) | ((uint64_t)t->aem << 18) | (1ull << 19);
             if (g_clutx_gen != g_clut_gen || g_clutx_key != key) {
                 int fam = is32 ? (t->cpsm == 1 ? GS_PSMCT24 : GS_PSMCT32) : GS_PSMCT16;
-                for (i = 0; i < 512; i++) g_clutx[i] = expand_px(t, fam, g_clut[i]);
+                if (g_nb) {
+                    g_clx_cur = (g_clx_cur + 1) & (CLX_N - 1);
+                    if (g_clx_use[g_clx_cur] > g_min_done) bands_wait(g_clx_use[g_clx_cur]);
+                }
+                for (i = 0; i < 512; i++) g_clx[g_clx_cur][i] = expand_px(t, fam, g_clut[i]);
                 g_clutx_gen = g_clut_gen; g_clutx_key = key;
             }
-            t->clutx = g_clutx;
+            t->clutx = g_clx[g_clx_cur];
         }
     }
 }
@@ -407,13 +432,25 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
 /* ---- primitives ---- */
 typedef struct { double r, g, b, a, f, z, s, t, q, u, v; } Attr;
 
-static void emit(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
+/* The rows one drawing thread draws (see "several drawing threads" below): all of them, or the rows whose strip
+ * belongs to thread w. Also the thread's own scratch space. */
+typedef struct { int all, w; double cs[2048], cu[2048]; } Band;
+static uint8_t g_rowown[2048];   /* the thread that draws each row (rows past 2047 are outside every scissor) */
+static inline int band_row(const Band *bd, int y) { return bd->all || g_rowown[y] == bd->w; }
+
+static void emit_px(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
     int r, g, b, a;
     double z = A->z;
     uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
     if (gouraud) { r = clamp255((int)A->r); g = clamp255((int)A->g); b = clamp255((int)A->b); a = clamp255((int)A->a); }
     else { r = flat->r; g = flat->g; b = flat->b; a = flat->a; }
     frag(d, x, y, zi, r, g, b, a, clamp255((int)A->f), A->s, A->t, A->q, A->u, A->v);
+}
+
+/* a point or a line pixel: only when its row is this thread's (a row outside 0-2047 is outside every scissor) */
+static void emit(const Band *bd, const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
+    if (!bd->all && ((unsigned)y > 2047u || g_rowown[y] != bd->w)) return;
+    emit_px(d, x, y, A, flat, gouraud);
 }
 
 #define ATTR_LERP(A, P0, P1, T0) do { \
@@ -424,13 +461,13 @@ static void emit(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, in
     (A).q = (P0)->q + ((P1)->q - (P0)->q) * (T0); (A).u = ((P0)->u + ((P1)->u - (P0)->u) * (T0)) / 16.0; \
     (A).v = ((P0)->v + ((P1)->v - (P0)->v) * (T0)) / 16.0; } while (0)
 
-static void draw_point(const Draw *d, const Vtx *v) {
+static void draw_point(const Band *bd, const Draw *d, const Vtx *v) {
     Attr A;
     ATTR_LERP(A, v, v, 0.0);
-    emit(d, v->x >> 4, v->y >> 4, &A, v, 0);
+    emit(bd, d, v->x >> 4, v->y >> 4, &A, v, 0);
 }
 
-static void draw_line(const Draw *d, const Vtx *a, const Vtx *b) {
+static void draw_line(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
     double x0 = a->x / 16.0, y0 = a->y / 16.0, x1 = b->x / 16.0, y1 = b->y / 16.0;
     double dx = x1 - x0, dy = y1 - y0;
     int major_x = fabs(dx) >= fabs(dy), first, last, p;
@@ -445,12 +482,12 @@ static void draw_line(const Draw *d, const Vtx *a, const Vtx *b) {
         if (t < 0.0) t = 0.0;
         if (t > 1.0) t = 1.0;
         ATTR_LERP(A, a, b, t);
-        if (major_x) emit(d, p, (int)floor(y0 + dy * t), &A, b, d->iip);
-        else emit(d, (int)floor(x0 + dx * t), p, &A, b, d->iip);
+        if (major_x) emit(bd, d, p, (int)floor(y0 + dy * t), &A, b, d->iip);
+        else emit(bd, d, (int)floor(x0 + dx * t), p, &A, b, d->iip);
     }
 }
 
-static void draw_tri(const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
+static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
     const Vtx *v0 = a, *v1 = b, *v2 = c, *tmp;
     int64_t area = (int64_t)(v1->x - v0->x) * (v2->y - v0->y) - (int64_t)(v1->y - v0->y) * (v2->x - v0->x);
     int minx, maxx, miny, maxy, px, py, tl[3];
@@ -494,6 +531,7 @@ static void draw_tri(const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
             int64_t w1 = (int64_t)(v0->x - v2->x) * (Py - v2->y) - (int64_t)(v0->y - v2->y) * (Px0 - v2->x);
             int64_t w2 = (int64_t)(v1->x - v0->x) * (Py - v0->y) - (int64_t)(v1->y - v0->y) * (Px0 - v0->x);
             int rx0 = minx, rx1 = maxx;
+            if (!band_row(bd, py)) continue;   /* each row is worked out on its own, so leaving one out changes no other */
             if (maxx - minx >= 16) {
                 /* The pixels of this row that pass the edge tests below form one run: w moves by -s per pixel and a
                  * pixel is inside when every w is at least its bias (0 on a top or left edge, 1 elsewhere). Work the
@@ -532,13 +570,13 @@ static void draw_tri(const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
                 if (need_tex) { A.s = I3(s); A.t = I3(t); A.q = I3(q); A.u = I3(u) / 16.0; A.v = I3(v) / 16.0; }
                 else A.s = A.t = A.q = A.u = A.v = 0.0;
 #undef I3
-                emit(d, px, py, &A, c, d->iip);
+                emit_px(d, px, py, &A, c, d->iip);
             }
         }
     }
 }
 
-static void draw_sprite(const Draw *d, const Vtx *a, const Vtx *b) {
+static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
     int xmin = a->x < b->x ? a->x : b->x, xmax = a->x < b->x ? b->x : a->x;
     int ymin = a->y < b->y ? a->y : b->y, ymax = a->y < b->y ? b->y : a->y;
     int x0 = (xmin - 8 + 15) >> 4, x1 = ((xmax - 8 + 15) >> 4) - 1;
@@ -551,14 +589,16 @@ static void draw_sprite(const Draw *d, const Vtx *a, const Vtx *b) {
      * fragment's fixed parts are built once; the texture coordinates only depend on the column (s, u) or on
      * the row (t, v), so they are computed once per column and per row (the same expressions as per pixel). */
     {
-        static double cs[2048], cu[2048];
+        double *cs = bd->cs, *cu = bd->cu;
         double z = b->z;
         uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
         int f = clamp255((int)(double)b->f);
         if (x1 - x0 >= 2048) return;    /* cannot happen: the scissor is 11 bits wide */
         if (!d->tme) {   /* the texture coordinates are not used */
-            for (py = y0; py <= y1; py++)
+            for (py = y0; py <= y1; py++) {
+                if (!band_row(bd, py)) continue;
                 for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0);
+            }
             return;
         }
         for (px = x0; px <= x1; px++) {
@@ -567,22 +607,487 @@ static void draw_sprite(const Draw *d, const Vtx *a, const Vtx *b) {
             cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
         }
         for (py = y0; py <= y1; py++) {
-            double ty = b->y != a->y ? ((double)(py * 16 + 8 - a->y)) / (double)(b->y - a->y) : 0.0;
+            double ty;
+            if (!band_row(bd, py)) continue;
+            ty = b->y != a->y ? ((double)(py * 16 + 8 - a->y)) / (double)(b->y - a->y) : 0.0;
             double st = a->t + (b->t - a->t) * ty, sv = (a->v + (b->v - a->v) * ty) / 16.0;
             for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, cs[px - x0], st, b->q, cu[px - x0], sv);
         }
     }
 }
 
+static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
+    switch (type) {
+    case 0: draw_point(bd, d, &q[0]); break;
+    case 1: case 2: draw_line(bd, d, &q[0], &q[1]); break;
+    case 3: case 4: case 5: draw_tri(bd, d, &q[0], &q[1], &q[2]); break;
+    case 6: draw_sprite(bd, d, &q[0], &q[1]); break;
+    }
+}
+
+/* ---- several drawing threads ----
+ * The thread that applies the register writes (gs_thread.c, or the main thread with PCX_GS_THREAD=0) sets up the
+ * drawing state once (draw_setup into a set-up block, shared read-only by every primitive drawn until a register it
+ * depends on changes) and hands each primitive to PCX_GS_THREADS band threads through a ring of commands. Every band thread goes through every command in order but draws only the rows it owns: the screen is
+ * cut into strips of 8 rows and strip s belongs to thread s mod N. Each pixel is therefore drawn by one thread, in
+ * the same order as before, and the result is the same as one thread drawing everything, as long as no thread reads
+ * or writes memory that another thread writes while they run. What the threads touch is tracked per 8 KB page of
+ * local memory (512 pages):
+ *  - The frame and depth buffers of a primitive are written (and read) only at its own pixels. A pixel and its memory
+ *    word are tied by the buffer's layout (base, width, pixel format); with the same layout the same word is always the
+ *    same pixel, so always the same thread. A page written with one layout and then with another (a buffer used as two
+ *    formats, the depth buffer over a frame buffer) waits until the earlier writes are done.
+ *  - A texel can be read by any thread, so a texture page must not have writes still running (the command waits for
+ *    them), and a later write to a page that a running command reads as a texture waits for it. The pages are those
+ *    of the texels the primitive's texture coordinates can reach (tex_range), on every mip level it can use.
+ *  - A primitive that reads its own frame or depth buffer as a texture, writes two layouts over one page, or whose
+ *    layout is not one-to-one over the pixels it can write (a buffer wider than FBW, wrapping round the 4 MB) is drawn
+ *    by the dispatching thread alone once every earlier command is done.
+ *  - The dispatching thread's own memory work waits for the commands it overlaps: CLUT loads (the pages they read),
+ *    host-to-local transfers (the pages they write, also between two IMAGE words when a command touching them was
+ *    queued in between), local-to-local copies (everything). Reads from outside (PCRTC, local-to-host, gs_sync) wait
+ *    for every command.
+ * PCX_GS_THREADS=1 draws in the dispatching thread as before. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+
+#define BAND_SH 3                   /* strips of 8 rows: a multiple of the 2 rows of a 64-byte column, so no cache line is shared */
+#define MAXB 16
+#define DL_SIZE 8192u               /* commands in the ring */
+#define SB_N 256u                   /* set-up blocks in their ring */
+/* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
+ * pages its texture can read (listed once per block, see state_new) */
+typedef struct { Draw d; int zr, nT, clx; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;
+typedef struct { int type, y0, y1; uint32_t st; Vtx v[3]; } Cmd;
+typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy; } BandT;
+static Cmd *g_dl;
+static StateBlk *g_sb;
+static uint64_t g_sb_use[SB_N];             /* the last command that uses each block */
+static uint32_t g_sb_cur;
+static uint32_t g_mkC[512], g_cstamp;       /* the current block's texture pages */
+static uint64_t g_cseq;                     /* the last command of the current block (its texture reads are not in g_lastR yet) */
+static int g_ctrx;                          /* the current block's texture overlaps the open host-to-local transfer */
+static volatile uint64_t g_dl_head;         /* commands handed to the band threads */
+static uint64_t g_dl_pend;                  /* commands written (the dispatching thread's own count, >= g_dl_head) */
+static BandT g_bt[MAXB];
+static Band g_band[MAXB], g_band_all = { 1, 0 };
+static int g_bands_ready;
+/* per page: the last command that reads it as a texture / writes it, and the layout of those writes */
+static uint64_t g_lastR[512], g_lastW[512];
+static const uint16_t *g_wloc[512];
+static uint32_t g_wkey[512];
+static uint32_t g_stamp, g_mkF[512], g_mkZ[512], g_mkT[512], g_mkX[512];
+static uint16_t g_lsF[512], g_lsZ[512], g_lsT[512];
+static uint32_t g_trx_stamp;
+static int g_trx_on;                        /* a host-to-local transfer is open; its pages are marked in g_mkX */
+static uint64_t g_trx_wait;                 /* its next IMAGE word waits for this command */
+static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains;   /* statistics (PCX_GS_STATS) */
+
+static uint64_t bands_min_done(void) {
+    uint64_t m = ~0ull;
+    int w;
+    for (w = 0; w < g_nb; w++) { uint64_t v = g_bt[w].done; if (v < m) m = v; }
+    return m;
+}
+
+static void bands_publish(void) {
+    int w;
+    g_dl_head = g_dl_pend;
+    _mm_mfence();                           /* the position is out before we look at the sleep flags (see band_main) */
+    for (w = 0; w < g_nb; w++) if (g_bt[w].asleep) SetEvent(g_bt[w].wake);
+}
+
+/* wait until every band thread has finished the first `target` commands */
+static void bands_wait(uint64_t target) {
+    unsigned spins = 0;
+    if (g_min_done >= target) return;
+    if (g_dl_head != g_dl_pend) bands_publish();
+    while ((g_min_done = bands_min_done()) < target) {
+        if (++spins < 4000) _mm_pause();
+        else if (spins < 20000) SwitchToThread();
+        else Sleep(0);
+    }
+}
+
+static int band_hits(int w, int y0, int y1) {
+    int s;
+    if (y1 - y0 + 1 >= (g_nb << BAND_SH)) return 1;
+    for (s = y0 >> BAND_SH; s <= y1 >> BAND_SH; s++) if (g_rowown[s << BAND_SH] == w) return 1;
+    return 0;
+}
+
+static DWORD WINAPI band_main(LPVOID arg) {
+    int w = (int)(intptr_t)arg;
+    BandT *me = &g_bt[w];
+    Band *bd = &g_band[w];
+    uint64_t i = 0;
+    for (;;) {
+        uint64_t h = g_dl_head;
+        LARGE_INTEGER b0, b1;
+        if (i == h) {                       /* nothing to do: spin a little, then sleep until the next publish */
+            int spins;
+            for (spins = 0; spins < 20000 && g_dl_head == i; spins++) _mm_pause();
+            if (g_dl_head == i) {
+                InterlockedExchange(&me->asleep, 1);    /* a full barrier: the publisher sees the flag or we see its position */
+                if (g_dl_head == i) WaitForSingleObject(me->wake, 2);
+                InterlockedExchange(&me->asleep, 0);
+            }
+            continue;
+        }
+        QueryPerformanceCounter(&b0);
+        while (i != h) {
+            const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
+            if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v);
+            me->done = ++i;
+        }
+        QueryPerformanceCounter(&b1);
+        me->busy += b1.QuadPart - b0.QuadPart;
+    }
+    return 0;
+}
+
+static void bands_start(void) {
+    const char *e = getenv("PCX_GS_THREADS");
+    SYSTEM_INFO si;
+    int n, w, y;
+    g_bands_ready = 1;
+    GetSystemInfo(&si);
+    n = (int)si.dwNumberOfProcessors - 1;
+    if (n > 8) n = 8;
+    if (e && *e) n = atoi(e);
+    if (n > MAXB) n = MAXB;
+    if (n < 2) return;
+    g_dl = (Cmd *)_aligned_malloc(sizeof(Cmd) * DL_SIZE, 64);
+    g_sb = (StateBlk *)_aligned_malloc(sizeof(StateBlk) * SB_N, 64);
+    if (!g_dl || !g_sb) return;
+    for (y = 0; y < 2048; y++) g_rowown[y] = (uint8_t)((y >> BAND_SH) % n);
+    for (w = 0; w < n; w++) {
+        g_band[w].all = 0; g_band[w].w = w;
+        g_bt[w].wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!g_bt[w].wake) return;
+    }
+    for (w = 0; w < n; w++)
+        if (!CreateThread(NULL, 0, band_main, (LPVOID)(intptr_t)w, 0, NULL)) return;   /* the ones started never get work */
+    g_nb = n;
+}
+
+static void stamp_next(void) {
+    if (++g_stamp == 0) {                   /* wrapped: no mark may look current */
+        memset(g_mkF, 0, sizeof g_mkF); memset(g_mkZ, 0, sizeof g_mkZ); memset(g_mkT, 0, sizeof g_mkT);
+        g_stamp = 1;
+    }
+}
+
+/* Adds the pages holding pixels x0..x1, y0..y1 (not negative) of a surface to a list (each page once). */
+static int rect_pages(const Surf *s, int x0, int y0, int x1, int y1, uint32_t *mk, uint32_t stamp, uint16_t *ls, int n) {
+    int r, c, r0, r1, c0, c1;
+    uint32_t base, two;
+    if (!s->loc || x1 < x0 || y1 < y0) return n;
+    r0 = y0 >> s->ph_sh; r1 = y1 >> s->ph_sh; c0 = x0 >> s->pw_sh; c1 = x1 >> s->pw_sh;
+    base = s->bp >> 5; two = (s->bp & 31) != 0;          /* a base inside a page puts each page over two */
+    if ((int64_t)(r1 - r0 + 1) * (c1 - c0 + 1) >= 512) {  /* that many covers (nearly) everything: take every page */
+        uint32_t p;
+        for (p = 0; p < 512; p++) if (mk[p] != stamp) { mk[p] = stamp; ls[n++] = (uint16_t)p; }
+        return n;
+    }
+    for (r = r0; r <= r1; r++)
+        for (c = c0; c <= c1; c++) {
+            uint32_t p = (base + (uint32_t)r * (uint32_t)s->ppr + (uint32_t)c) & 511, k;
+            for (k = 0; k <= two; k++, p = (p + 1) & 511)
+                if (mk[p] != stamp) { mk[p] = stamp; ls[n++] = (uint16_t)p; }
+        }
+    return n;
+}
+
+/* The layout of a frame or depth buffer is one-to-one over the pixels x <= x1, y <= y1 (no two of them share a
+ * memory word): a frame/depth format, x inside the buffer width, and no wrap round the end of memory. */
+static int layout_ok(const Surf *s, int psm, int x1, int y1) {
+    if (!s->loc) return 1;                  /* not a pixel format: nothing is read or written */
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMCT24: case GS_PSMCT16: case GS_PSMCT16S:
+    case GS_PSMZ32: case GS_PSMZ24: case GS_PSMZ16: case GS_PSMZ16S: break;
+    default: return 0;
+    }
+    if (s->bp & 31) return 0;
+    if (x1 >= (s->ppr << s->pw_sh)) return 0;
+    return (s->bp >> 5) + (uint32_t)(y1 >> s->ph_sh) * (uint32_t)s->ppr + (uint32_t)(x1 >> s->pw_sh) < 512;
+}
+static inline uint32_t layout_key(const Surf *s) { return (s->bp << 8) | (uint32_t)s->ppr; }
+
+/* The texels of one level that coordinates lo..hi (the level's own units) can read after the wrap mode (texel_px). */
+static void wrap_range(int mode, int size, int mn, int mx, int lo, int hi, int *a, int *b) {
+    switch (mode) {
+    case 0: if (lo >= 0 && hi < size) { *a = lo; *b = hi; } else { *a = 0; *b = size - 1; } break;   /* i & (size - 1) */
+    case 1: *a = lo < 0 ? 0 : (lo >= size ? size - 1 : lo); *b = hi < 0 ? 0 : (hi >= size ? size - 1 : hi); break;
+    case 2:
+        if (mn <= mx) { *a = lo < mn ? mn : (lo > mx ? mx : lo); *b = hi < mn ? mn : (hi > mx ? mx : hi); }
+        else { *a = 0; *b = mn; }               /* the result is mn or mx */
+        break;
+    default: *a = 0; *b = mn | mx; break;       /* (i & mn) | mx */
+    }
+}
+
+/* The range of a texture coordinate over a primitive, in level-0 texels, from its vertices: inside a primitive the
+ * coordinate is a convex combination of the vertices' values (UV, or S/Q and T/Q when every Q has the same sign:
+ * S/Q = sum (w_i Q_i / Q) (S_i / Q_i) with positive weights that add up to 1). A sprite's S and T go from one vertex
+ * to the other at the second vertex's Q. Returns 0 when there is no such bound (mixed or zero Q, huge or NaN values). */
+static int tex_range(const Draw *d, int type, const Vtx *q, int *ulo, int *uhi, int *vlo, int *vhi) {
+    int i, n = type == 0 ? 1 : (type <= 2 || type == 6) ? 2 : 3, pos = 0, neg = 0;
+    double u[3], v[3], umin, umax, vmin, vmax;
+    double su = (double)(1 << d->tx.tw), sv = (double)(1 << d->tx.th);
+    for (i = 0; i < n; i++) {
+        if (d->fst) { u[i] = q[i].u / 16.0; v[i] = q[i].v / 16.0; continue; }
+        {
+            double qq = type == 6 ? (double)q[1].q : (double)q[i].q;
+            if (qq == 0.0) qq = 1.0;            /* frag: a Q of 0 divides by 1 */
+            if (qq > 0.0) pos = 1; else if (qq < 0.0) neg = 1; else return 0;   /* NaN */
+            u[i] = (double)q[i].s / qq * su; v[i] = (double)q[i].t / qq * sv;
+        }
+    }
+    if (pos && neg) return 0;
+    if (!d->fst && type != 6 && type != 0)       /* an interpolated Q of 0 would divide by 1 instead */
+        for (i = 0; i < n; i++) if (q[i].q == 0.0f) return 0;
+    umin = umax = u[0]; vmin = vmax = v[0];
+    for (i = 1; i < n; i++) {
+        if (u[i] < umin) umin = u[i];
+        if (u[i] > umax) umax = u[i];
+        if (v[i] < vmin) vmin = v[i];
+        if (v[i] > vmax) vmax = v[i];
+    }
+    if (!(umin > -1e6 && umax < 1e6 && vmin > -1e6 && vmax < 1e6)) return 0;
+    /* floor, the bilinear neighbour (-0.5 and +1) and rounding in the interpolation: two texels either side */
+    *ulo = ifloor(umin) - 2; *uhi = ifloor(umax) + 2; *vlo = ifloor(vmin) - 2; *vhi = ifloor(vmax) + 2;
+    return 1;
+}
+
+/* The pages a primitive's texture reads: every level the filter settings can reach, each over the texels the
+ * primitive's coordinates can give (or the whole level when they give no bound), after the wrap modes. */
+static int tex_pages(const Draw *d, int type, const Vtx *q, uint32_t *mk, uint32_t stamp, uint16_t *ls) {
+    const Tex *t = &d->tx;
+    int l, n = 0, top = t->mmin >= 2 ? t->mxl : 0, ulo = 0, uhi = 0, vlo = 0, vhi = 0;
+    int known = tex_range(d, type, q, &ulo, &uhi, &vlo, &vhi);
+    for (l = 0; l <= top; l++) {
+        int a0, a1, b0, b1;
+        if (known) {
+            wrap_range(t->wms, t->w[l], t->minu, t->maxu, (ulo >> l) - 1, (uhi >> l) + 1, &a0, &a1);
+            wrap_range(t->wmt, t->h[l], t->minv, t->maxv, (vlo >> l) - 1, (vhi >> l) + 1, &b0, &b1);
+        } else {
+            wrap_range(t->wms, t->w[l], t->minu, t->maxu, -1, t->w[l], &a0, &a1);
+            wrap_range(t->wmt, t->h[l], t->minv, t->maxv, -1, t->h[l], &b0, &b1);
+        }
+        n = rect_pages(&t->ms[l], a0, b0, a1, b1, mk, stamp, ls, n);
+    }
+    return n;
+}
+
+/* the pixels a primitive can draw, inside the scissor; 0 when there are none */
+static int prim_box(const Draw *d, int type, const Vtx *q, int *bx0, int *by0, int *bx1, int *by1) {
+    int x0, y0, x1, y1, i, n = type == 0 ? 1 : (type <= 2 || type == 6) ? 2 : 3;
+    int mnx = q[0].x, mxx = q[0].x, mny = q[0].y, mxy = q[0].y;
+    for (i = 1; i < n; i++) {
+        if (q[i].x < mnx) mnx = q[i].x;
+        if (q[i].x > mxx) mxx = q[i].x;
+        if (q[i].y < mny) mny = q[i].y;
+        if (q[i].y > mxy) mxy = q[i].y;
+    }
+    switch (type) {
+    case 0: x0 = x1 = mnx >> 4; y0 = y1 = mny >> 4; break;
+    case 1: case 2: x0 = (mnx >> 4) - 1; x1 = (mxx >> 4) + 1; y0 = (mny >> 4) - 1; y1 = (mxy >> 4) + 1; break;   /* draw_line stays inside */
+    case 6: x0 = (mnx - 8 + 15) >> 4; x1 = ((mxx - 8 + 15) >> 4) - 1; y0 = (mny - 8 + 15) >> 4; y1 = ((mxy - 8 + 15) >> 4) - 1; break;
+    default: x0 = mnx >> 4; x1 = (mxx + 15) >> 4; y0 = mny >> 4; y1 = (mxy + 15) >> 4; break;
+    }
+    if (x0 < d->sx0) x0 = d->sx0;
+    if (x1 > d->sx1) x1 = d->sx1;
+    if (y0 < d->sy0) y0 = d->sy0;
+    if (y1 > d->sy1) y1 = d->sy1;
+    *bx0 = x0; *by0 = y0; *bx1 = x1; *by1 = y1;
+    return x0 <= x1 && y0 <= y1;
+}
+
+/* a page's last pending texture read: the per-page table, or the current block if it reads the page */
+static inline uint64_t last_read(int p) {
+    uint64_t r = g_lastR[p];
+    return (g_mkC[p] == g_cstamp && g_cseq > r) ? g_cseq : r;
+}
+
+/* A new set-up block for the registers as they are now; the old block's texture reads go into the per-page table. */
+static void state_new(void) {
+    StateBlk *b = &g_sb[g_sb_cur];
+    int i;
+    if (g_cseq) for (i = 0; i < b->nT; i++) if (g_lastR[b->lsT[i]] < g_cseq) g_lastR[b->lsT[i]] = g_cseq;   /* the old block's reads */
+    g_cseq = 0;
+    g_sb_cur = (g_sb_cur + 1) & (SB_N - 1);
+    if (g_sb_use[g_sb_cur] > g_min_done) bands_wait(g_sb_use[g_sb_cur]);
+    b = &g_sb[g_sb_cur];
+    draw_setup(&b->d);
+    b->zr = b->d.zte || !b->d.zmsk;         /* the depth buffer is read or written */
+    b->kF = layout_key(&b->d.fs); b->kZ = layout_key(&b->d.zs);
+    b->clx = g_clx_cur;
+    if (++g_cstamp == 0) { memset(g_mkC, 0, sizeof g_mkC); g_cstamp = 1; }
+    b->nT = 0;                              /* the pages its primitives read are added as they come (bands_dispatch) */
+    g_ctrx = 0;
+    g_dirty = 0;
+}
+
+static void bands_dispatch(int type) {
+    StateBlk *b;
+    const Draw *d;
+    Cmd *c;
+    int x0, y0, x1, y1, nF, nZ = 0, nT = 0, serial, i;
+    uint64_t seq, wait = 0;
+    if (g_dirty) state_new();
+    b = &g_sb[g_sb_cur];
+    d = &b->d;
+    if (!prim_box(d, type, S.q, &x0, &y0, &x1, &y1)) return;   /* nothing inside the scissor */
+    if (g_dl_pend - g_min_done >= DL_SIZE) bands_wait(g_dl_pend - DL_SIZE + 1);   /* the ring is full */
+    seq = g_dl_pend + 1;
+    stamp_next();
+    nF = rect_pages(&d->fs, x0, y0, x1, y1, g_mkF, g_stamp, g_lsF, 0);
+    if (b->zr) nZ = rect_pages(&d->zs, x0, y0, x1, y1, g_mkZ, g_stamp, g_lsZ, 0);
+    if (d->tme) {   /* its texture pages: those the block has not read yet join its list and wait for writes still running */
+        nT = tex_pages(d, type, S.q, g_mkT, g_stamp, g_lsT);
+        for (i = 0; i < nT; i++) {
+            int p = g_lsT[i];
+            if (g_mkC[p] == g_cstamp) continue;
+            g_mkC[p] = g_cstamp; b->lsT[b->nT++] = (uint16_t)p;
+            if (g_lastW[p] > wait) wait = g_lastW[p];
+            if (g_trx_on && g_mkX[p] == g_trx_stamp) g_ctrx = 1;
+        }
+    }
+    serial = !layout_ok(&d->fs, d->fpsm, x1, y1) || (b->zr && !layout_ok(&d->zs, d->zpsm, x1, y1));
+    if (b->nT) {                            /* writes into a texture the block reads (its own or an earlier primitive's) */
+        for (i = 0; i < nF && !serial; i++) if (g_mkC[g_lsF[i]] == g_cstamp) serial = 1;
+        for (i = 0; i < nZ && !serial; i++) if (g_mkC[g_lsZ[i]] == g_cstamp) serial = 1;
+    }
+    if (b->zr && (d->zs.loc != d->fs.loc || b->kZ != b->kF))   /* two layouts over one page */
+        for (i = 0; i < nZ && !serial; i++) if (g_mkF[g_lsZ[i]] == g_stamp) serial = 1;
+    if (serial) {                           /* drawn here, alone, after everything before it */
+        bands_wait(g_dl_pend);
+        run_prim(&g_band_all, d, type, S.q);
+        g_st_serial++;
+        return;
+    }
+    /* (a page in the current block's texture is not among these pages, or the primitive would be drawn alone) */
+    for (i = 0; i < nF; i++) {
+        int p = g_lsF[i];
+        if (g_lastR[p] > wait) wait = g_lastR[p];
+        if ((g_wloc[p] != d->fs.loc || g_wkey[p] != b->kF) && g_lastW[p] > wait) wait = g_lastW[p];
+    }
+    for (i = 0; i < nZ; i++) {
+        int p = g_lsZ[i];
+        if (g_lastR[p] > wait) wait = g_lastR[p];
+        if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
+    }
+    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+    for (i = 0; i < nF; i++) { int p = g_lsF[i]; g_lastW[p] = seq; g_wloc[p] = d->fs.loc; g_wkey[p] = b->kF; }
+    for (i = 0; i < nZ; i++) { int p = g_lsZ[i]; g_lastW[p] = seq; g_wloc[p] = d->zs.loc; g_wkey[p] = b->kZ; }
+    if (nT) g_cseq = seq;
+    g_sb_use[g_sb_cur] = seq;
+    if (d->tme && d->tx.indexed) g_clx_use[b->clx] = seq;
+    if (g_trx_on) {                         /* an open host-to-local transfer: its next word waits for this command */
+        int hit = g_ctrx;
+        for (i = 0; i < nF && !hit; i++) hit = g_mkX[g_lsF[i]] == g_trx_stamp;
+        for (i = 0; i < nZ && !hit; i++) hit = g_mkX[g_lsZ[i]] == g_trx_stamp;
+        if (hit) g_trx_wait = seq;
+    }
+    c = &g_dl[g_dl_pend & (DL_SIZE - 1)];
+    c->type = type; c->y0 = y0; c->y1 = y1; c->st = g_sb_cur;
+    memcpy(c->v, S.q, sizeof c->v);
+    g_dl_pend = seq;
+    g_st_cmds++;
+    if (g_dl_pend - g_dl_head >= 16) bands_publish();   /* handed over in groups; gs_bands_flush hands over the rest */
+}
+
 static void do_draw(int type) {
     static Draw d;
+    if (!g_bands_ready) bands_start();
+    if (g_nb) { bands_dispatch(type); return; }
     draw_setup(&d);
-    switch (type) {
-    case 0: draw_point(&d, &S.q[0]); break;
-    case 1: case 2: draw_line(&d, &S.q[0], &S.q[1]); break;
-    case 3: case 4: case 5: draw_tri(&d, &S.q[0], &S.q[1], &S.q[2]); break;
-    case 6: draw_sprite(&d, &S.q[0], &S.q[1]); break;
+    run_prim(&g_band_all, &d, type, S.q);
+}
+
+/* The dispatching thread is about to read local memory (a CLUT load): wait for the commands that write it. */
+static void bands_mem_read(int psm, uint32_t bp, int bw, int x0, int y0, int x1, int y1) {
+    Surf s;
+    int i, n;
+    uint64_t wait = 0;
+    if (!g_nb) return;
+    gs_surf(&s, psm, bp, bw);
+    stamp_next();
+    n = rect_pages(&s, x0, y0, x1, y1, g_mkT, g_stamp, g_lsT, 0);
+    for (i = 0; i < n; i++) if (g_lastW[g_lsT[i]] > wait) wait = g_lastW[g_lsT[i]];
+    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+}
+
+/* TRXDIR (gs_mem.c): host-to-local waits for the commands that read or write the pages it will write, and keeps them
+ * marked while it is open; local-to-local waits for everything (it reads and writes in one go). */
+void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, int x1, int y1) {
+    Surf s;
+    int i, n;
+    uint64_t wait = 0;
+    g_trx_on = 0; g_trx_wait = 0; g_ctrx = 0;
+    if (!g_nb) return;
+    if (dir == 2) { if (g_dl_pend > g_min_done) { bands_wait(g_dl_pend); g_st_drains++; } return; }
+    if (dir != 0) return;
+    gs_surf(&s, psm, bp, bw);
+    if (++g_trx_stamp == 0) { memset(g_mkX, 0, sizeof g_mkX); g_trx_stamp = 1; }
+    stamp_next();
+    n = rect_pages(&s, x0, y0, x1, y1, g_mkT, g_stamp, g_lsT, 0);
+    for (i = 0; i < n; i++) {
+        int p = g_lsT[i];
+        uint64_t r = last_read(p);
+        g_mkX[p] = g_trx_stamp;
+        if (g_lastW[p] > wait) wait = g_lastW[p];
+        if (r > wait) wait = r;
     }
+    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+    if (!g_dirty) {                         /* the current block's texture against the new transfer */
+        const StateBlk *b = &g_sb[g_sb_cur];
+        for (i = 0; i < b->nT; i++) if (g_mkX[b->lsT[i]] == g_trx_stamp) g_ctrx = 1;
+    }
+    g_trx_on = 1;
+}
+
+/* an IMAGE word of a host-to-local transfer is about to be written */
+void gs_bands_trx_write(void) {
+    if (g_trx_wait) { if (g_trx_wait > g_min_done) { bands_wait(g_trx_wait); g_st_waits++; } g_trx_wait = 0; }
+}
+
+/* the dispatching thread: hand over the commands written so far (before it says it has applied the queue) */
+void gs_bands_flush(void) {
+    if (g_nb && g_dl_head != g_dl_pend) bands_publish();
+}
+
+/* any thread, after the dispatching thread has applied everything queued: wait until the band threads are done */
+long long gs_bands_sync(void) {
+    uint64_t target;
+    unsigned spins = 0;
+    LARGE_INTEGER w0, w1;
+    if (!g_nb) return 0;
+    target = g_dl_head;
+    if (bands_min_done() >= target) return 0;
+    QueryPerformanceCounter(&w0);
+    while (bands_min_done() < target) {
+        if (++spins < 4000) _mm_pause();
+        else if (spins < 20000) SwitchToThread();
+        else Sleep(0);
+    }
+    QueryPerformanceCounter(&w1);
+    return w1.QuadPart - w0.QuadPart;
+}
+
+/* statistics since the last call: band threads' busy time (summed), commands, waits, primitives drawn alone */
+void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial) {
+    LARGE_INTEGER f;
+    LONGLONG b = 0;
+    int w;
+    QueryPerformanceFrequency(&f);
+    for (w = 0; w < g_nb; w++) { b += g_bt[w].busy; g_bt[w].busy = 0; }
+    *threads = g_nb ? g_nb : 1;
+    *busy_ms = (double)b * 1000.0 / (double)f.QuadPart;
+    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *serial = g_st_serial;
+    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = 0;
 }
 
 static inline float bits_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
@@ -618,6 +1123,11 @@ static void kick(uint64_t v, int hasf, int doit) {
  * the write for the drawing thread, which calls this in order. */
 void gs_exec_reg(int reg, uint64_t v) {
     int c;
+    switch (reg) {   /* everything but vertex data, TEXFLUSH, transfers and SIGNAL/FINISH/LABEL can change draw_setup */
+    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x0A: case 0x0C: case 0x0D: case 0x3F:
+    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x60: case 0x61: case 0x62: break;
+    default: g_dirty = 1; break;
+    }
     switch (reg) {
     case 0x00: S.prim = v & 0x7FF; S.nq = 0; break;
     case 0x01: S.rgbaq = v; break;

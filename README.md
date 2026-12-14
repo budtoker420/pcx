@@ -277,6 +277,11 @@ Games run without one. Profiles are not kept in git: write your own in
 - PlayStation 2 Emotion Engine: `PCX_EE_INTERP=1` runs the EE on the
   interpreter instead of the recompiler, `PCX_EE_CHECK=1` compares every
   recompiled block with the interpreter and logs the first differences.
+- PlayStation 2 GS drawing: `PCX_GS_THREADS=N` sets how many threads draw
+  (default: one fewer than the processor count, at most 8; `1` draws on the
+  single GS thread as before). The picture is the same for every N.
+  `PCX_GS_STATS=1` logs their busy time, waits and primitives drawn alone with
+  each status line. `PCX_GS_THREAD=0` runs the GS on the main thread.
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
   word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
   with `PSX_CD_RAW=1`, `PSX_SPU_RAW=1` (writes the mixed audio output,

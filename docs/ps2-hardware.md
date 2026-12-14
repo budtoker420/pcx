@@ -351,6 +351,7 @@ takes `bp` in 64-word blocks (a frame buffer pointer FBP counts 32 blocks).
 | SCANMSK | partial | MSK 2 skips even lines, MSK 3 odd lines |
 | SIGNAL, FINISH, LABEL | forwarded | `gs_priv_event` |
 | Reading the Z buffer as a texture or copying between formats | partial | raw stored bits are copied; no conversion |
+| Drawing threads (`PCX_GS_THREADS`) | implemented | host-side only, the picture is byte-identical for any thread count; see "GS drawing threads" under Performance |
 
 ## VU0 and VU1 (R4: runtime/ps2/vu.c, vu0_macro.c)
 

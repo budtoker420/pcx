@@ -12,6 +12,10 @@
  *
  * PCX_GS_THREAD=0 turns the thread off: every write is then applied at once, as before.
  *
+ * The drawing itself can go further, to several band threads (gs_draw.c, PCX_GS_THREADS): this thread then only sets
+ * up each primitive and hands it over. gs_sync also waits for the band threads, and this thread hands over what it
+ * has set up (gs_bands_flush) before it says how far it has got.
+ *
  * The queue holds one producer (the main thread) and one consumer (the worker). The producer publishes its write
  * position every 16 entries and at every sync; the worker publishes how far it has got every 256 entries and when
  * it runs dry. x64 keeps stores in order, and /volatile:ms (the MSVC default) gives volatile accesses acquire and
@@ -42,6 +46,7 @@ static DWORD WINAPI worker(LPVOID arg) {
         uint64_t h = g_head;
         if (t == h) {                             /* nothing to do: say how far we are, then wait for more */
             int spins;
+            gs_bands_flush();                     /* the drawing it queued goes to the band threads first (gs_draw.c) */
             g_tail = t;
             for (spins = 0; spins < 20000 && g_head == t; spins++) _mm_pause();
             if (g_head == t) {
@@ -57,7 +62,7 @@ static DWORD WINAPI worker(LPVOID arg) {
             const Ent *e = &g_q[t & (QSIZE - 1)];
             gs_exec_reg((int)e->reg, e->v);
             t++;
-            if (!(t & 255)) g_tail = t;
+            if (!(t & 255)) { gs_bands_flush(); g_tail = t; }
         }
         QueryPerformanceCounter(&b1);
         g_busy_q += b1.QuadPart - b0.QuadPart;
@@ -102,6 +107,13 @@ void gs_thread_times(double *busy_ms, double *wait_ms) {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     *busy_ms = (double)g_busy_q * 1000.0 / (double)f.QuadPart; g_busy_q = 0;
     *wait_ms = (double)g_wait_q * 1000.0 / (double)f.QuadPart; g_wait_q = 0;
+    {   /* PCX_GS_STATS=1: the band threads' figures in the log, with each status line */
+        static int stats = -1;
+        int n; double bb; long long cmds, waits, serial;
+        if (stats < 0) { const char *e = getenv("PCX_GS_STATS"); stats = e && *e == '1'; }
+        gs_bands_stats(&n, &bb, &cmds, &waits, &serial);
+        if (stats) LOG("gs: %d drawing threads, busy %.1f ms in all, %lld commands, %lld waits, %lld drawn alone (since the last line)", n, bb, cmds, waits, serial);
+    }
 }
 
 static void push(int reg, uint64_t v) {
@@ -126,7 +138,9 @@ void gs_write_reg(int reg, uint64_t v) {
 void gs_write_hwreg(uint64_t v) { gs_write_reg(0x54, v); }
 
 void gs_sync(void) {
-    if (g_mode != 1) return;
-    if (g_head != g_pend) publish();
-    wait_for(g_pend);
+    if (g_mode == 1) {
+        if (g_head != g_pend) publish();
+        wait_for(g_pend);
+    } else gs_bands_flush();                     /* here the main thread is the dispatching thread */
+    g_wait_q += gs_bands_sync();                  /* and the band threads' drawing (gs_draw.c) */
 }
