@@ -12,7 +12,8 @@
 void vu0_cop2(uint32_t op) {
     Vu *u = &g_vu[0];
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, ibit = op & 1;
-    if (rs >= 16) {   /* an operation: waits for a running micro program like every COP2 access */
+    vu0_sync();   /* VU0 has run alongside the EE up to this instruction */
+    if (rs >= 16) {   /* an operation (and VCALLMS) waits for a running micro program (assumed) */
         int f = op & 63, sh = (op >> 6) & 31;
         vu0_wait();
         if (f == 0x38) { vu_start(0, (int)(((op >> 6) & 0x7FFF) << 3)); return; }   /* VCALLMS */
@@ -21,7 +22,11 @@ void vu0_cop2(uint32_t op) {
         else vu_macro_lower(op);
         return;
     }
-    if (!ibit) vu0_wait();   /* the I bit skips the interlock */
+    /* The I bit asks for the interlock: QMFC2.I and CFC2.I wait for the running VU0 program to end, QMTC2.I and
+     * CTC2.I until it has run a pair with the M bit (or ended; ps2tek's M bit). Without it the transfer happens at
+     * once, as a VPU-STAT poll needs. The ps2autotests transfer program encodes "cfc2.i" with bit 0 set and reads
+     * TPC after the program's end behind it. */
+    if (ibit) { if (rs == 5 || rs == 6) vu0_wait_m(); else vu0_wait(); }
     switch (rs) {
     case 1: if (rt) memcpy(&g_ee.r[rt], u->vf[rd], 16); break;                      /* QMFC2 */
     case 2: if (rt) R(rt) = (uint64_t)(int64_t)(int32_t)vu0_cfc(rd); break;          /* CFC2 */
@@ -34,7 +39,7 @@ void vu0_cop2(uint32_t op) {
 void vu0_lqc2(uint32_t op) {
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
     Reg128 v;
-    vu0_wait();
+    vu0_sync(); vu0_wait();   /* LQC2 and SQC2 wait for a running program (assumed) */
     ee_rd128((uint32_t)(R(rs) + (uint32_t)(int32_t)(int16_t)op) & ~15u, &v);
     if (rt) memcpy(g_vu[0].vf[rt], &v, 16);
 }
@@ -42,7 +47,7 @@ void vu0_lqc2(uint32_t op) {
 void vu0_sqc2(uint32_t op) {
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31;
     Reg128 v;
-    vu0_wait();
+    vu0_sync(); vu0_wait();
     memcpy(&v, g_vu[0].vf[rt], 16);
     ee_wr128((uint32_t)(R(rs) + (uint32_t)(int32_t)(int16_t)op) & ~15u, &v);
 }

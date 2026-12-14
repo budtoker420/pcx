@@ -59,8 +59,8 @@ uint8_t *vu_micro_mem(int unit);
 uint8_t *vu_data_mem(int unit);
 uint8_t *vu_ee_ptr(uint32_t off, uint32_t len);   /* EE access at 0x11000000 + off, or NULL */
 void vu_start(int unit, int addr);          /* start micro code at addr (bytes); addr < 0 continues at TPC (MSCNT) */
-int vu_running(int unit);                   /* 1 while the unit executes micro code (VPU_STAT E bit) */
-void vu_run(int ee_cycles);                 /* advance running micro programs */
+int vu_running(int unit);                   /* 1 while the unit executes micro code (VPU_STAT E bit); VU0 is run up to the EE's cycle first */
+void vu_run(int ee_cycles);                 /* the end of a sub-step of ee_cycles: VU0 gets what it has not had, VU1 runs */
 
 /* ---- VIF0 and VIF1: vif.c
  * Registers at a = 0x3800-0x3BFF (VIF0) and 0x3C00-0x3FFF (VIF1); the FIFOs

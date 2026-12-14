@@ -295,8 +295,8 @@ static void call_sync(Gen *g, int fn, uint32_t op) {
 }
 
 #define VF(n) glob(g_vu[0].vf[n])
-/* COP2 transfers and operations wait for a running VU0 micro program first (vu0_wait): while VU0 runs, the cold path
- * calls the interpreter's routine (fn) with the state brought up to date; c->back is set by the caller */
+/* COP2 transfers and operations while a VU0 micro program runs: the cold path calls the interpreter's routine (fn)
+ * with the state brought up to date (it runs VU0 up to this cycle, then waits if it must); c->back is set by the caller */
 static Cold *vu0_idle(Gen *g, int fn, uint32_t op) {
     alu_mi(&g->e, 0, X_CMP, glob(&g_vu[0].running), 0);
     Cold *c = cold(g, CK_CALL, jcc(&g->e, CC_NE));
@@ -479,6 +479,22 @@ static void taken_dynamic(Gen *g, uint32_t b, const Ins *s) {
     end_dynamic(g);
 }
 
+/* a branch through the interpreter; it leaves npc and branch_next as a taken or not taken branch does */
+static void branch_interp(Gen *g, uint32_t op, uint32_t b, const Ins *s) {
+    Em *e = &g->e;
+    sync_state(e, &g->ctx, b, g->k);
+    g->k = 0;
+    movi32(e, RCX, op);
+    call(e, (const void *)jx_branch);
+    test_r(e, 0, RAX);
+    uint8_t *lnt = jcc(e, CC_E);
+    ld32(e, R14, OFF(npc));
+    st32i(e, OFF(branch_next), 0);
+    taken_dynamic(g, b, s);
+    patch(lnt, e->p);
+    end_static(g, b + 8);
+}
+
 static void gen_branch(Gen *g, const Ins *bi, const Ins *s) {
     Em *e = &g->e;
     uint32_t op = bi->op, b = bi->pc, o = op >> 26;
@@ -511,7 +527,15 @@ static void gen_branch(Gen *g, const Ins *bi, const Ins *s) {
                          * starts with one pending: ee_cpu.c's fcc_wait is 0 here); BC2x: VU0 running */
         if (rs != 8 || rt > 3) goto generic;
         if (o == 17) { mem(e, 0, 0xF7, 0, RBX, -1, OFF(fcr31)); e4(e, 0x00800000u); }   /* test dword [fcr31], imm32 */
-        else alu_mi(e, 0, X_CMP, glob(&g_vu[0].running), 0);
+        else {   /* while VU0 runs, the interpreter decides (it runs VU0 up to this cycle first); idle, it stays idle */
+            alu_mi(e, 0, X_CMP, glob(&g_vu[0].running), 0);
+            uint8_t *idle = jcc(e, CC_E);
+            int k0 = g->k;
+            branch_interp(g, op, b, s);
+            patch(idle, e->p);
+            g->k = k0;
+            alu_mi(e, 0, X_CMP, glob(&g_vu[0].running), 0);
+        }
         cc = (rt & 1) ? CC_E : CC_NE;
         likely = rt >= 2;
         break;
@@ -523,20 +547,9 @@ static void gen_branch(Gen *g, const Ins *bi, const Ins *s) {
             break;
         }
         /* fall through: BLTZAL and the like */
-    default: generic: {   /* through the interpreter; it leaves npc and branch_next as a taken or not taken branch does */
-        sync_state(e, &g->ctx, b, g->k);
-        g->k = 0;
-        movi32(e, RCX, op);
-        call(e, (const void *)jx_branch);
-        test_r(e, 0, RAX);
-        uint8_t *lnt = jcc(e, CC_E);
-        ld32(e, R14, OFF(npc));
-        st32i(e, OFF(branch_next), 0);
-        taken_dynamic(g, b, s);
-        patch(lnt, e->p);
-        end_static(g, b + 8);
+    default: generic:
+        branch_interp(g, op, b, s);
         return;
-    }
     }
     if (cc == -2) {   /* BEQ r, r is always taken, BNE r, r never */
         if (o == 4 || o == 20) taken_static(g, b, t, s);
@@ -705,7 +718,8 @@ static int gen_mmi(Gen *g, uint32_t op) {
     return 1;
 }
 
-/* COP2 (VU0 macro mode): transfers and operations wait until VU0 is idle (vu0_idle), then QMFC2/QMTC2 are copies and
+/* COP2 (VU0 macro mode): transfers and operations go to the interpreter while VU0 runs (vu0_idle: it runs VU0 up to
+ * the EE's cycle and does the interlock), otherwise QMFC2/QMTC2 are copies and
  * the rest calls vu.c directly (none of it looks at the EE state); VCALLMS(R), and CTC2 to FBRST or CMSAR1 (they
  * start or stop micro programs) go through the interpreter */
 static void gen_cop2(Gen *g, uint32_t op) {
@@ -719,7 +733,7 @@ static void gen_cop2(Gen *g, uint32_t op) {
         if (f < 0x30 || (f >= 0x3C && sh < 12)) call(e, (const void *)vu_macro_upper);
         else call(e, g_check ? (const void *)jx_vu_lower : (const void *)vu_macro_lower);
     } else if (rs == 1 || rs == 2 || rs == 5 || (rs == 6 && rd != 28 && rd != 31)) {
-        if (!(op & 1)) c = vu0_idle(g, TF_COP2, op);   /* the I bit skips the interlock */
+        c = vu0_idle(g, TF_COP2, op);   /* with or without the I bit: a running VU0 is first brought up to now */
         switch (rs) {
         case 1: if (rt) { mem(e, 0, 0x0F10, 0, RBX, -1, VF(rd)); mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rt)); } break;   /* QMFC2 */
         case 5: if (rd) { mem(e, 0, 0x0F10, 0, RBX, -1, GPR(rt)); mem(e, 0, 0x0F11, 0, RBX, -1, VF(rd)); } break;   /* QMTC2 */

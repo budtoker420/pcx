@@ -24,6 +24,8 @@ extern Vu g_vu[2];
 
 /* macro mode (VU0 from the EE) */
 void vu0_wait(void);                          /* let a running VU0 program finish (the COP2 interlock) */
+void vu0_wait_m(void);                        /* QMTC2.I/CTC2.I: run VU0 until a pair with the M bit or the end */
+void vu0_sync(void);                          /* run VU0 up to the EE's current cycle (before the EE looks at it) */
 void vu_macro_upper(uint32_t op);             /* a COP2 CO upper operation, executed at once */
 void vu_macro_lower(uint32_t op);             /* a COP2 CO lower operation */
 uint32_t vu0_cfc(int n);                      /* CFC2 / CTC2 register numbers 0-31 */

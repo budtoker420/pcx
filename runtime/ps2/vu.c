@@ -19,6 +19,11 @@ uint32_t ee_f_rsqrt(uint32_t a, uint32_t b);
 static uint8_t g_micro0[VU0_MEM_SIZE], g_data0[VU0_MEM_SIZE];
 static uint8_t g_micro1[VU1_MEM_SIZE], g_data1[VU1_MEM_SIZE];
 Vu g_vu[2];
+/* VU0 alongside the EE (vu0_sync, below) */
+static uint64_t g_v0_mark;   /* g_ee.cycles VU0 has been brought up to */
+static int64_t g_v0_given;   /* EE cycles of the current sub-step VU0 has had */
+static int g_v0_fresh = 1;   /* after a reset or a state load: the next sync only sets the mark */
+static int g_v0_busy;        /* VU0 is running here (no sync from inside it) */
 
 #define FMAX 0x7FFFFFFFu
 #define ONE 0x3F800000u
@@ -802,6 +807,7 @@ void vu_reset(void) {
     memset(g_micro1, 0, sizeof g_micro1); memset(g_data1, 0, sizeof g_data1);
     memset(g_vu, 0, sizeof g_vu);
     for (int i = 0; i < 2; i++) { g_vu[i].unit = i; g_vu[i].vf[0][3] = ONE; }
+    g_v0_fresh = 1; g_v0_given = 0;
 }
 uint8_t *vu_micro_mem(int unit) { vu_jit_dirty(unit); return unit ? g_micro1 : g_micro0; }   /* the caller writes it */
 uint8_t *vu_data_mem(int unit) { return unit ? g_data1 : g_data0; }
@@ -810,8 +816,8 @@ const uint32_t *vu_micro_words(int unit) { return (const uint32_t *)(unit ? g_mi
 uint8_t *vu_ee_ptr(uint32_t off, uint32_t len) {
     uint8_t *base; uint32_t size, o = off & 0x3FFF;
     switch ((off >> 14) & 3) {
-    case 0: base = g_micro0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; vu_jit_dirty(0); break;   /* VU0's memories repeat every 4 KB */
-    case 1: base = g_data0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; break;
+    case 0: vu0_sync(); base = g_micro0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; vu_jit_dirty(0); break;   /* VU0's memories repeat every 4 KB */
+    case 1: vu0_sync(); base = g_data0; size = VU0_MEM_SIZE; o &= VU0_MEM_SIZE - 1; break;   /* (VU0 runs up to now first) */
     case 2: base = g_micro1; size = VU1_MEM_SIZE; vu_jit_dirty(1); break;   /* (a read marks the code as changed too) */
     default: base = g_data1; size = VU1_MEM_SIZE; break;
     }
@@ -820,36 +826,87 @@ uint8_t *vu_ee_ptr(uint32_t off, uint32_t len) {
 
 void vu_start(int unit, int addr) {
     Vu *u = &g_vu[unit & 1];
+    if (!(unit & 1)) vu0_sync();   /* the program gets no credit for EE time before it started */
     drain(u);
     if (addr >= 0) u->pc = ((uint32_t)addr >> 3) & (unit ? 0x7FF : 0x1FF);
     u->running = 1; u->e_slots = 0; u->br_pending = 0; u->dbit = u->tbit = 0; u->bud = 0;
 }
-int vu_running(int unit) { return g_vu[unit & 1].running; }
+/* VU0 runs alongside the EE, at the EE clock (ps2tek: both at 294.912 MHz), one VU cycle per EE cycle. On the
+ * console a program started by VCALLMS runs while the EE goes on, and the EE may read its results with a transfer
+ * that does not interlock (no I bit), or poll it with BC2x or VPU-STAT. Here the EE runs a sub-step of the frame loop
+ * at a time, so every EE look at VU0 (COP2, LQC2/SQC2, BC2x, VPU-STAT, the VU0 memory window) first runs VU0 for the
+ * EE cycles since the last look (vu0_sync); vu_run at the end of the sub-step gives it whatever of the sub-step it
+ * has not had yet (all of it when the EE was idle). When the EE waits for VU0 (the interlock) VU0 runs ahead of
+ * it and the EE's clock does not move (assumed: the stall costs the EE no time); the cycles run ahead are repaid
+ * from VU0's later budget. */
+static void vu0_give(int64_t ee_cycles) {
+    Vu *u = &g_vu[0];
+    if (!u->running || g_v0_busy) return;
+    g_v0_busy = 1;
+    u->bud += ee_cycles;
+    while (u->running && u->bud > 0) {
+        uint64_t c0 = u->cyc;
+        /* a recompiled block runs from a clean pair boundary and stops where the budget runs out, as step() would */
+        if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud, 0x7FFFFFFF)) step(u);
+        u->bud -= (int64_t)(u->cyc - c0);
+    }
+    g_v0_busy = 0;
+}
+void vu0_sync(void) {
+    if (g_v0_busy) return;
+    if (g_v0_fresh) { g_v0_fresh = 0; g_v0_mark = g_ee.cycles; return; }
+    if (g_ee.cycles <= g_v0_mark) { g_v0_mark = g_ee.cycles; return; }
+    int64_t d = (int64_t)(g_ee.cycles - g_v0_mark);
+    g_v0_mark = g_ee.cycles;
+    g_v0_given += d;
+    vu0_give(d);
+}
+int vu_running(int unit) {
+    if (!(unit & 1)) vu0_sync();
+    return g_vu[unit & 1].running;
+}
 
 void vu_run(int ee_cycles) {
-    for (int i = 0; i < 2; i++) {
-        Vu *u = &g_vu[i];
-        if (!u->running) continue;
-        u->bud += ee_cycles / 2;   /* a VU instruction pair takes two of the EE-side cycles counted here */
-        while (u->running && u->bud > 0) {
-            uint64_t c0 = u->cyc;
-            /* a recompiled block runs from a clean pair boundary and stops where the budget runs out, as step() would */
-            if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud, 0x7FFFFFFF)) step(u);
-            u->bud -= (int64_t)(u->cyc - c0);
-        }
+    vu0_sync();
+    if (g_v0_given < ee_cycles) vu0_give(ee_cycles - g_v0_given);
+    g_v0_given = 0;
+    Vu *u = &g_vu[1];
+    if (!u->running) return;
+    u->bud += ee_cycles / 2;   /* a VU1 instruction pair takes two of the EE-side cycles counted here */
+    while (u->running && u->bud > 0) {
+        uint64_t c0 = u->cyc;
+        if (!g_vu_jit || u->br_pending || u->e_slots || !vu_jit_run(u, c0 + (uint64_t)u->bud, 0x7FFFFFFF)) step(u);
+        u->bud -= (int64_t)(u->cyc - c0);
     }
 }
 
-void vu0_wait(void) {
+/* the interlock: the EE waits until VU0's program has ended (m = 0), or has run a pair with the M bit (m = 1:
+ * QMTC2.I and CTC2.I, ps2tek: the M bit "ends interlock on a single QMTC2.I/CTC2.I instruction"); VU0 has been
+ * brought up to the EE's cycle first (vu0_sync) */
+static void vu0_wait_for(int m) {
     Vu *u = &g_vu[0];
+    const uint32_t *mem = (const uint32_t *)g_micro0;
+    uint64_t c0 = u->cyc;
+    g_v0_busy = 1;
     for (int n = 0; u->running && n < (1 << 22); ) {
         int k = 0;
+        if (m) {   /* pair by pair, to see the M bit */
+            uint32_t hi = mem[(u->pc & 0x1FF) * 2 + 1];
+            step(u);
+            if (hi & 0x20000000u) break;
+            n++;
+            continue;
+        }
         if (g_vu_jit && !u->br_pending && !u->e_slots && n <= (1 << 22) - VU_JIT_MAXLEN) k = vu_jit_run(u, UINT64_MAX, (uint32_t)((1 << 22) - n));
         if (!k) { step(u); k = 1; }
         n += k;
     }
-    if (u->running) { stop(u); LOG("vu: VU0 program did not end"); }
+    g_v0_busy = 0;
+    if (u->running && !m) { stop(u); LOG("vu: VU0 program did not end"); }
+    else if (u->running) u->bud -= (int64_t)(u->cyc - c0);   /* ran ahead of the EE */
 }
+void vu0_wait(void) { vu0_wait_for(0); }
+void vu0_wait_m(void) { vu0_wait_for(1); }
 
 /* ------------------------------------------------------------ macro mode and control registers */
 /* With the recompiler on, the FMAC operations use its four-lane routines (the same results, vu_jx_selftest), which
@@ -928,5 +985,5 @@ void vu0_ctc(int n, uint32_t v) {
 void vu_state(StIO *s) {
     ST(s, g_micro0); ST(s, g_data0); ST(s, g_micro1); ST(s, g_data1);
     ST(s, g_vu); ST(s, g_jx_tmp);
-    if (st_loading(s)) vu_jit_reset();
+    if (st_loading(s)) { vu_jit_reset(); g_v0_fresh = 1; g_v0_given = 0; }
 }
