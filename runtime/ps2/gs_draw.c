@@ -72,23 +72,25 @@ static void clut_load(uint64_t t0) {
             bands_mem_read(GS_PSMCT16, cbp, cbw, cou * 16, cov, cou * 16 + n - 1, cov);
         }
     }
-    for (i = 0; i < n; i++) {
-        int dst = is8 ? i : ((csa & (is32 ? 15 : 31)) * 16 + i), x, y;
-        uint32_t raw;
-        if (csm == 0) {
-            int e;
-            if (is32) e = swap34(dst);
-            else e = is8 ? swap34(i) : dst;
-            x = e & 15; y = e >> 4;
-            raw = gs_mem_rd(is32 ? GS_PSMCT32 : (cpsm == 0xA ? GS_PSMCT16S : GS_PSMCT16), cbp, 1, x, y);
-        } else {
-            int cbw = (int)(S.texclut & 63), cou = (int)((S.texclut >> 6) & 63), cov = (int)((S.texclut >> 12) & 0x3FF);
-            raw = gs_mem_rd(GS_PSMCT16, cbp, cbw, cou * 16 + i, cov);
+    {   /* the layout is set up once for all the entries; the CLUT only counts as changed when an entry differs */
+        Surf cs;
+        int changed = 0, cbw = (int)(S.texclut & 63), cou = (int)((S.texclut >> 6) & 63), cov = (int)((S.texclut >> 12) & 0x3FF);
+        int rpsm = csm == 0 ? (is32 ? GS_PSMCT32 : (cpsm == 0xA ? GS_PSMCT16S : GS_PSMCT16)) : GS_PSMCT16;
+        gs_surf(&cs, rpsm, cbp, csm == 0 ? 1 : cbw);
+        for (i = 0; i < n; i++) {
+            int dst = is8 ? i : ((csa & (is32 ? 15 : 31)) * 16 + i), x, y;
+            uint32_t raw;
+            if (csm == 0) {
+                int e;
+                if (is32) e = swap34(dst);
+                else e = is8 ? swap34(i) : dst;
+                x = e & 15; y = e >> 4;
+            } else { x = cou * 16 + i; y = cov; }
+            raw = g_gs_mem ? surf_rd(&cs, rpsm, x, y) : 0;   /* what gs_mem_rd gives (x and y are not negative) */
+            if (g_clut[dst & 511] != raw) { g_clut[dst & 511] = raw; changed = 1; }
         }
-        g_clut[dst & 511] = raw;
+        if (changed) { g_clut_gen++; g_dirty = 1; }
     }
-    g_clut_gen++;
-    g_dirty = 1;
 }
 
 /* ---- textures ---- */
@@ -1006,7 +1008,7 @@ static void do_draw(int type) {
     static Draw d;
     if (!g_bands_ready) bands_start();
     if (g_nb) { bands_dispatch(type); return; }
-    draw_setup(&d);
+    if (g_dirty) { draw_setup(&d); g_dirty = 0; }   /* the same registers give the same set-up */
     run_prim(&g_band_all, &d, type, S.q);
 }
 
@@ -1128,53 +1130,70 @@ static void kick(uint64_t v, int hasf, int doit) {
 
 /* Applies one general register write. gs_write_reg (gs_thread.c) is what the rest of the machine calls: it queues
  * the write for the drawing thread, which calls this in order. */
+/* The PRIM attributes in use (PRIM or PRMODE) and the bits of them draw_setup reads (IIP to CTXT). */
+static inline uint64_t cur_at(void) { return (S.prmodecont & 1) ? S.prim : S.prmode; }
+#define AT_SETUP 0x3F8ull
+/* A register draw_setup reads changed: only then is a new set-up block needed. A per-context register counts only
+ * for the context in use, a texture register only while texturing is on (a change of either attribute is itself a
+ * change). Writing the value a register already holds changes nothing. */
+static inline void set_glob(uint64_t *r, uint64_t v) { if (*r != v) { *r = v; g_dirty = 1; } }
+static inline void set_ctx(uint64_t *r, uint64_t v, int c, int tex) {
+    if (*r != v) {
+        uint64_t at = cur_at();
+        *r = v;
+        if ((int)((at >> 9) & 1) == c && (!tex || ((at >> 4) & 1))) g_dirty = 1;
+    }
+}
+static inline void set_at(uint64_t *r, uint64_t v) {
+    uint64_t a0 = cur_at();
+    *r = v;
+    if ((a0 ^ cur_at()) & AT_SETUP) g_dirty = 1;
+}
+
+/* Applies one general register write. gs_write_reg (gs_thread.c) is what the rest of the machine calls: it queues
+ * the write for the drawing thread, which calls this in order. */
 void gs_exec_reg(int reg, uint64_t v) {
     int c;
-    switch (reg) {   /* everything but vertex data, TEXFLUSH, transfers and SIGNAL/FINISH/LABEL can change draw_setup */
-    case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x0A: case 0x0C: case 0x0D: case 0x3F:
-    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x60: case 0x61: case 0x62: break;
-    default: g_dirty = 1; break;
-    }
     switch (reg) {
-    case 0x00: S.prim = v & 0x7FF; S.nq = 0; break;
+    case 0x00: set_at(&S.prim, v & 0x7FF); S.nq = 0; break;
     case 0x01: S.rgbaq = v; break;
     case 0x02: S.st = v; break;
     case 0x03: S.uv = v; break;
     case 0x04: kick(v, 1, 1); break;
     case 0x05: kick(v, 0, 1); break;
-    case 0x06: case 0x07: S.tex0[reg - 6] = v; clut_load(v); break;
-    case 0x08: case 0x09: S.clamp[reg - 8] = v; break;
+    case 0x06: case 0x07: set_ctx(&S.tex0[reg - 6], v, reg - 6, 1); clut_load(v); break;
+    case 0x08: case 0x09: set_ctx(&S.clamp[reg - 8], v, reg - 8, 1); break;
     case 0x0A: S.fog = v; break;
     case 0x0C: kick(v, 1, 0); break;
     case 0x0D: kick(v, 0, 0); break;
-    case 0x14: case 0x15: S.tex1[reg - 0x14] = v; break;
+    case 0x14: case 0x15: set_ctx(&S.tex1[reg - 0x14], v, reg - 0x14, 1); break;
     case 0x16: case 0x17: {     /* TEX2: PSM, CBP, CPSM, CSM, CSA and CLD of TEX0 */
         const uint64_t m = (0x3Full << 20) | (~0ull << 37);
         c = reg - 0x16;
-        S.tex0[c] = (S.tex0[c] & ~m) | (v & m);
+        set_ctx(&S.tex0[c], (S.tex0[c] & ~m) | (v & m), c, 1);
         clut_load(S.tex0[c]);
         break;
     }
-    case 0x18: case 0x19: S.xyoff[reg - 0x18] = v; break;
-    case 0x1A: S.prmodecont = v & 1; break;
-    case 0x1B: S.prmode = v & 0x7F8; break;
-    case 0x1C: S.texclut = v; break;
-    case 0x22: S.scanmsk = v; break;
-    case 0x34: case 0x35: S.mip1[reg - 0x34] = v; break;
-    case 0x36: case 0x37: S.mip2[reg - 0x36] = v; break;
-    case 0x3B: S.texa = v; break;
-    case 0x3D: S.fogcol = v; break;
+    case 0x18: case 0x19: S.xyoff[reg - 0x18] = v; break;   /* used by the vertices, not the set-up */
+    case 0x1A: set_at(&S.prmodecont, v & 1); break;
+    case 0x1B: set_at(&S.prmode, v & 0x7F8); break;
+    case 0x1C: S.texclut = v; break;                         /* used by CLUT loads, not the set-up */
+    case 0x22: set_glob(&S.scanmsk, v); break;
+    case 0x34: case 0x35: set_ctx(&S.mip1[reg - 0x34], v, reg - 0x34, 1); break;
+    case 0x36: case 0x37: set_ctx(&S.mip2[reg - 0x36], v, reg - 0x36, 1); break;
+    case 0x3B: set_glob(&S.texa, v); break;
+    case 0x3D: set_glob(&S.fogcol, v); break;
     case 0x3F: break;    /* TEXFLUSH: nothing is cached */
-    case 0x40: case 0x41: S.scissor[reg - 0x40] = v; break;
-    case 0x42: case 0x43: S.alpha[reg - 0x42] = v; break;
-    case 0x44: S.dimx = v; break;
-    case 0x45: S.dthe = v; break;
-    case 0x46: S.colclamp = v; break;
-    case 0x47: case 0x48: S.test[reg - 0x47] = v; break;
-    case 0x49: S.pabe = v; break;
-    case 0x4A: case 0x4B: S.fba[reg - 0x4A] = v; break;
-    case 0x4C: case 0x4D: S.frame[reg - 0x4C] = v; break;
-    case 0x4E: case 0x4F: S.zbuf[reg - 0x4E] = v; break;
+    case 0x40: case 0x41: set_ctx(&S.scissor[reg - 0x40], v, reg - 0x40, 0); break;
+    case 0x42: case 0x43: set_ctx(&S.alpha[reg - 0x42], v, reg - 0x42, 0); break;
+    case 0x44: set_glob(&S.dimx, v); break;
+    case 0x45: set_glob(&S.dthe, v); break;
+    case 0x46: set_glob(&S.colclamp, v); break;
+    case 0x47: case 0x48: set_ctx(&S.test[reg - 0x47], v, reg - 0x47, 0); break;
+    case 0x49: set_glob(&S.pabe, v); break;
+    case 0x4A: case 0x4B: set_ctx(&S.fba[reg - 0x4A], v, reg - 0x4A, 0); break;
+    case 0x4C: case 0x4D: set_ctx(&S.frame[reg - 0x4C], v, reg - 0x4C, 0); break;
+    case 0x4E: case 0x4F: set_ctx(&S.zbuf[reg - 0x4E], v, reg - 0x4E, 0); break;
     case 0x50: case 0x51: case 0x52: case 0x53: gs_trx_reg(reg, v); break;
     case 0x54: gs_exec_hwreg(v); break;
     case 0x60: case 0x61: case 0x62: gs_priv_event(reg, v); break;

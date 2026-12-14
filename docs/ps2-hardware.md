@@ -631,7 +631,9 @@ about 10% of the run: a cached next-wake time would remove it.
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
 
 The GS thread applies the register writes in order as before, but no longer draws: it builds the drawing state once
-per change of a register `draw_setup` depends on (a set-up block, shared read-only) and passes each primitive through
+per change of a register `draw_setup` depends on (a set-up block, shared read-only; rewriting a register with the value
+it holds, or a per-context or texture register the drawing does not use at the time, is not a change, and a CLUT load
+counts as one only when an entry differs) and passes each primitive through
 a ring to `PCX_GS_THREADS` band threads (default two fewer than the processors, at most 6; `1` keeps the single-thread
 path). Every band thread reads every primitive in order and draws only the rows whose 8-row strip it owns (strip `s`
 belongs to thread `s mod N`), so each pixel is drawn by one thread in the original order. Nothing about the console
