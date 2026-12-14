@@ -225,15 +225,24 @@ static int lo_hostfp(uint32_t lo) {
     default: return 0;
     }
 }
-/* does the lower instruction read or write MAC, status, clip, Q or P (step() lands due results before every pair;
- * the block lands them only before such a pair and when it exits) */
+/* What the lower instruction reads or writes of MAC, status, clip (OBS_FLAGS), Q and P. step() lands the due results
+ * before every pair; the block lands them only before a pair that needs them and when it exits (landing is in order
+ * and the Q and P results commute with the flag queue, so landing only Q or only P early gives the same state). */
+enum { OBS_FLAGS = 1, OBS_Q = 2, OBS_P = 4, OBS_ALL = 7 };
 static int lo_obs(uint32_t lo) {
-    if (!(lo & 0x80000000u)) { uint32_t op = lo >> 25; return op >= 0x10 && op <= 0x1C; }   /* FC*, FS*, FM*, FCGET */
+    if (!(lo & 0x80000000u)) {
+        uint32_t op = lo >> 25;
+        if (op >= 0x14 && op <= 0x17) return OBS_FLAGS | OBS_Q;                    /* FS*: status has the divider's bits */
+        return op >= 0x10 && op <= 0x1C ? OBS_FLAGS : 0;                            /* FC*, FM*, FCGET */
+    }
     if ((lo & 0x3C) != 0x3C) return 0;
     switch (lkey(lo)) {
     case 48: case 49: case 52: case 53: case 54: case 55: case 59: case 60: case 61: case 62: case 63:
     case 64: case 65: case 66: case 67: case 104: case 105: case 108: case 123: return 0;
-    default: return 1;   /* DIV SQRT RSQRT MFP, the EFU, anything unknown */
+    case 56: case 57: case 58: return OBS_Q;                                         /* DIV SQRT RSQRT */
+    case 100: case 112: case 113: case 114: case 115: case 116: case 117: case 118:
+    case 120: case 121: case 122: case 124: case 125: case 126: return OBS_P;         /* MFP, the EFU */
+    default: return OBS_ALL;                                                         /* anything unknown */
     }
 }
 
@@ -280,7 +289,7 @@ static int analyse(int unit, uint32_t start, JIns *ins) {
         /* the lower instruction reads the upper's source values and its own writes are overwritten by the upper's:
          * when both touch one register the upper result is held back until the lower one is done */
         in->tmp = !in->up_nop && !in->lo_nop && ur && lo_touches_vf(in->lo) && (ur == (int)((in->lo >> 11) & 31) || ur == (int)((in->lo >> 16) & 31));
-        in->obs = up_reads_q(in->hi) || (!in->lo_nop && lo_obs(in->lo));
+        in->obs = (uint8_t)((up_reads_q(in->hi) ? OBS_Q : 0) | (in->lo_nop ? 0 : lo_obs(in->lo)));
         for (int l = 0; l < 4; l++) {
             if (ur && (ul >> l & 1)) lastw[ur][l] = (int8_t)j;
             if (lr && (ll >> l & 1)) lastw[lr][l] = (int8_t)j;
@@ -317,28 +326,66 @@ static void add_r14(Em *e, int n) { e1(e, 0x41); e1(e, 0x83); e1(e, 0xC6); e1(e,
 static void push_all(Em *e) { e1(e, 0x53); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57); }
 static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5B); }
 
-static void mem_bi(Em *e, int w, unsigned op, int reg, int idx, int32_t d) {   /* op reg, [rbx + idx + d] (idx rax, rcx or rdx) */
-    rex(e, w, reg, 0); opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d);
+static void mem_bi(Em *e, int w, unsigned op, int reg, int idx, int32_t d) {   /* op reg, [rbx + idx + d] */
+    int x = (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0);
+    if (x) e1(e, 0x40 | x);
+    opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d);
 }
-/* vu_jx_pump(u, c) only when something is due by cycle c (in register c, r13 or rdx): most of the time nothing is */
-static void emit_pump(Em *e, int c) {
-    uint8_t *call_at[2], *done[2];
-    ld32(e, RAX, OFF(pq_n)); test32(e, RAX, RAX); uint8_t *l1 = jcc(e, CC_E);
-    ld32(e, RAX, OFF(pq_head)); shl_ri(e, RAX, 4);
-    mem_bi(e, 1, 0x39, c, RAX, OFF(pq)); call_at[0] = jcc(e, CC_BE);        /* pq[head].rdy <= c */
-    patch(l1, e->p);
-    cmp32i8(e, OFF(q_busy), 0); uint8_t *l2 = jcc(e, CC_E);
-    mem_op(e, 1, 0x39, c, OFF(q_rdy)); call_at[1] = jcc(e, CC_BE);
-    patch(l2, e->p);
-    cmp32i8(e, OFF(p_busy), 0); done[0] = jcc(e, CC_E);
-    mem_op(e, 1, 0x39, c, OFF(p_rdy)); done[1] = jcc(e, CC_A);
-    for (int i = 0; i < 2; i++) patch(call_at[i], e->p);
-    mov64(e, RCX, RBX); if (c != RDX) mov64(e, RDX, c);
-    call(e, (const void *)vu_jx_pump);
-    for (int i = 0; i < 2; i++) patch(done[i], e->p);
+/* Landing the due results (pump_at) as x64: g_land is called with rdx = the cycle and changes rax, rcx and r8 */
+static uint8_t *g_land;
+static void emit_land_q(Em *e, int c) {   /* Q, when due by cycle c */
+    cmp32i8(e, OFF(q_busy), 0); uint8_t *a = jcc(e, CC_E);
+    mem_op(e, 1, 0x39, c, OFF(q_rdy)); uint8_t *b = jcc(e, CC_A);              /* q_rdy > c: not yet */
+    ld32(e, RAX, OFF(q_new)); st32(e, RAX, OFF(q)); st32i(e, OFF(q_busy), 0);
+    ld32(e, RAX, OFF(q_flg)); mov32(e, RCX, RAX); shl_ri(e, RCX, 6); alu_rr(e, 0x09, RAX, RCX);
+    ld32(e, RCX, OFF(status)); alu_ri(e, 4, RCX, ~0x30u); alu_rr(e, 0x09, RCX, RAX); st32(e, RCX, OFF(status));
+    patch(a, e->p); patch(b, e->p);
+}
+static void emit_land_p(Em *e, int c) {   /* P, when due by cycle c */
+    cmp32i8(e, OFF(p_busy), 0); uint8_t *a = jcc(e, CC_E);
+    mem_op(e, 1, 0x39, c, OFF(p_rdy)); uint8_t *b = jcc(e, CC_A);
+    ld32(e, RAX, OFF(p_new)); st32(e, RAX, OFF(p)); st32i(e, OFF(p_busy), 0);
+    patch(a, e->p); patch(b, e->p);
+}
+static void emit_land(Em *e) {
+    g_land = e->p;
+    uint8_t *loop = e->p;
+    ld32(e, RCX, OFF(pq_n)); test32(e, RCX, RCX); uint8_t *empty = jcc(e, CC_E);
+    ld32(e, RAX, OFF(pq_head)); mov32(e, R8, RAX); shl_ri(e, R8, 4);
+    mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); uint8_t *later = jcc(e, CC_A);   /* pq[head].rdy > cycle */
+    alu_ri(e, 0, RAX, 1); alu_ri(e, 4, RAX, 15); st32(e, RAX, OFF(pq_head));
+    alu_ri(e, 5, RCX, 1); st32(e, RCX, OFF(pq_n));
+    mem_bi(e, 0, 0x0FB7, RAX, R8, OFF(pq) + 8);                              /* movzx eax, word [mac] */
+    mem_bi(e, 0, 0x80, 7, R8, OFF(pq) + 10); e1(e, 1);                      /* cmp byte [kind], 1 */
+    uint8_t *clip = jcc(e, CC_NE);
+    st32(e, RAX, OFF(mac));
+    mov32(e, RCX, RAX); e1(e, 0xC1); e1(e, 0xE9); e1(e, 2); alu_rr(e, 0x09, RAX, RCX);   /* shr ecx, 2 */
+    mov32(e, RCX, RAX); e1(e, 0xD1); e1(e, 0xE9); alu_rr(e, 0x09, RAX, RCX);             /* shr ecx, 1 */
+    alu_ri(e, 4, RAX, 0x1111);                                                /* bit 4k: nibble k nonzero */
+    e1(e, 0x69); e1(e, 0xC0); e4(e, 0x1248); e1(e, 0xC1); e1(e, 0xE8); e1(e, 12); alu_ri(e, 4, RAX, 15);   /* gathered to bits 0-3 */
+    ld32(e, RCX, OFF(status)); alu_ri(e, 4, RCX, 0xFF0); alu_rr(e, 0x09, RCX, RAX); shl_ri(e, RAX, 6); alu_rr(e, 0x09, RCX, RAX);
+    st32(e, RCX, OFF(status));
+    jmp_to(e, loop);
+    patch(clip, e->p);
+    mem_bi(e, 0, 0x0FB6, RAX, R8, OFF(pq) + 11);                             /* movzx eax, byte [clip] */
+    ld32(e, RCX, OFF(clip)); shl_ri(e, RCX, 6); alu_rr(e, 0x09, RCX, RAX); alu_ri(e, 4, RCX, 0xFFFFFF); st32(e, RCX, OFF(clip));
+    jmp_to(e, loop);
+    patch(empty, e->p); patch(later, e->p);
+    emit_land_q(e, RDX);
+    emit_land_p(e, RDX);
+    e1(e, 0xC3);
+    while ((uintptr_t)e->p & 15) e1(e, 0xCC);
+}
+static void call_land(Em *e, int c) {   /* everything due by cycle c (r13 or rdx) */
+    if (c != RDX) mov64(e, RDX, c);
+    e1(e, 0xE8); e4(e, 0); patch(e->p, g_land);
+}
+static void emit_pump(Em *e, int c, int obs) {
+    if ((obs & OBS_FLAGS) || (obs & (OBS_Q | OBS_P)) == (OBS_Q | OBS_P)) call_land(e, c);
+    else if (obs & OBS_Q) emit_land_q(e, c);
+    else if (obs & OBS_P) emit_land_p(e, c);
 }
 
-/* the entry (one per unit, as the data memory differs) and the two exits, at the start of the code buffer */
 /* The stack frame of generated code: 32 bytes of shadow space for the calls, the host's MXCSR, a held-back upper
  * result, and xmm6 and xmm7 (the Windows x64 convention has the callee keep them) */
 enum { FR_MX = 0x20, FR_STASH = 0x30, FR_X6 = 0x40, FR_X7 = 0x50, FR_SIZE = 0x60 };
@@ -376,10 +423,11 @@ static void emit_common(void) {
         e1(e, 0x41); e1(e, 0xFF); e1(e, 0xE1);                   /* jmp r9 */
         while ((uintptr_t)e->p & 15) e1(e, 0xCC);
     }
+    emit_land(e);
     g_exit_pump = e->p;
     st64(e, R13, OFF(cyc));
     e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0xFF);           /* lea rdx, [r13 - 1]: the last pair's cycle */
-    emit_pump(e, RDX);
+    call_land(e, RDX);
     g_exit_stop = e->p;                                          /* the unit stopped: u->cyc is already right */
     mov32(e, RAX, R14);
     epilogue(e);
@@ -393,6 +441,7 @@ typedef struct {
     int len, synced, unit;
     uint32_t mask;
     uint8_t *exit_at[VU_JIT_MAXLEN];      /* jump to the exit stub after pair j */
+    uint8_t *win;                         /* VU0: the jump taken when an address falls in the VU1 register window */
     int nslow;
     struct { uint8_t *from, *back; uint32_t hi; int tmp; } slow[VU_JIT_MAXLEN];   /* FMAC operands the SSE code does not take */
 } Gen;
@@ -410,6 +459,23 @@ static void vaddr(Em *e, int reg, int32_t imm) {   /* eax = VU1 data memory offs
     ld16z(e, RAX, OFF_VI(reg));
     if (imm) alu_ri(e, 0, RAX, (uint32_t)imm);
     alu_ri(e, 4, RAX, 0x3FF);
+    shl_ri(e, RAX, 4);
+}
+/* eax = data memory offset of vi[reg] + imm; on VU0 an address with bit 0x400 set (VU1's registers) jumps to g->win,
+ * where the C routine does the whole instruction */
+static void vaddr_g(Gen *g, int reg, int32_t imm) {
+    Em *e = &g->e;
+    if (g->unit) { vaddr(e, reg, imm); return; }
+    if (!reg) {
+        if (imm & 0x400) g->win = jmp(e);
+        movi32(e, RAX, ((uint32_t)imm & 0xFF) << 4);
+        return;
+    }
+    ld16z(e, RAX, OFF_VI(reg));
+    if (imm) alu_ri(e, 0, RAX, (uint32_t)imm);
+    e1(e, 0xA9); e4(e, 0x400);                                   /* test eax, 0x400 */
+    g->win = jcc(e, CC_NE);
+    alu_ri(e, 4, RAX, 0xFF);
     shl_ri(e, RAX, 4);
 }
 static void vf_from_mem(Em *e, int ft, int lm) {
@@ -447,7 +513,7 @@ static void emit_branch(Gen *g, const JIns *in) {
 }
 
 /* the lower instruction as x64; 0 when it is left to vu_jx_lo (VU0's memory window, flags, DIV, EFU, XGKICK...) */
-static int emit_lower(Gen *g, const JIns *in) {
+static int emit_lower_x(Gen *g, const JIns *in) {
     Em *e = &g->e;
     uint32_t lo = in->lo;
     int dest = (lo >> 21) & 15, lm = lmask(dest), ft = (lo >> 16) & 31, fs = (lo >> 11) & 31, fd = (lo >> 6) & 31;
@@ -458,10 +524,10 @@ static int emit_lower(Gen *g, const JIns *in) {
     if (in->br) { emit_branch(g, in); return 1; }
     if (!(lo & 0x80000000u)) {
         switch (lo >> 25) {
-        case 0x00: if (!vu1) return 0; if (ft) { vaddr(e, is, imm11); vf_from_mem(e, ft, lm); } return 1;                  /* LQ */
-        case 0x01: if (!vu1) return 0; vaddr(e, it, imm11); mem_from_vf(e, fs, lm); return 1;                              /* SQ */
-        case 0x04: if (!vu1) return 0; if (it) { vaddr(e, is, imm11); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILW */
-        case 0x05: if (!vu1) return 0; vaddr(e, is, imm11); ld16z(e, RDX, OFF_VI(it));                                    /* ISW */
+        case 0x00: if (ft) { vaddr_g(g, is, imm11); vf_from_mem(e, ft, lm); } return 1;                                   /* LQ */
+        case 0x01: vaddr_g(g, it, imm11); mem_from_vf(e, fs, lm); return 1;                                               /* SQ */
+        case 0x04: if (it) { vaddr_g(g, is, imm11); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILW */
+        case 0x05: vaddr_g(g, is, imm11); ld16z(e, RDX, OFF_VI(it));                                    /* ISW */
             for (int l = 0; l < 4; l++) if (lm >> l & 1) mem_sa(e, 0, 0x89, RDX, 4 * l);
             return 1;
         case 0x08: case 0x09:                                                                                              /* IADDIU, ISUBIU */
@@ -518,8 +584,8 @@ static int emit_lower(Gen *g, const JIns *in) {
                 set_rdy(e, ft, lm);
             }
             return 1;
-        case 52: if (!vu1) return 0; vaddr(e, is, 0); if (ft) vf_from_mem(e, ft, lm); if (is) addw_i8(e, OFF_VI(is), 1); return 1;   /* LQI */
-        case 53: if (!vu1) return 0; vaddr(e, it, 0); mem_from_vf(e, fs, lm); if (it) addw_i8(e, OFF_VI(it), 1); return 1;         /* SQI */
+        case 52: vaddr_g(g, is, 0); if (ft) vf_from_mem(e, ft, lm); if (is) addw_i8(e, OFF_VI(is), 1); return 1;   /* LQI */
+        case 53: vaddr_g(g, it, 0); mem_from_vf(e, fs, lm); if (it) addw_i8(e, OFF_VI(it), 1); return 1;         /* SQI */
         case 54: if (!vu1) return 0; if (is) addw_i8(e, OFF_VI(is), -1); vaddr(e, is, 0); if (ft) vf_from_mem(e, ft, lm); return 1; /* LQD */
         case 55: if (!vu1) return 0; if (it) addw_i8(e, OFF_VI(it), -1); vaddr(e, it, 0); mem_from_vf(e, fs, lm); return 1;        /* SQD */
         case 59: case 123: return 1;                                                                                       /* WAITQ, WAITP: the stall came first */
@@ -527,8 +593,11 @@ static int emit_lower(Gen *g, const JIns *in) {
         case 61:                                                                                                           /* MFIR */
             if (ft) { ld16s(e, RAX, OFF_VI(is)); for (int l = 0; l < 4; l++) if (lm >> l & 1) st32(e, RAX, OFF_VF(ft, l)); set_rdy(e, ft, lm); }
             return 1;
-        case 62: if (!vu1) return 0; if (it) { vaddr(e, is, 0); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILWR */
-        case 63: if (!vu1) return 0; vaddr(e, is, 0); ld16z(e, RDX, OFF_VI(it));                                          /* ISWR */
+        case 100:                                                                                                          /* MFP */
+            if (ft) { ld32(e, RAX, OFF(p)); for (int l = 0; l < 4; l++) if (lm >> l & 1) st32(e, RAX, OFF_VF(ft, l)); set_rdy(e, ft, lm); }
+            return 1;
+        case 62: if (it) { vaddr_g(g, is, 0); mem_sa(e, 0, 0x0FB7, RDX, 4 * one); st16(e, RDX, OFF_VI(it)); } return 1;   /* ILWR */
+        case 63: vaddr_g(g, is, 0); ld16z(e, RDX, OFF_VI(it));                                          /* ISWR */
             for (int l = 0; l < 4; l++) if (lm >> l & 1) mem_sa(e, 0, 0x89, RDX, 4 * l);
             return 1;
         default: return 0;
@@ -537,16 +606,35 @@ static int emit_lower(Gen *g, const JIns *in) {
     }
 }
 
+static int emit_lower(Gen *g, const JIns *in) {
+    Em *e = &g->e;
+    g->win = NULL;
+    if (!emit_lower_x(g, in)) return 0;
+    if (g->win) {   /* VU0 reaching into VU1's registers */
+        uint8_t *done = jmp(e);
+        patch(g->win, e->p);
+        st64(e, R13, OFF(cyc)); mov64(e, RCX, RBX); movi32(e, RDX, in->lo);
+        call(e, (const void *)vu_jx_lo);
+        patch(done, e->p);
+    }
+    return 1;
+}
+
 /* pend_add(u, kind, mac, clip, cycle + 4) with eax = mac | kind << 16 | clip << 24 */
 static void emit_pend(Em *e) {
     ld32(e, RCX, OFF(pq_n)); alu_ri(e, 7, RCX, 16); uint8_t *full = jcc(e, CC_E);
+    uint8_t *push = e->p;
     ld32(e, RDX, OFF(pq_head)); alu_rr(e, 0x01, RDX, RCX); alu_ri(e, 4, RDX, 15); shl_ri(e, RDX, 4);
     e1(e, 0x49); e1(e, 0x8D); e1(e, 0x4D); e1(e, 0x04);                         /* lea rcx, [r13 + 4] */
     mem_bi(e, 1, 0x89, RCX, RDX, OFF(pq));
     mem_bi(e, 0, 0x89, RAX, RDX, OFF(pq) + 8);
     mem_op(e, 0, 0xFF, 0, OFF(pq_n));                                           /* inc dword [pq_n] */
     uint8_t *done = jmp(e);
+    /* a full queue (no reader since 16 results): land what is due by now (no instruction in between reads it), then
+     * push; if nothing was due, pend_add lands the oldest */
     patch(full, e->p);
+    mov32(e, R9, RAX); call_land(e, R13); mov32(e, RAX, R9);
+    ld32(e, RCX, OFF(pq_n)); alu_ri(e, 7, RCX, 16); jcc_to(e, CC_NE, push);
     mov32(e, RDX, RAX); mov64(e, RCX, RBX); mov64(e, R8, R13);
     call(e, (const void *)vu_jx_pend);
     patch(done, e->p);
@@ -769,7 +857,7 @@ static void emit_pair(Gen *g, int j) {
     for (int k = 0; k < in->nchk; k++) { ld64(e, RAX, OFF_RDY(in->chk_reg[k], in->chk_lane[k])); cmp64(e, RAX, R13); cmova64(e, R13, RAX); }
     if (in->nd.qw) { cmp32i8(e, OFF(q_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(q_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
     if (in->nd.pw) { cmp32i8(e, OFF(p_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(p_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
-    if (in->obs) emit_pump(e, R13);
+    if (in->obs) emit_pump(e, R13, in->obs);
     /* the pair */
     int stashed = 0;
     if (!in->up_nop) {
@@ -960,14 +1048,15 @@ static void jit_selftest(void) {
                             u->vf[1][l] = a; u->vf[2][l] = b; u->acc[l] = c; u->vf[3][l] = st_rnd(&s);
                         }
                         u->i = st_flt(&s, -1); u->q = st_flt(&s, -1);
-                        u->cyc = st_rnd(&s); u->mac = st_rnd(&s) & 0xFFFF; u->status = st_rnd(&s) & 0xFFF;
+                        u->cyc = st_rnd(&s) + 100u; u->mac = st_rnd(&s) & 0xFFFF; u->status = st_rnd(&s) & 0xFFF;
                         u->pq_head = (int)(st_rnd(&s) & 15); u->pq_n = (st_rnd(&s) & 7) == 0 ? 16 : (int)(st_rnd(&s) & 3);
-                        for (int q = 0; q < 16; q++) { u->pq[q].rdy = st_rnd(&s); u->pq[q].mac = (uint16_t)st_rnd(&s); u->pq[q].kind = (uint8_t)(1 + (q & 1)); u->pq[q].clip = 0; }
+                        for (int q = 0; q < 16; q++) { u->pq[q].rdy = u->cyc - (st_rnd(&s) & 7); u->pq[q].mac = (uint16_t)st_rnd(&s); u->pq[q].kind = (uint8_t)(1 + (q & 1)); u->pq[q].clip = 0; }
                         uint32_t opa[4], opb[4], opc[4];
                         memcpy(opa, u->vf[1], 16); memcpy(opb, u->vf[2], 16); memcpy(opc, u->acc, 16);
                         vb = va;
                         ((void (*)(Vu *))(void *)fn)(&va);
                         vu_jx_up(&vb, hi);
+                        vu_jx_pump(&va, va.cyc); vu_jx_pump(&vb, vb.cyc);   /* a full queue lands differently, to the same end */
                         n++;
                         if (!st_same(&va, &vb) && ++bad <= 20) {
                             LOG("vu selftest: SSE form %08X%s: a %08X %08X %08X %08X b %08X %08X %08X %08X acc %08X %08X %08X %08X", hi, tmp ? " (held)" : "",
