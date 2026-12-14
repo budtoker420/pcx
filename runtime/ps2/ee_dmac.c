@@ -322,15 +322,14 @@ void dmac_run(int ee_cycles) {
     int budget = ee_cycles / 2;                   /* bus cycles */
     if ((g_ctrl & 1) && !(g_enabler & 0x10000)) {
         int progress = 1;
-        while (budget > 0 && progress) {
+        while (budget > 0 && progress) {   /* (g_rr + i) % 10 without the divisions: g_rr is always 0-9 */
             progress = 0;
-            for (int i = 0; i < 10 && budget > 0; i++) {
-                int ch = (g_rr + i) % 10;
+            for (int i = 0, ch = g_rr; i < 10 && budget > 0; i++, ch = ch == 9 ? 0 : ch + 1) {
                 if (!g_ch[ch].active) continue;
                 int n = step(ch, budget < 8 ? budget : 8);
                 if (n > 0) { progress = 1; budget -= n; }
             }
-            g_rr = (g_rr + 1) % 10;
+            g_rr = g_rr >= 9 ? 0 : g_rr + 1;
         }
     }
     if (g_irq_pending) { g_irq_pending = 0; ee_kernel_dmac_irq(); }
