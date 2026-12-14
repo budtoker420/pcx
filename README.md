@@ -38,7 +38,7 @@ reaches gameplay with the player character walking the level, below real speed.
 
 - **Memory cards.** Formatting a card hangs on current main: the card checks
   stop partway through boot, so the game never sends the format. An earlier
-  build (f6635ca) still formats, and the change that broke it is being tracked
+  build ([f6635ca](https://github.com/budtoker420/pcx/commit/f6635ca)) still formats, and the change that broke it is being tracked
   down. Card writes are also too slow: formatting and the first save took
   minutes even when they worked. Both are being fixed.
 - **Speed.** Headless test runs on a quiet machine reach about 49 VBlanks per
