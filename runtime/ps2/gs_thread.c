@@ -109,10 +109,10 @@ void gs_thread_times(double *busy_ms, double *wait_ms) {
     *wait_ms = (double)g_wait_q * 1000.0 / (double)f.QuadPart; g_wait_q = 0;
     {   /* PCX_GS_STATS=1: the band threads' figures in the log, with each status line */
         static int stats = -1;
-        int n; double bb; long long cmds, waits, serial;
+        int n; double bb; long long cmds, waits, serial, snap;
         if (stats < 0) { const char *e = getenv("PCX_GS_STATS"); stats = e && *e == '1'; }
-        gs_bands_stats(&n, &bb, &cmds, &waits, &serial);
-        if (stats) LOG("gs: %d drawing threads, busy %.1f ms in all, %lld commands, %lld waits, %lld drawn alone (since the last line)", n, bb, cmds, waits, serial);
+        gs_bands_stats(&n, &bb, &cmds, &waits, &serial, &snap);
+        if (stats) LOG("gs: %d drawing threads, busy %.1f ms in all, %lld commands, %lld waits, %lld drawn alone, %lld from a copy (since the last line)", n, bb, cmds, waits, serial, snap);
     }
 }
 

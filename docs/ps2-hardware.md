@@ -648,6 +648,7 @@ That holds as long as no thread touches memory another thread writes at the same
 | Texture page with writes still running | waits for them; pages are bounded by the primitive's own texture coordinates (a convex combination of the vertex values, every reachable mip level, the wrap modes) |
 | Write to a page a running primitive reads as a texture | waits for those reads |
 | Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn alone on the GS thread after a full wait |
+| Sprite whose texture is its own frame buffer (same layout, one mip level, no depth write) and every texel it reads inside itself lies below its pixel's row, or on it and not to the left | after a full wait its texture pages are copied; the band threads draw it reading the copy (in drawing order each read sees the old value anyway) |
 | CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; expanded CLUTs live in 64 copies so running primitives keep theirs |
 | Host-to-local IMAGE | TRXDIR waits for drawing on the destination pages; a later IMAGE word waits for a primitive queued in between that touches them |
 | Local-to-local copy | waits for all drawing |

@@ -104,6 +104,7 @@ typedef struct {
     int w[7], h[7];                 /* size of each mip level */
     Surf ms[7];                     /* where each level is */
     const uint32_t *clutx;          /* the CLUT as RGBA words (g_clutx) */
+    const uint8_t *mem;             /* where the texels are read: local memory, or a copy of it (bands_dispatch) */
 } Tex;
 
 static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw);
@@ -144,6 +145,7 @@ static void tex_setup(Tex *t, int c) {
     }
     t->ta0 = (int)(S.texa & 255); t->aem = (int)((S.texa >> 15) & 1); t->ta1 = (int)((S.texa >> 32) & 255);
     t->indexed = psm_indexed(t->psm);
+    t->mem = g_gs_mem;
     {
         int is32 = (t->cpsm == 0 || t->cpsm == 1);
         t->csaoff = (t->psm == GS_PSMT4 || t->psm == GS_PSMT4HL || t->psm == GS_PSMT4HH) ? (t->csa & (is32 ? 15 : 31)) * 16 : 0;
@@ -203,7 +205,7 @@ static inline uint32_t texel_px(const Tex *t, int lvl, int iu, int iv) {
     uint32_t raw;
     iu = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu);
     iv = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv);
-    raw = surf_rd(&t->ms[lvl], t->psm, iu, iv);
+    raw = surf_rd_in(t->mem, &t->ms[lvl], t->psm, iu, iv);
     if (t->indexed) return t->clutx[(int)(raw + (uint32_t)t->csaoff) & 511];
     return expand_px(t, t->psm, raw);
 }
@@ -226,24 +228,33 @@ static void sample_level(const Tex *t, int lvl, double u, double v, int bilinear
     }
 }
 
-static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
+/* The mip level and filter a fragment with this Q reads: 1 for one level (*lvl, bilinear when *bil), 2 for levels
+ * *lvl and *lvl + 1 blended with weight *fr (sixteenths). */
+static __forceinline int tex_pick(const Tex *t, double q, int *lvl, int *bil, int *fr) {
     double lod;
-    int mmin = t->mmin, lvl;
+    int mmin = t->mmin, l;
     /* With no mipmapping the level is always 0, and the minification and magnification filters are the same
      * kind, the LOD below cannot change the result, so the log2 is skipped. */
-    if (mmin < 2 && (mmin == 1) == t->mmag) { sample_level(t, 0, u, v, t->mmag, o); return; }
+    if (mmin < 2 && (mmin == 1) == t->mmag) { *lvl = 0; *bil = t->mmag; return 1; }
     if (t->lcm) lod = t->k / 16.0;
     else if (q == 1.0) lod = t->k / 16.0;   /* log2(1) is 0, so this is exactly what the line below gives (every ST-less and most sprite fragments) */
     else lod = (q != 0.0 ? -log2(fabs(q)) * (double)(1 << t->l) : 0.0) + t->k / 16.0;
-    if (!(lod >= 0.0)) { sample_level(t, 0, u, v, t->mmag, o); return; }   /* negative or NaN (a Q of NaN made (int)lod negative and indexed outside the mip tables) */
-    if (mmin < 2) { sample_level(t, 0, u, v, mmin == 1, o); return; }
-    lvl = lod >= 7.0 ? 7 : (int)lod;
-    if (lvl >= t->mxl) { sample_level(t, t->mxl, u, v, mmin >= 4, o); return; }
-    if (mmin == 2 || mmin == 4) { sample_level(t, lvl, u, v, mmin == 4, o); return; }
+    if (!(lod >= 0.0)) { *lvl = 0; *bil = t->mmag; return 1; }   /* negative or NaN (a Q of NaN made (int)lod negative and indexed outside the mip tables) */
+    if (mmin < 2) { *lvl = 0; *bil = mmin == 1; return 1; }
+    l = lod >= 7.0 ? 7 : (int)lod;
+    if (l >= t->mxl) { *lvl = t->mxl; *bil = mmin >= 4; return 1; }
+    if (mmin == 2 || mmin == 4) { *lvl = l; *bil = mmin == 4; return 1; }
+    *lvl = l; *bil = mmin == 5; *fr = (int)((lod - l) * 16.0);
+    return 2;
+}
+
+static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
+    int lvl, bil, fr = 0;
+    if (tex_pick(t, q, &lvl, &bil, &fr) == 1) { sample_level(t, lvl, u, v, bil, o); return; }
     {
-        int a[4], b[4], c, fr = (int)((lod - lvl) * 16.0);
-        sample_level(t, lvl, u, v, mmin == 5, a);
-        sample_level(t, lvl + 1, u, v, mmin == 5, b);
+        int a[4], b[4], c;
+        sample_level(t, lvl, u, v, bil, a);
+        sample_level(t, lvl + 1, u, v, bil, b);
         for (c = 0; c < 4; c++) o[c] = (a[c] * (16 - fr) + b[c] * fr) >> 4;
     }
 }
@@ -579,6 +590,9 @@ static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, 
     }
 }
 
+/* how far pixel p (its centre) is from vertex coordinate a towards b, as a sprite interpolates (12.4 fixed point) */
+static inline double spr_frac(int p, int a, int b) { return b != a ? ((double)(p * 16 + 8 - a)) / (double)(b - a) : 0.0; }
+
 static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
     int xmin = a->x < b->x ? a->x : b->x, xmax = a->x < b->x ? b->x : a->x;
     int ymin = a->y < b->y ? a->y : b->y, ymax = a->y < b->y ? b->y : a->y;
@@ -605,14 +619,14 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             return;
         }
         for (px = x0; px <= x1; px++) {
-            double tx = b->x != a->x ? ((double)(px * 16 + 8 - a->x)) / (double)(b->x - a->x) : 0.0;
+            double tx = spr_frac(px, a->x, b->x);
             cs[px - x0] = a->s + (b->s - a->s) * tx;
             cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
         }
         for (py = y0; py <= y1; py++) {
             double ty;
             if (!band_row(bd, py)) continue;
-            ty = b->y != a->y ? ((double)(py * 16 + 8 - a->y)) / (double)(b->y - a->y) : 0.0;
+            ty = spr_frac(py, a->y, b->y);
             double st = a->t + (b->t - a->t) * ty, sv = (a->v + (b->v - a->v) * ty) / 16.0;
             for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, cs[px - x0], st, b->q, cu[px - x0], sv);
         }
@@ -645,7 +659,9 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    of the texels the primitive's texture coordinates can reach (tex_range), on every mip level it can use.
  *  - A primitive that reads its own frame or depth buffer as a texture, writes two layouts over one page, or whose
  *    layout is not one-to-one over the pixels it can write (a buffer wider than FBW, wrapping round the 4 MB) is drawn
- *    by the dispatching thread alone once every earlier command is done.
+ *    by the dispatching thread alone once every earlier command is done. The exception is a sprite whose texture is
+ *    its own frame buffer and which only reads texels it has not drawn yet (sprite_reads_ahead): once every earlier
+ *    command is done its texture pages are copied and the band threads draw it reading the copy.
  *  - The dispatching thread's own memory work waits for the commands it overlaps: CLUT loads (the pages they read),
  *    host-to-local transfers (the pages they write, also between two IMAGE words when a command touching them was
  *    queued in between), local-to-local copies (everything). Reads from outside (PCRTC, local-to-host, gs_sync) wait
@@ -687,7 +703,7 @@ static uint32_t g_trx_stamp;
 static int g_trx_on;                        /* a host-to-local transfer is open; its pages are marked in g_mkX */
 static int g_trx_all;                       /* an open transfer whose pages are not marked (after a state load): wait for all */
 static uint64_t g_trx_wait;                 /* its next IMAGE word waits for this command */
-static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains;   /* statistics (PCX_GS_STATS) */
+static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains, g_st_snap;   /* statistics (PCX_GS_STATS) */
 
 static uint64_t bands_min_done(void) {
     uint64_t m = ~0ull;
@@ -916,6 +932,47 @@ static inline uint64_t last_read(int p) {
     return (g_mkC[p] == g_cstamp && g_cseq > r) ? g_cseq : r;
 }
 
+/* The texels one axis of a sprite reads at each pixel column (or row) p0..p1, worked out as draw_sprite, frag and
+ * sample_level work them out, after the wrap mode. Of those inside p0..p1 (the pixels the sprite draws on that axis),
+ * *any says whether there are some and *dmin gives the least (texel - pixel); *cmax is the largest texel. */
+static void spr_axis(const Draw *d, int lvl, int bil, double tq, int p0, int p1, int va, int vb, float sa, float sb,
+                     int ua, int ub, int sz_sh, int size, int mode, int mn, int mx, int *any, int *dmin, int *cmax) {
+    int p, k;
+    for (p = p0; p <= p1; p++) {
+        double f = spr_frac(p, va, vb), c;
+        int i;
+        if (d->fst) c = (ua + (ub - ua) * f) / 16.0;
+        else c = (sa + (sb - sa) * f) / tq * (double)(1 << sz_sh);
+        if (lvl) { double sc = 1.0 / (double)(1 << lvl); c *= sc; }
+        i = bil ? ifloor(c - 0.5) : ifloor(c);
+        for (k = 0; k <= bil; k++) {
+            int w = wrap_coord(i + k, size, mode, mn, mx);
+            if (w > *cmax) *cmax = w;
+            if (w >= p0 && w <= p1) { *any = 1; if (w - p < *dmin) *dmin = w - p; }
+        }
+    }
+}
+
+/* A sprite whose texture is its own frame buffer (the same layout, one level, one-to-one over every texel it reads)
+ * and that writes no depth: 1 when each texel it reads that it also draws is drawn at or after the pixel reading it
+ * (rows top to bottom, each row left to right). In that order every read sees the memory as it was before the sprite,
+ * so the band threads can draw it in any order reading a copy taken before it starts. Columns and rows are
+ * independent in a sprite, so it is enough that no in-sprite texel row lies above its pixel row, and none on the same
+ * row lies to the left (when a column reads inside the sprite at all). */
+static int sprite_reads_ahead(const Draw *d, const Vtx *a, const Vtx *b, int x0, int y0, int x1, int y1) {
+    const Tex *t = &d->tx;
+    int lvl, bil, fr, anyu = 0, anyv = 0, du = INT_MAX, dv = INT_MAX, umax = x1, vmax = y1;
+    double tq = d->fst ? 1.0 : ((double)b->q != 0.0 ? (double)b->q : 1.0);   /* the Q frag gives tex_sample */
+    if (!d->zmsk || x1 - x0 >= 2048 || y1 - y0 >= 2048) return 0;
+    if (tex_pick(t, tq, &lvl, &bil, &fr) != 1) return 0;
+    if (t->ms[lvl].loc != d->fs.loc || t->ms[lvl].bp != d->fs.bp || t->ms[lvl].ppr != d->fs.ppr) return 0;
+    spr_axis(d, lvl, bil, tq, x0, x1, a->x, b->x, a->s, b->s, a->u, b->u, t->tw, t->w[lvl], t->wms, t->minu, t->maxu, &anyu, &du, &umax);
+    spr_axis(d, lvl, bil, tq, y0, y1, a->y, b->y, a->t, b->t, a->v, b->v, t->th, t->h[lvl], t->wmt, t->minv, t->maxv, &anyv, &dv, &vmax);
+    if (!layout_ok(&d->fs, d->fpsm, umax, vmax)) return 0;   /* two texels on one word would break the pixel match */
+    if (!anyu || !anyv) return 1;           /* nothing it reads is drawn by it */
+    return dv > 0 || (dv == 0 && du >= 0);
+}
+
 /* A new set-up block for the registers as they are now; the old block's texture reads go into the per-page table. */
 static void state_new(void) {
     StateBlk *b = &g_sb[g_sb_cur];
@@ -935,11 +992,31 @@ static void state_new(void) {
     g_dirty = 0;
 }
 
+/* The copy a sprite drawn from a copy reads (bands_dispatch): local memory's layout, holding only the texture pages
+ * of the last such sprite. Taken once every earlier command is done (so also the last sprite that read it). */
+static uint8_t *g_snap;
+static int snap_begin(int nT) {
+    int i;
+    if (!g_snap && !(g_snap = (uint8_t *)_aligned_malloc(GS_MEM_SIZE, 64))) return 0;
+    bands_wait(g_dl_pend);
+    for (i = 0; i < nT; i++) memcpy(g_snap + (size_t)g_lsT[i] * 8192, g_gs_mem + (size_t)g_lsT[i] * 8192, 8192);
+    return 1;
+}
+
+/* the primitive in S.q, drawn with the current block, to the band threads as command seq */
+static void push_cmd(int type, int y0, int y1, uint64_t seq) {
+    Cmd *c = &g_dl[g_dl_pend & (DL_SIZE - 1)];
+    c->type = type; c->y0 = y0; c->y1 = y1; c->st = g_sb_cur;
+    memcpy(c->v, S.q, sizeof c->v);
+    g_dl_pend = seq;
+    g_st_cmds++;
+    if (g_dl_pend - g_dl_head >= 16) bands_publish();   /* handed over in groups; gs_bands_flush hands over the rest */
+}
+
 static void bands_dispatch(int type) {
     StateBlk *b;
     const Draw *d;
-    Cmd *c;
-    int x0, y0, x1, y1, nF, nZ = 0, nT = 0, serial, i;
+    int x0, y0, x1, y1, nF, nZ = 0, nT = 0, serial, self = 0, i;
     uint64_t seq, wait = 0;
     if (g_dirty) state_new();
     b = &g_sb[g_sb_cur];
@@ -961,17 +1038,29 @@ static void bands_dispatch(int type) {
         }
     }
     serial = !layout_ok(&d->fs, d->fpsm, x1, y1) || (b->zr && !layout_ok(&d->zs, d->zpsm, x1, y1));
-    if (b->nT) {                            /* writes into a texture the block reads (its own or an earlier primitive's) */
-        for (i = 0; i < nF && !serial; i++) if (g_mkC[g_lsF[i]] == g_cstamp) serial = 1;
-        for (i = 0; i < nZ && !serial; i++) if (g_mkC[g_lsZ[i]] == g_cstamp) serial = 1;
-    }
     if (b->zr && (d->zs.loc != d->fs.loc || b->kZ != b->kF))   /* two layouts over one page */
         for (i = 0; i < nZ && !serial; i++) if (g_mkF[g_lsZ[i]] == g_stamp) serial = 1;
+    if (b->nT && !serial) {                 /* writes into a texture the block reads (its own or an earlier primitive's) */
+        for (i = 0; i < nF && !self; i++) if (g_mkC[g_lsF[i]] == g_cstamp) self = 1;
+        for (i = 0; i < nZ && !self; i++) if (g_mkC[g_lsZ[i]] == g_cstamp) self = 1;
+        /* A sprite reading its own frame buffer only ahead of where it draws reads, in drawing order, what was there
+         * before it: it is drawn by the band threads from a copy of its texture pages (sprite_reads_ahead). */
+        if (self && !(type == 6 && sprite_reads_ahead(d, &S.q[0], &S.q[1], x0, y0, x1, y1) && snap_begin(nT))) serial = 1;
+    }
     if (serial) {                           /* drawn here, alone, after everything before it */
         bands_wait(g_dl_pend);
         run_prim(&g_band_all, d, type, S.q);
         g_st_serial++;
         return;
+    }
+    if (self) {                             /* everything before it is done and its texture is copied: a block of its own */
+        state_new();
+        b = &g_sb[g_sb_cur];
+        d = &b->d;
+        b->d.tx.mem = g_snap;
+        nT = 0;                             /* it reads the copy, which no later write touches */
+        g_dirty = 1;                        /* the next primitive reads local memory again */
+        g_st_snap++;
     }
     /* (a page in the current block's texture is not among these pages, or the primitive would be drawn alone) */
     for (i = 0; i < nF; i++) {
@@ -996,12 +1085,7 @@ static void bands_dispatch(int type) {
         for (i = 0; i < nZ && !hit; i++) hit = g_mkX[g_lsZ[i]] == g_trx_stamp;
         if (hit) g_trx_wait = seq;
     }
-    c = &g_dl[g_dl_pend & (DL_SIZE - 1)];
-    c->type = type; c->y0 = y0; c->y1 = y1; c->st = g_sb_cur;
-    memcpy(c->v, S.q, sizeof c->v);
-    g_dl_pend = seq;
-    g_st_cmds++;
-    if (g_dl_pend - g_dl_head >= 16) bands_publish();   /* handed over in groups; gs_bands_flush hands over the rest */
+    push_cmd(type, y0, y1, seq);
 }
 
 static void do_draw(int type) {
@@ -1086,8 +1170,9 @@ long long gs_bands_sync(void) {
     return w1.QuadPart - w0.QuadPart;
 }
 
-/* statistics since the last call: band threads' busy time (summed), commands, waits, primitives drawn alone */
-void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial) {
+/* statistics since the last call: band threads' busy time (summed), commands, waits, primitives drawn alone, sprites
+ * drawn from a copy */
+void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial, long long *snap) {
     LARGE_INTEGER f;
     LONGLONG b = 0;
     int w;
@@ -1095,8 +1180,8 @@ void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *w
     for (w = 0; w < g_nb; w++) { b += g_bt[w].busy; g_bt[w].busy = 0; }
     *threads = g_nb ? g_nb : 1;
     *busy_ms = (double)b * 1000.0 / (double)f.QuadPart;
-    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *serial = g_st_serial;
-    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = 0;
+    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *serial = g_st_serial; *snap = g_st_snap;
+    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = 0;
 }
 
 static inline float bits_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }

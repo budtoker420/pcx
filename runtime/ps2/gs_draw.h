@@ -26,23 +26,24 @@ static inline uint32_t surf_off(const Surf *s, int x, int y) {
     uint32_t page = (uint32_t)((y >> s->ph_sh) * s->ppr + (x >> s->pw_sh));
     return ((((s->bp + page * 32 + (e >> 9)) & 0x3FFF) << 8) + (e & 255)) | ((e & 256) << 15);
 }
-/* the same value gs_mem_rd gives for the pixel */
-static inline uint32_t surf_rd(const Surf *s, int psm, int x, int y) {
+/* the same value gs_mem_rd gives for the pixel, from local memory or from a copy of it (mem) */
+static inline uint32_t surf_rd_in(const uint8_t *mem, const Surf *s, int psm, int x, int y) {
     uint32_t o, v;
     if (!s->loc) return 0;
     o = surf_off(s, x, y);
     switch (psm) {
-    case GS_PSMCT32: case GS_PSMZ32: return *(const uint32_t *)(g_gs_mem + o);
-    case GS_PSMCT24: case GS_PSMZ24: return *(const uint32_t *)(g_gs_mem + o) & 0xFFFFFF;
-    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return *(const uint16_t *)(g_gs_mem + o);
-    case GS_PSMT8: return g_gs_mem[o];
-    case GS_PSMT4: return (g_gs_mem[o & (SURF_NIB - 1)] >> ((o >> 23) * 4)) & 15;
-    case GS_PSMT8H: return *(const uint32_t *)(g_gs_mem + o) >> 24;
-    case GS_PSMT4HL: return (*(const uint32_t *)(g_gs_mem + o) >> 24) & 15;
-    case GS_PSMT4HH: return *(const uint32_t *)(g_gs_mem + o) >> 28;
-    default: v = *(const uint32_t *)(g_gs_mem + o); return v;
+    case GS_PSMCT32: case GS_PSMZ32: return *(const uint32_t *)(mem + o);
+    case GS_PSMCT24: case GS_PSMZ24: return *(const uint32_t *)(mem + o) & 0xFFFFFF;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return *(const uint16_t *)(mem + o);
+    case GS_PSMT8: return mem[o];
+    case GS_PSMT4: return (mem[o & (SURF_NIB - 1)] >> ((o >> 23) * 4)) & 15;
+    case GS_PSMT8H: return *(const uint32_t *)(mem + o) >> 24;
+    case GS_PSMT4HL: return (*(const uint32_t *)(mem + o) >> 24) & 15;
+    case GS_PSMT4HH: return *(const uint32_t *)(mem + o) >> 28;
+    default: v = *(const uint32_t *)(mem + o); return v;
     }
 }
+static inline uint32_t surf_rd(const Surf *s, int psm, int x, int y) { return surf_rd_in(g_gs_mem, s, psm, x, y); }
 /* the same effect as gs_mem_wr */
 static inline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t v) {
     uint32_t o;
@@ -96,4 +97,4 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
 void gs_bands_trx_write(void);
 void gs_bands_flush(void);                                 /* the dispatching thread: hand over what is written */
 long long gs_bands_sync(void);                           /* returns the QPC ticks it waited */
-void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial);
+void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial, long long *snap);
