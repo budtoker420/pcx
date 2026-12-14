@@ -2,9 +2,9 @@
  *
  * A block is what ee_block.c caches: the instructions from an address up to a branch and its delay slot (or up to
  * MAXBODY instructions, or up to an instruction that ends a block there: SYSCALL, BREAK, COP0, an FPU compare). The
- * integer ALU, the branches and the loads and stores to main RAM and the scratchpad are x64 code; everything else
- * calls the interpreter's own C code (MMI, FPU, COP2, I/O, exceptions, the HLE kernel), so every instruction is
- * covered from the start. What the guest can observe is exactly what ee_cpu.c's one-instruction-at-a-time loop
+ * integer ALU, the branches, the loads and stores to main RAM and the scratchpad, the common MMI ops and VU0 macro
+ * mode while VU0 is idle are x64 code (or direct calls into vu.c); everything else calls the interpreter's own C
+ * code (other MMI, FPU, I/O, exceptions, the HLE kernel), so every instruction is covered from the start. What the guest can observe is exactly what ee_cpu.c's one-instruction-at-a-time loop
  * gives (and so what ee_block.c gives):
  *  - one cycle and one COP0 Count tick per instruction; both are brought up to date before every call out (the
  *    called code may look at them) and when the generated code returns;
@@ -173,6 +173,27 @@ static void jx_div(uint32_t op) {   /* DIV, DIVU (as ee_cpu.c) */
     }
     e->lo.sd[0] = q; e->hi.sd[0] = r;
 }
+/* a load that missed RAM and the scratchpad: when it reads a plain register (INTC, DMAC) or RAM through another
+ * segment (ee_read_is_pure), nothing it reads can depend on the cycle count, so it needs no state brought up to
+ * date; the access is aligned (checked before). 1 if done, 0 for the interpreter. */
+static int jx_ld_io(uint32_t op, uint32_t va) {
+    int rt = (op >> 16) & 31;
+    if (!ee_read_is_pure(va)) return 0;
+    switch (op >> 26) {
+    case 32: g_ee.r[rt].d[0] = (uint64_t)(int64_t)(int8_t)ee_rd(va, 1); break;     /* LB */
+    case 33: g_ee.r[rt].d[0] = (uint64_t)(int64_t)(int16_t)ee_rd(va, 2); break;    /* LH */
+    case 35: g_ee.r[rt].d[0] = (uint64_t)(int64_t)(int32_t)ee_rd(va, 4); break;    /* LW */
+    case 36: g_ee.r[rt].d[0] = (uint8_t)ee_rd(va, 1); break;                       /* LBU */
+    case 37: g_ee.r[rt].d[0] = (uint16_t)ee_rd(va, 2); break;                      /* LHU */
+    case 39: g_ee.r[rt].d[0] = (uint32_t)ee_rd(va, 4); break;                      /* LWU */
+    case 55: g_ee.r[rt].d[0] = ee_rd(va, 8); break;                                /* LD */
+    case 49: g_ee.fpr[rt] = (uint32_t)ee_rd(va, 4); break;                         /* LWC1 */
+    default: return 0;
+    }
+    return 1;
+}
+static void jx_vu_lower(uint32_t op) { g_impure++; vu_macro_lower(op); }   /* PCX_EE_CHECK: VU0 data memory is not compared */
+
 /* PCX_EE_CHECK: what a block stores is noted first, so it can be taken back */
 typedef struct { uint8_t *p; int size; uint8_t old[16]; } LogEnt;
 #define MAXLOG 4096
@@ -193,15 +214,16 @@ typedef struct { uint32_t pc, op; int cls; } Ins;
 enum { K_PLAIN, K_BRANCH, K_TERM };
 
 typedef struct { int slot, dyn; uint32_t next; } Ctx;   /* a delay slot, and where its branch goes: r14d or next */
-enum { CK_MEM, CK_HIT, CK_LOOP, CK_SELF, CK_MISS, CK_DMISS };
-enum { M_LB, M_LBU, M_LH, M_LHU, M_LW, M_LWU, M_LD, M_LQ, M_LWC1, M_SB, M_SH, M_SW, M_SD, M_SQ, M_SWC1 };
-static const int g_msize[] = { 1, 1, 2, 2, 4, 4, 8, 16, 4, 1, 2, 4, 8, 16, 4 };
+enum { CK_MEM, CK_HIT, CK_LOOP, CK_SELF, CK_MISS, CK_DMISS, CK_CALL };
+enum { M_LB, M_LBU, M_LH, M_LHU, M_LW, M_LWU, M_LD, M_LQ, M_LWC1, M_LQC2, M_SB, M_SH, M_SW, M_SD, M_SQ, M_SWC1, M_SQC2 };
+static const int g_msize[] = { 1, 1, 2, 2, 4, 4, 8, 16, 4, 16, 1, 2, 4, 8, 16, 4, 16 };
 #define M_STORE(m) ((m) >= M_SB)
+#define M_Q(m) ((m) == M_LQ || (m) == M_SQ || (m) == M_LQC2 || (m) == M_SQC2)   /* 128 bits, the address rounded down */
 typedef struct {
     int kind;
     uint8_t *from, *back;      /* the jump to patch to the cold code; where to go on (NULL: the run ends) */
     uint32_t pc, op, t;        /* the instruction; CK_LOOP/CK_SELF: the target (unless tdyn), CK_MISS: the next pc */
-    int k, mk, tdyn;
+    int k, mk, tdyn;           /* mk: the access (CK_MEM, CK_HIT) or the call out (CK_CALL) */
     Ctx ctx;
 } Cold;
 #define MAXCOLD 400
@@ -263,6 +285,16 @@ static void call_sync(Gen *g, int fn, uint32_t op) {
     g->k = 0;
 }
 
+#define VF(n) glob(g_vu[0].vf[n])
+/* COP2 transfers and operations wait for a running VU0 micro program first (vu0_wait): while VU0 runs, the cold path
+ * calls the interpreter's routine (fn) with the state brought up to date; c->back is set by the caller */
+static Cold *vu0_idle(Gen *g, int fn, uint32_t op) {
+    alu_mi(&g->e, 0, X_CMP, glob(&g_vu[0].running), 0);
+    Cold *c = cold(g, CK_CALL, jcc(&g->e, CC_NE));
+    c->op = op; c->mk = fn;
+    return c;
+}
+
 /* the load or store mk with the address [base + index + disp] */
 static void access(Gen *g, int mk, int rt, int base, int index, int32_t disp) {
     Em *e = &g->e;
@@ -283,6 +315,8 @@ static void access(Gen *g, int mk, int rt, int base, int index, int32_t disp) {
     case M_LD: mem(e, 1, 0x8B, RCX, base, index, disp); st64(e, GPR(rt), RCX); break;
     case M_LQ: mem(e, 0, 0x0F10, 0, base, index, disp); mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rt)); break;
     case M_LWC1: mem(e, 0, 0x8B, RCX, base, index, disp); st32(e, FPR(rt), RCX); break;
+    case M_LQC2: mem(e, 0, 0x0F10, 0, base, index, disp); mem(e, 0, 0x0F11, 0, RBX, -1, VF(rt)); break;
+    case M_SQC2: mem(e, 0, 0x0F10, 0, RBX, -1, VF(rt)); mem(e, 0, 0x0F11, 0, base, index, disp); break;
     case M_SB: ld32(e, RCX, GPR(rt)); mem(e, 0, 0x88, RCX, base, index, disp); break;
     case M_SH: ld32(e, RCX, GPR(rt)); e1(e, 0x66); mem(e, 0, 0x89, RCX, base, index, disp); break;
     case M_SW: ld32(e, RCX, GPR(rt)); mem(e, 0, 0x89, RCX, base, index, disp); break;
@@ -297,8 +331,9 @@ static void access(Gen *g, int mk, int rt, int base, int index, int32_t disp) {
  * that code was built from drops that code and ends the run after the store. */
 static void gen_mem(Gen *g, int mk, uint32_t op) {
     Em *e = &g->e;
-    int rs = (op >> 21) & 31, rt = (op >> 16) & 31, size = g_msize[mk], q = mk == M_LQ || mk == M_SQ;
+    int rs = (op >> 21) & 31, rt = (op >> 16) & 31, size = g_msize[mk], q = M_Q(mk);
     int32_t imm = (int16_t)op;
+    Cold *w = mk == M_LQC2 || mk == M_SQC2 ? vu0_idle(g, mk == M_LQC2 ? TF_LQC2 : TF_SQC2, op) : NULL;
     if (rs) { ld32(e, RAX, GPR(rs)); if (imm) alu_ri(e, 0, X_ADD, RAX, imm); }
     else movi32(e, RAX, (uint32_t)imm);
     e1(e, 0xA9); e4(e, 0x5E000000u | (q ? 0u : (uint32_t)(size - 1)));   /* test eax, imm32 */
@@ -316,11 +351,12 @@ static void gen_mem(Gen *g, int mk, uint32_t op) {
         h->op = op; h->mk = mk;
     }
     c->back = e->p;
+    if (w) w->back = e->p;
 }
 
 static void gen_cold_mem(Gen *g, Cold *c) {
     Em *e = &g->e;
-    int size = g_msize[c->mk], q = c->mk == M_LQ || c->mk == M_SQ, rt = (c->op >> 16) & 31;
+    int size = g_msize[c->mk], q = M_Q(c->mk), rt = (c->op >> 16) & 31;
     uint8_t *gen1 = NULL, *gen2;
     if (!q && size > 1) { e1(e, 0xA9); e4(e, (uint32_t)(size - 1)); gen1 = jcc(e, CC_NE); }   /* unaligned: an exception */
     mov_rr(e, 0, RCX, RAX);
@@ -330,8 +366,15 @@ static void gen_cold_mem(Gen *g, Cold *c) {
     alu_ri(e, 0, X_AND, RAX, q ? 0x3FF0 : 0x3FFF);                /* the scratchpad */
     access(g, c->mk, rt, RBX, RAX, glob(g_ee_spr));
     jmp_to(e, c->back);
-    if (gen1) patch(gen1, e->p);
     patch(gen2, e->p);
+    if (!q && !M_STORE(c->mk)) {   /* a plain register: eax is still the address */
+        movi32(e, RCX, c->op);
+        mov_rr(e, 0, RDX, RAX);
+        call(e, (const void *)jx_ld_io);
+        test_r(e, 0, RAX);
+        jcc_to(e, CC_NE, c->back);
+    }
+    if (gen1) patch(gen1, e->p);
     thunk_call(e, TF_EXEC, &c->ctx, TK_RESUME, c->op, c->pc, c->k, 0);
     jmp_to(e, c->back);
 }
@@ -455,6 +498,14 @@ static void gen_branch(Gen *g, const Ins *bi, const Ins *s) {
         cc = (o & 1) ? CC_LE : CC_G;
         likely = o >= 22;
         break;
+    case 17: case 18:   /* BC1F, BC1T, BC1FL, BC1TL: the FPU condition bit (a compare ends a run, so a block never
+                         * starts with one pending: ee_cpu.c's fcc_wait is 0 here); BC2x: VU0 running */
+        if (rs != 8 || rt > 3) goto generic;
+        if (o == 17) { mem(e, 0, 0xF7, 0, RBX, -1, OFF(fcr31)); e4(e, 0x00800000u); }   /* test dword [fcr31], imm32 */
+        else alu_mi(e, 0, X_CMP, glob(&g_vu[0].running), 0);
+        cc = (rt & 1) ? CC_E : CC_NE;
+        likely = rt >= 2;
+        break;
     case 1:   /* BLTZ, BGEZ (likely) */
         if (rt <= 3) {
             mem(e, 1, 0x83, X_CMP, RBX, -1, GPR(rs)); e1(e, 0);
@@ -463,7 +514,7 @@ static void gen_branch(Gen *g, const Ins *bi, const Ins *s) {
             break;
         }
         /* fall through: BLTZAL and the like */
-    default: {   /* through the interpreter; it leaves npc and branch_next as a taken or not taken branch does */
+    default: generic: {   /* through the interpreter; it leaves npc and branch_next as a taken or not taken branch does */
         sync_state(e, &g->ctx, b, g->k);
         g->k = 0;
         movi32(e, RCX, op);
@@ -568,6 +619,108 @@ static void gen_special(Gen *g, uint32_t op) {
     }
 }
 
+/* MMI: the moves, the logic and the packing and unpacking ops as SSE2 (both operands loaded first: legacy SSE memory
+ * operands would need 16-byte alignment); the rest calls ee_mmi(). 0 if not done here. */
+static void xop(Em *e, unsigned op, int d, int s) { e1(e, 0x66); rr(e, 0, 0x0F00 | op, d, s); }                      /* 66 0F op */
+static void xsh(Em *e, unsigned op, int ext, int x, int n) { e1(e, 0x66); rr(e, 0, 0x0F00 | op, ext, x); e1(e, (unsigned)n); }   /* shift by n */
+static int gen_mmi(Gen *g, uint32_t op) {
+    Em *e = &g->e;
+    int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31, f = op & 63;
+    unsigned x = 0;   /* 66 0F x xmm0, xmm1 */
+    int sw = 0, sp = 0;   /* sw: xmm0 = rt, xmm1 = rs (else the other way); sp: one of the special cases below */
+    switch (f) {
+    case 16: if (rd) { ld64(e, RAX, OFF(hi) + 8); st64(e, GPR(rd), RAX); } return 1;   /* MFHI1 */
+    case 18: if (rd) { ld64(e, RAX, OFF(lo) + 8); st64(e, GPR(rd), RAX); } return 1;   /* MFLO1 */
+    case 17: get64(e, RAX, rs); st64(e, OFF(hi) + 8, RAX); return 1;                    /* MTHI1 */
+    case 19: get64(e, RAX, rs); st64(e, OFF(lo) + 8, RAX); return 1;                    /* MTLO1 */
+    case 8:   /* MMI0 */
+        switch (sa) {
+        case 0: x = 0xFE; break;   /* PADDW */
+        case 1: x = 0xFA; break;   /* PSUBW */
+        case 4: x = 0xFD; break;   /* PADDH */
+        case 5: x = 0xF9; break;   /* PSUBH */
+        case 8: x = 0xFC; break;   /* PADDB */
+        case 9: x = 0xF8; break;   /* PSUBB */
+        case 18: x = 0x62; sw = 1; break;   /* PEXTLW: punpckldq rt, rs */
+        case 22: x = 0x61; sw = 1; break;   /* PEXTLH */
+        case 26: x = 0x60; sw = 1; break;   /* PEXTLB */
+        case 19: case 23: case 27: sw = 1; sp = sa; break;   /* PPACW, PPACH, PPACB */
+        default: return 0;
+        }
+        break;
+    case 40:   /* MMI1 */
+        switch (sa) {
+        case 18: x = 0x6A; sw = 1; break;   /* PEXTUW: punpckhdq rt, rs */
+        case 22: x = 0x69; sw = 1; break;   /* PEXTUH */
+        case 26: x = 0x68; sw = 1; break;   /* PEXTUB */
+        default: return 0;
+        }
+        break;
+    case 9:   /* MMI2 */
+        switch (sa) {
+        case 8: case 9: sp = 100 + sa; break;   /* PMFHI, PMFLO */
+        case 14: x = 0x6C; sw = 1; break;   /* PCPYLD: punpcklqdq rt, rs */
+        case 18: x = 0xDB; break;   /* PAND */
+        case 19: x = 0xEF; break;   /* PXOR */
+        default: return 0;
+        }
+        break;
+    case 41:   /* MMI3 */
+        switch (sa) {
+        case 14: x = 0x6D; break;   /* PCPYUD: punpckhqdq rs, rt */
+        case 18: x = 0xEB; break;   /* POR */
+        case 19: sp = 200; break;   /* PNOR */
+        case 27: sp = 201; break;   /* PCPYH */
+        default: return 0;
+        }
+        break;
+    default: return 0;
+    }
+    if (!rd) return 1;   /* these only write rd */
+    if (sp == 108 || sp == 109) { mem(e, 0, 0x0F10, 0, RBX, -1, sp == 108 ? OFF(hi) : OFF(lo)); mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd)); return 1; }
+    mem(e, 0, 0x0F10, 0, RBX, -1, GPR(sw ? rt : rs));
+    if (sp != 201) mem(e, 0, 0x0F10, 1, RBX, -1, GPR(sw ? rs : rt));
+    switch (sp) {
+    case 0: xop(e, x, 0, 1); break;
+    case 19: rr(e, 0, 0x0FC6, 0, 1); e1(e, 0x88); break;   /* PPACW: shufps xmm0, xmm1, 0x88: rt.w0, rt.w2, rs.w0, rs.w2 */
+    case 23:   /* PPACH: the even halfwords, sign-extended to words, packed (never saturates) */
+        xsh(e, 0x72, 6, 0, 16); xsh(e, 0x72, 4, 0, 16); xsh(e, 0x72, 6, 1, 16); xsh(e, 0x72, 4, 1, 16); xop(e, 0x6B, 0, 1); break;
+    case 27:   /* PPACB: the even bytes the same way */
+        xsh(e, 0x71, 6, 0, 8); xsh(e, 0x71, 4, 0, 8); xsh(e, 0x71, 6, 1, 8); xsh(e, 0x71, 4, 1, 8); xop(e, 0x63, 0, 1); break;
+    case 200: xop(e, 0xEB, 0, 1); xop(e, 0x76, 1, 1); xop(e, 0xEF, 0, 1); break;   /* por, pcmpeqd (all ones), pxor */
+    case 201:   /* PCPYH: halfword 0 and 4 of rt across each half (pshuflw, pshufhw) */
+        mem(e, 0, 0x0F10, 0, RBX, -1, GPR(rt));
+        e1(e, 0xF2); rr(e, 0, 0x0F70, 0, 0); e1(e, 0); e1(e, 0xF3); rr(e, 0, 0x0F70, 0, 0); e1(e, 0); break;
+    }
+    mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd));
+    return 1;
+}
+
+/* COP2 (VU0 macro mode): transfers and operations wait until VU0 is idle (vu0_idle), then QMFC2/QMTC2 are copies and
+ * the rest calls vu.c directly (none of it looks at the EE state); VCALLMS(R), and CTC2 to FBRST or CMSAR1 (they
+ * start or stop micro programs) go through the interpreter */
+static void gen_cop2(Gen *g, uint32_t op) {
+    Em *e = &g->e;
+    int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, f = op & 63, sh = (op >> 6) & 31;
+    Cold *c = NULL;
+    if (rs >= 16) {
+        if (f == 0x38 || f == 0x39) { call_sync(g, TF_COP2, op); return; }
+        c = vu0_idle(g, TF_COP2, op);
+        movi32(e, RCX, op);
+        if (f < 0x30 || (f >= 0x3C && sh < 12)) call(e, (const void *)vu_macro_upper);
+        else call(e, g_check ? (const void *)jx_vu_lower : (const void *)vu_macro_lower);
+    } else if (rs == 1 || rs == 2 || rs == 5 || (rs == 6 && rd != 28 && rd != 31)) {
+        if (!(op & 1)) c = vu0_idle(g, TF_COP2, op);   /* the I bit skips the interlock */
+        switch (rs) {
+        case 1: if (rt) { mem(e, 0, 0x0F10, 0, RBX, -1, VF(rd)); mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rt)); } break;   /* QMFC2 */
+        case 5: if (rd) { mem(e, 0, 0x0F10, 0, RBX, -1, GPR(rt)); mem(e, 0, 0x0F11, 0, RBX, -1, VF(rd)); } break;   /* QMTC2 */
+        case 2: if (rt) { movi32(e, RCX, (uint32_t)rd); call(e, (const void *)vu0_cfc); put32(e, rt); } break;     /* CFC2 */
+        case 6: movi32(e, RCX, (uint32_t)rd); get32(e, RDX, rt); call(e, (const void *)vu0_ctc); break;            /* CTC2 */
+        }
+    } else { call_sync(g, TF_COP2, op); return; }
+    if (c) c->back = e->p;
+}
+
 static void gen_plain(Gen *g, uint32_t op) {
     Em *e = &g->e;
     int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, o = op >> 26;
@@ -591,8 +744,8 @@ static void gen_plain(Gen *g, uint32_t op) {
         if (rs == 16) { movi32(e, RCX, op); call(e, (const void *)ee_fpu_s); return; }   /* not a compare: those end a block */
         if (rs == 20) { movi32(e, RCX, op); call(e, (const void *)ee_fpu_w); return; }
         call_sync(g, TF_EXEC, op); return;
-    case 18: call_sync(g, TF_COP2, op); return;
-    case 28: st32i(e, glob(&g_ee_ipc), g->pc); movi32(e, RCX, op); call(e, (const void *)ee_mmi); return;
+    case 18: gen_cop2(g, op); return;
+    case 28: if (gen_mmi(g, op)) return; st32i(e, glob(&g_ee_ipc), g->pc); movi32(e, RCX, op); call(e, (const void *)ee_mmi); return;
     case 30: if (rt) gen_mem(g, M_LQ, op); return;   /* LQ to r0 does nothing at all */
     case 31: gen_mem(g, M_SQ, op); return;
     case 32: case 33: case 35: case 36: case 37: case 39: case 55: {
@@ -608,8 +761,8 @@ static void gen_plain(Gen *g, uint32_t op) {
     case 49: gen_mem(g, M_LWC1, op); return;
     case 57: gen_mem(g, M_SWC1, op); return;
     case 47: case 51: return;   /* CACHE, PREF */
-    case 54: call_sync(g, TF_LQC2, op); return;
-    case 62: call_sync(g, TF_SQC2, op); return;
+    case 54: if (rt) gen_mem(g, M_LQC2, op); else call_sync(g, TF_LQC2, op); return;
+    case 62: gen_mem(g, M_SQC2, op); return;
     default: break;
     }
     call_sync(g, TF_EXEC, op);
@@ -658,6 +811,7 @@ static void gen_cold(Gen *g, Cold *c) {
         jmp_to(e, g_exit);
         return;
     case CK_MISS: movi32(e, RCX, c->t); jmp_to(e, g_miss); return;
+    case CK_CALL: thunk_call(e, c->mk, &c->ctx, TK_RESUME, c->op, c->pc, c->k, 0); jmp_to(e, c->back); return;
     case CK_DMISS: st32(e, OFF(pc), R14); mem(e, 0, 0x8D, RAX, R14, -1, 4); st32(e, OFF(npc), RAX); jmp_to(e, g_exit); return;
     }
 }
@@ -859,18 +1013,19 @@ static uint64_t g_checked, g_unchecked, g_differ;
 
 static int check_run(int n, uint32_t off, uint32_t pc) {
     static EE s_ee, j_ee;
+    static Vu s_vu, j_vu;
     static uint8_t newv[MAXLOG][16];
     EELoopHits lh_saved = g_ee_loop_hits, lh_jit;
     uint64_t imp = g_impure;
-    s_ee = g_ee;
+    s_ee = g_ee; s_vu = g_vu[0];
     g_nlog = 0;
     int n2 = g_enter(n, g_code + off);
     if (n2 == n) return n2;
     if (g_impure != imp || g_nlog > MAXLOG) { g_unchecked++; return n2; }
-    j_ee = g_ee; lh_jit = g_ee_loop_hits;
+    j_ee = g_ee; lh_jit = g_ee_loop_hits; j_vu = g_vu[0];
     for (int i = 0; i < g_nlog; i++) memcpy(newv[i], g_log[i].p, (size_t)g_log[i].size);
     for (int i = g_nlog - 1; i >= 0; i--) memcpy(g_log[i].p, g_log[i].old, (size_t)g_log[i].size);
-    g_ee = s_ee; g_ee_loop_hits = lh_saved;
+    g_ee = s_ee; g_ee_loop_hits = lh_saved; g_vu[0] = s_vu;
     int r = ee_ref_steps(n - n2, n, g_spin);
     char msg[200];
     msg[0] = 0;
@@ -890,6 +1045,12 @@ static int check_run(int n, uint32_t off, uint32_t pc) {
         if (memcmp(newv[i], g_log[i].p, (size_t)g_log[i].size))
             snprintf(msg, sizeof msg, "memory at %p (%d bytes)", (void *)g_log[i].p, g_log[i].size);
     if (!msg[0] && memcmp(&lh_jit, &g_ee_loop_hits, sizeof lh_jit)) snprintf(msg, sizeof msg, "loop counter");
+    if (!msg[0] && memcmp(&j_vu, &g_vu[0], sizeof j_vu)) {
+        const uint8_t *pa = (const uint8_t *)&j_vu, *pb = (const uint8_t *)&g_vu[0];
+        size_t o = 0;
+        while (pa[o] == pb[o]) o++;
+        snprintf(msg, sizeof msg, "VU0 state at byte %zu", o);
+    }
     g_checked++;
     if (msg[0]) {
         g_differ++;
