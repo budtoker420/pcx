@@ -42,7 +42,9 @@ baseline and never override it.
 - **README:** after every major development (a new feature, a console or
   subsystem reaching a new level, a big speed or compatibility change), update
   [README.md](README.md) in the same commit or right after, so it always
-  matches what PCX can do.
+  matches what PCX can do. Above all the "PlayStation 2 progress" section: the
+  round table, the current roadblocks (add new ones, drop fixed ones) and the
+  speed figures.
 - **Test suites:** ps1-tests and ps2autotests pass counts must not go down. Run
   the affected suite before committing a hardware change.
 
