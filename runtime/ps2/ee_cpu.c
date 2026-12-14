@@ -616,11 +616,25 @@ static void exec(uint32_t op) {
 /* ------------------------------------------------------------- the run loop
  * Loop skipping (ee_loop.c): when the same backward branch has been taken eight times in a row, one more
  * iteration is run while its instructions are recorded, and ee_loop_skip() may then apply many further
- * iterations at once, exactly. A loop that cannot be skipped is remembered (g_nope) so it is not analysed again
- * and again. PCX_NO_SPIN_SKIP=1 turns this off; a PCX_EE_TRACE run never skips, so traces stay complete. */
+ * iterations at once, exactly; a loop it has proven before is taken up again without either (ee_loop_again).
+ * A loop that cannot be skipped is remembered (g_nope) so it is not analysed again and again. A slice that
+ * starts inside the loop the last one skipped counts that loop as hit seven times already, so it is taken up at
+ * its first branch instead of after eight more iterations. When skipping happens never changes the result
+ * (what is skipped is exactly what interpreting gives), only how fast it comes.
+ * PCX_NO_SPIN_SKIP=1 turns this off; a PCX_EE_TRACE run never skips, so traces stay complete. */
 EELoopHits g_ee_loop_hits;   /* the recompiler (ee_jit.c) counts the hits inline */
 #define g_loop g_ee_loop_hits
-static struct { uint32_t t, b; int fails; } g_nope[32];
+#define NOPE_N 1024          /* direct-mapped; with 32 entries the loops of a frame kept evicting each other */
+static struct { uint32_t t, b; int fails; } g_nope[NOPE_N];
+static struct { uint32_t t, b; } g_carry;   /* the loop skipped last in this slice (b 0: none) */
+static uint32_t nope_slot(uint32_t b, uint32_t t) { uint32_t h = (b >> 2) * 0x9E3779B1u ^ (t >> 2); return (h ^ (h >> 15)) & (NOPE_N - 1); }
+
+static void loop_skipped(EE *e, uint32_t b, uint32_t t, uint64_t d) {   /* d instructions were skipped */
+    e->cycles += d;
+    e->cop0[C0_COUNT] += (uint32_t)d;
+    if (e->perf_en) { e->pcr[0] += (uint32_t)((e->perf_en & 1) * d); e->pcr[1] += (uint32_t)(((e->perf_en >> 1) & 1) * d); }
+    g_carry.b = b; g_carry.t = t;
+}
 
 static inline uint32_t begin_instr(EE *e) {   /* fetch the next instruction and advance pc/npc */
     uint8_t *ip;
@@ -649,11 +663,20 @@ static inline void run_instr(EE *e, uint32_t op) {   /* the cycle bookkeeping an
 int ee_loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
     static EELoopPath path;
     Reg128 s0[32];
-    int used = 0, k = (int)((b * 31u + t) & 31);
+    int used = 0, k = (int)nope_slot(b, t);
     if (g_loop.t != t || g_loop.b != b) { g_loop.t = t; g_loop.b = b; g_loop.hits = 1; return n; }
     if (++g_loop.hits != 8) return n;
     if (g_nope[k].t == t && g_nope[k].b == b && g_nope[k].fails >= 3) return n;
     if (e->fcc_wait || n < 64) return n;
+    {   /* proven before and still in the same run: no recording, no analysis */
+        int len, iters = ee_loop_again(b, t, n, &len);
+        if (iters > 0) {
+            uint64_t d = (uint64_t)iters * (uint64_t)len;
+            loop_skipped(e, b, t, d);
+            g_loop.hits = 0;
+            return n - (int)d;
+        }
+    }
     memcpy(s0, e->r, sizeof s0);
     path.len = 0;
     for (;;) {   /* one more iteration, recorded; it ends when the same branch is taken again */
@@ -675,9 +698,7 @@ int ee_loop_hit(EE *e, uint32_t b, uint32_t t, int n) {
         int iters = ee_loop_skip(&path, s0, n / path.len);
         if (iters > 0) {
             uint64_t d = (uint64_t)iters * (uint64_t)path.len;
-            e->cycles += d;
-            e->cop0[C0_COUNT] += (uint32_t)d;
-            if (e->perf_en) { e->pcr[0] += (uint32_t)((e->perf_en & 1) * d); e->pcr[1] += (uint32_t)(((e->perf_en >> 1) & 1) * d); }
+            loop_skipped(e, b, t, d);
             n -= (int)d;
             return n;
         }
@@ -703,7 +724,9 @@ void ee_run_slice(int n) {
         blocks_on = !s && ee_block_enabled();
         jit_on = blocks_on && ee_jit_enabled(spin_on);
     }
-    g_loop.t = g_loop.b = 0; g_loop.hits = 0;   /* a slice starts counting afresh */
+    if (g_carry.b) { g_loop.t = g_carry.t; g_loop.b = g_carry.b; g_loop.hits = 7; }   /* see g_carry */
+    else { g_loop.t = g_loop.b = 0; g_loop.hits = 0; }   /* a slice starts counting afresh */
+    g_carry.b = 0;
     blocks = blocks_on;
     while (n > 0 && !e->halted && !e->idle) {
         uint32_t op;
@@ -744,8 +767,10 @@ int ee_ref_steps(int k, int n, int spin) {
 }
 
 /* save states: the registers (the whole EE structure is plain data) and the loop-skip memory. The block cache
- * (ee_block.c) is dropped after a load. */
+ * (ee_block.c) is dropped after a load. The format keeps 32 entries of g_nope (its size before it grew; the
+ * table only decides which loops are analysed, never a result): the rest starts empty after a load. */
 void ee_cpu_state(StIO *s) {
-    ST(s, g_ee); ST(s, g_ee_ipc); ST(s, g_loop); ST(s, g_nope);
-    if (st_loading(s)) ee_code_dirty();
+    ST(s, g_ee); ST(s, g_ee_ipc); ST(s, g_loop);
+    st_io(s, g_nope, 32 * sizeof g_nope[0]);
+    if (st_loading(s)) { memset(g_nope + 32, 0, sizeof g_nope - 32 * sizeof g_nope[0]); g_carry.b = 0; ee_code_dirty(); }
 }

@@ -605,8 +605,14 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   applied at once: registers become `c0 + c1 * k`, the stored words get the value of iteration `k - 1`, and the cycle
   count, COP0 Count and the performance counters advance by `k` times the iteration length, so the guest cannot tell.
   The slice still ends after the same number of instructions. A loop that cannot be proven is left to the interpreter
-  and remembered, so it is not analysed again. `PCX_NO_SPIN_SKIP=1` turns it off (a `PCX_EE_TRACE` run never skips).
-  This took the interpreted instructions of the 1500-frame run from 3.6 billion to 0.9 billion.
+  and remembered (1024 entries; 32 kept in save states), so it is not analysed again. `PCX_NO_SPIN_SKIP=1` turns it off
+  (a `PCX_EE_TRACE` run never skips). This took the interpreted instructions of the 1500-frame run from 3.6 billion to
+  0.9 billion. The same loops come back every 500-cycle sub-step (the vertical-blank wait on INTC_STAT alone was about
+  4200 analyses a frame in gameplay): a proven loop that stores nothing is kept with its start registers, slopes,
+  proven length and the words it reads; hit again with the same code, the same words read and every register it names
+  at start + q x slope, it is in iteration q of the proven run and is skipped without recording or analysis. A slice
+  that starts inside the loop skipped last takes it up at its first branch instead of after eight. Neither changes what
+  is skipped, only when: loop skipping (analysis, recording, hit handling) went from about 5% of the main thread to about 1% (gameplay, screenshots identical).
 - **GS** (`gs_mem.c`, `gs_draw.c`, `pcrtc.c`): the block lookup uses shifts instead of six divisions, and the
   32-bit-per-pixel formats (CT32, CT24, Z32, Z24, nearly every pixel drawn) have a short path with constant page and block
   sizes; the PCRTC reads the displayed row block by block (`gs_read_row`); a fragment only reads the old frame buffer

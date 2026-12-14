@@ -19,8 +19,16 @@
  * Then k iterations (k at most H and at most what the slice has left) are applied: registers become c0 + c1 * k,
  * the words the loop stores get the value of iteration k - 1. It is exactly what interpreting them would give.
  * Anything not understood makes it give up (0 iterations) and the interpreter just carries on.
+ *
+ * The same loops come back every sub-step of a slice (a wait for the vertical blank or for a DMA channel is
+ * entered again after the DMAC, VU and VIF have had their turn), and analysing them each time was most of the
+ * cost. A loop that stores nothing is remembered with the start state of its proof (s1, the slopes d, the
+ * values of the words it reads and how many iterations the proof covers). When it is hit again with every
+ * word it reads unchanged, its instructions unchanged and every register at s1 + q * d for one q, it is in
+ * iteration q of the proven run, so the proof still covers the next h - q iterations (ee_loop_again).
  * Source: the MIPS III instruction definitions. PCX_NO_SPIN_SKIP=1 turns the whole thing off. */
 #include <string.h>
+#include <intrin.h>
 #include "ee_loop.h"
 #include "ee_priv.h"
 
@@ -32,6 +40,7 @@ enum { I32MIN_ = -2147483647 - 1, I32MAX_ = 2147483647 };
 #define MAXCELLS 8
 
 static int64_t g_h;          /* how many iterations (j = 0, 1, ...) every assumption made so far holds for */
+#define HMAX (1ll << 40)     /* the analysis looks this far ahead; the caller applies what its slice has room for */
 static void limit(int64_t h) { if (h < g_h) g_h = h; }
 static Aff aff(int64_t c0, int64_t c1) { Aff a; a.c0 = c0; a.c1 = c1; return a; }
 static Aff add(Aff a, Aff b) { return aff(a.c0 + b.c0, a.c1 + b.c1); }
@@ -224,6 +233,68 @@ static int sym_path(const EELoopPath *p, const int64_t *s1, const int64_t *d, Ce
     return 1;
 }
 
+/* A proven loop that stores nothing: what ee_loop_again needs to find that it is in the same proven run */
+typedef struct {
+    uint32_t b, t;                               /* the closing branch and its target; len 0: an empty entry */
+    int len, nc;
+    uint32_t regs;                               /* the registers its instructions name (rs, rt, rd fields): the others never enter the proof */
+    uint32_t pc[EE_LOOP_MAXPATH], op[EE_LOOP_MAXPATH];
+    int64_t s1[32], d[32], h;                    /* registers at the start of iteration 0 and per iteration; h iterations proven */
+    uint32_t addr[MAXCELLS]; int size[MAXCELLS]; int64_t val[MAXCELLS];   /* the words it reads, as cell_get read them */
+} Memo;
+#define NMEMO 64
+static Memo g_memo[NMEMO];
+static Memo *memo_slot(uint32_t b, uint32_t t) { return &g_memo[((b >> 2) * 31u + (t >> 2)) & (NMEMO - 1)]; }
+
+/* a word the loop reads, read again the way cell_get reads it; 0 if it cannot be read that way now */
+static int cell_now(uint32_t addr, int size, int64_t *v) {
+    uint8_t *m = ram_at(addr, size);
+    uint64_t x = 0;
+    if (m) memcpy(&x, m, (size_t)size);
+    else if (ee_read_is_pure(addr)) x = ee_rd(addr, size);
+    else return 0;
+    *v = size == 4 ? sext32((int64_t)x) : (int64_t)x;
+    return 1;
+}
+
+int ee_loop_again(uint32_t b, uint32_t t, int n, int *len) {
+    Memo *m = memo_slot(b, t);
+    int64_t q = -1;
+    if (!m->len || m->b != b || m->t != t || n / m->len < 2) return 0;
+    for (int i = 0; i < m->len; i++) {   /* the same instructions */
+        const uint8_t *w = ram_at(m->pc[i], 4);
+        if (!w || memcmp(w, &m->op[i], 4)) return 0;
+    }
+    for (int k = 0; k < m->nc; k++) {    /* the same values in what it reads */
+        int64_t v;
+        if (!cell_now(m->addr[k], m->size[k], &v) || v != m->val[k]) return 0;
+    }
+    for (uint32_t rm = m->regs; rm; rm &= rm - 1) {   /* every register it names at s1 + q * d, for the same q */
+        unsigned long r;
+        _BitScanForward(&r, rm);
+        int64_t dl = (int64_t)(g_ee.r[r].d[0] - (uint64_t)m->s1[r]);
+        if (!m->d[r]) { if (dl) return 0; continue; }
+        if (q < 0) {
+            if (dl < -BIG || dl > BIG || dl % m->d[r]) return 0;
+            q = dl / m->d[r];
+            if (q < 0) return 0;
+        } else if ((uint64_t)m->s1[r] + (uint64_t)q * (uint64_t)m->d[r] != g_ee.r[r].d[0]) return 0;
+    }
+    if (q < 0) q = 0;
+    if (q > m->h - 2) return 0;          /* fewer than two proven iterations left */
+    {
+        int64_t k = m->h - q;
+        if (k > n / m->len) k = n / m->len;
+        for (uint32_t rm = m->regs; rm; rm &= rm - 1) {   /* the others: slope 0 (the induction closes), unchanged */
+            unsigned long r;
+            _BitScanForward(&r, rm);
+            g_ee.r[r].d[0] = (uint64_t)m->s1[r] + (uint64_t)(q + k) * (uint64_t)m->d[r];
+        }
+        *len = m->len;
+        return (int)k;
+    }
+}
+
 int ee_loop_skip(const EELoopPath *p, const Reg128 *s0, int max_iters) {
     int64_t s1[32], d[32];
     Cell cells[MAXCELLS];
@@ -233,7 +304,7 @@ int ee_loop_skip(const EELoopPath *p, const Reg128 *s0, int max_iters) {
     for (int r = 0; r < 32; r++) { s1[r] = (int64_t)g_ee.r[r].d[0]; d[r] = (int64_t)((uint64_t)s1[r] - s0[r].d[0]); }
     for (pass = 0; pass < 4 && !ok; pass++) {   /* the slope of a word the loop reads and writes is found by iterating */
         int changed = 0;
-        g_h = max_iters;
+        g_h = HMAX;   /* the whole proven run (limit() only lowers it): applied below up to max_iters, remembered whole */
         if (!sym_path(p, s1, d, cells, &nc, f)) return 0;
         for (int k = 0; k < nc; k++)
             if (cells[k].stored && cells[k].ldinit) {
@@ -255,7 +326,23 @@ int ee_loop_skip(const EELoopPath *p, const Reg128 *s0, int max_iters) {
     if (g_h < 1) return 0;       /* an assumption fails already in the first iteration */
     if (g_h < 2) return -1;      /* understood, but the loop is about to change direction */
     {
-        int64_t m = g_h;      /* iterations to apply */
+        int k, stores = 0;
+        for (k = 0; k < nc; k++) stores |= cells[k].stored;
+        for (k = 0; k < p->len && ram_at(p->pc[k], 4); k++) {}
+        if (!stores && k == p->len) {   /* remember it (ee_loop_again) */
+            Memo *mm = memo_slot(p->pc[p->len - 1], p->pc[1]);
+            mm->b = p->pc[p->len - 1]; mm->t = p->pc[1]; mm->len = p->len; mm->nc = nc; mm->h = g_h;
+            mm->regs = 0;
+            for (k = 0; k < p->len; k++) mm->regs |= 1u << ((p->op[k] >> 21) & 31) | 1u << ((p->op[k] >> 16) & 31) | 1u << ((p->op[k] >> 11) & 31);
+            mm->regs &= ~1u;
+            memcpy(mm->pc, p->pc, sizeof mm->pc[0] * (size_t)p->len);
+            memcpy(mm->op, p->op, sizeof mm->op[0] * (size_t)p->len);
+            memcpy(mm->s1, s1, sizeof s1); memcpy(mm->d, d, sizeof d);
+            for (k = 0; k < nc; k++) { mm->addr[k] = cells[k].addr; mm->size[k] = cells[k].size; mm->val[k] = cells[k].y1; }
+        }
+    }
+    {
+        int64_t m = g_h < max_iters ? g_h : max_iters;   /* iterations to apply */
         for (int k = 0; k < nc; k++) {
             Cell *c = &cells[k];
             if (!c->stored) continue;
