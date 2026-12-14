@@ -714,6 +714,17 @@ static uint64_t bands_min_done(void) {
     return m;
 }
 
+/* The thread that syncs (gs_bands_sync, the EE at a PCRTC read-out) sleeps on an event that the band thread which gets
+ * there sets, instead of polling with SwitchToThread / Sleep(0), which kept a core busy that the band threads need on a
+ * loaded machine. The dispatching thread's waits (bands_wait) are short and frequent, so it polls: a wake-up costs more. */
+static volatile LONG g_sw_on;
+static volatile uint64_t g_sw_want;
+static HANDLE g_sw_ev;
+
+static void bw_check(void) {                /* a band thread, after it moved on: wake the syncing thread if this is it */
+    if (g_sw_on && bands_min_done() >= g_sw_want && InterlockedExchange(&g_sw_on, 0)) SetEvent(g_sw_ev);
+}
+
 static void bands_publish(void) {
     int w;
     g_dl_head = g_dl_pend;
@@ -750,6 +761,8 @@ static DWORD WINAPI band_main(LPVOID arg) {
         LARGE_INTEGER b0, b1;
         if (i == h) {                       /* nothing to do: spin a little, then sleep until the next publish */
             int spins;
+            _mm_mfence();                   /* our count is out before we look at g_sw_on (see gs_bands_sync) */
+            bw_check();
             for (spins = 0; spins < BAND_SPIN && g_dl_head == i; spins++) _mm_pause();
             if (g_dl_head == i) {
                 InterlockedExchange(&me->asleep, 1);    /* a full barrier: the publisher sees the flag or we see its position */
@@ -763,6 +776,7 @@ static DWORD WINAPI band_main(LPVOID arg) {
             const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
             if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v);
             me->done = ++i;
+            if (g_sw_on) bw_check();        /* no fence here: a missed look is caught at the end of the batch */
         }
         QueryPerformanceCounter(&b1);
         me->busy += b1.QuadPart - b0.QuadPart;
@@ -784,6 +798,7 @@ static void bands_start(void) {
     g_dl = (Cmd *)_aligned_malloc(sizeof(Cmd) * DL_SIZE, 64);
     g_sb = (StateBlk *)_aligned_malloc(sizeof(StateBlk) * SB_N, 64);
     if (!g_dl || !g_sb) return;
+    g_sw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);   /* none: gs_bands_sync only spins */
     for (y = 0; y < 2048; y++) g_rowown[y] = (uint8_t)((y >> BAND_SH) % n);
     for (w = 0; w < n; w++) {
         g_band[w].all = 0; g_band[w].w = w;
@@ -1251,10 +1266,12 @@ long long gs_bands_sync(void) {
     target = g_dl_head;
     if (bands_min_done() >= target) return 0;
     QueryPerformanceCounter(&w0);
-    while (bands_min_done() < target) {
-        if (++spins < 4000) _mm_pause();
-        else if (spins < 20000) SwitchToThread();
-        else Sleep(0);
+    while (bands_min_done() < target) {     /* spin a little, then sleep until the band threads get there */
+        if (++spins < 4000 || !g_sw_ev) { _mm_pause(); continue; }
+        g_sw_want = target;
+        InterlockedExchange(&g_sw_on, 1);   /* a full barrier: a band thread sees the flag or we see its count */
+        if (bands_min_done() < target) WaitForSingleObject(g_sw_ev, 2);
+        InterlockedExchange(&g_sw_on, 0);
     }
     QueryPerformanceCounter(&w1);
     return w1.QuadPart - w0.QuadPart;

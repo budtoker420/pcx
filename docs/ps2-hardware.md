@@ -658,8 +658,8 @@ That holds as long as no thread touches memory another thread writes at the same
 | PCRTC read-out, local-to-host, `gs_sync` | wait for all drawing |
 | Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
 
-`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, primitives, waits and primitives
-drawn alone.
+`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, primitives, waits, primitives
+drawn alone and sprites drawn from a copy.
 
 Measured on the test disc's 3600-frame boot (`--fast`, one machine, other work running, so +-10%): GS thread busy
 56 -> 25 ms per VBlank, the EE waiting for it 26 -> 2 ms, 17.6 -> 22 pictures/s, 155 -> 130 s wall. 2, 4 and 8
@@ -667,6 +667,21 @@ threads land within a few seconds of the default; 15 (more threads than free cor
 setting up primitives (~25 ms) and the EE (~40 ms) are now the limit, not the drawing. A band thread spins 2000 pauses
 before it sleeps: 300 was clearly slower (wake-ups), 20000 the same as 2000. Each case gave the same screenshots as
 the single thread.
+
+The EE waits for the GS thread and the band threads only at a sync (PCRTC read-out once per VBlank, local-to-host,
+save states): it spins 4000 pauses, then sleeps on an event that the last thread to get there sets (it polled with
+SwitchToThread and Sleep(1)/Sleep(0) before, which kept a core busy). The GS thread's own waits for the band threads
+are short and frequent and still poll: an event there was slower. The producer wakes a sleeping GS thread once per
+sleep, not at every publish.
+
+Set-up and page tracking (later): a set-up block is built only when a register it reads changes; a block's pages are
+checked once from its fifth primitive (block mode); sprites reading ahead in their own frame buffer draw from a copy.
+Against the code before these, back to back on a quiet machine (runs within 5%): 3000 frames of gameplay from a save
+state, GS thread busy 20.7 -> 12.4 ms per VBlank, the EE waiting for it 4.9 -> 2.1 ms, 95 -> 82 s wall, the EE's
+waiting 14.8% -> 7.3% of its samples (`PSX_PROFILE`); the 3600-frame boot, GS thread busy 19.0 -> 12.1 ms, the EE
+waiting 4.2 -> 1.7 ms, 25.6 -> 30.7 pictures/s, 88 -> 73 s wall. The event wait alone measured the same as the
+polling on a quiet machine. The rest of the EE's wait is the GS thread finishing the frame before the read-out:
+removing it would mean reading out a frame later.
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 

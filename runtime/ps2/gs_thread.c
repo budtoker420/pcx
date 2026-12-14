@@ -35,9 +35,19 @@ static volatile uint64_t g_tail;                  /* published by the worker: en
 static uint64_t g_pend;                           /* the producer's own write position (>= g_head) */
 static volatile LONG g_asleep;                    /* the worker is waiting on g_wake */
 static HANDLE g_wake;
+static volatile LONG g_mwait;                     /* the main thread is waiting on g_done for g_tail to reach g_mwant */
+static volatile uint64_t g_mwant;
+static HANDLE g_done;
 static volatile LONGLONG g_busy_q;                /* QPC ticks the worker spent applying writes (stats only) */
 static LONGLONG g_wait_q;                         /* QPC ticks the main thread spent in wait_for (stats only) */
 static int g_mode;                                /* 0 not started, 1 threaded, 2 off (inline) */
+
+/* the worker says how far it has got, and wakes the main thread if it is waiting for that */
+static void tail_out(uint64_t t) {
+    g_tail = t;
+    _mm_mfence();                                 /* g_tail is out before we look at g_mwait (see wait_for) */
+    if (g_mwait && t >= g_mwant && InterlockedExchange(&g_mwait, 0)) SetEvent(g_done);
+}
 
 static DWORD WINAPI worker(LPVOID arg) {
     uint64_t t = 0;
@@ -47,7 +57,7 @@ static DWORD WINAPI worker(LPVOID arg) {
         if (t == h) {                             /* nothing to do: say how far we are, then wait for more */
             int spins;
             gs_bands_flush();                     /* the drawing it queued goes to the band threads first (gs_draw.c) */
-            g_tail = t;
+            tail_out(t);
             for (spins = 0; spins < 20000 && g_head == t; spins++) _mm_pause();
             if (g_head == t) {
                 InterlockedExchange(&g_asleep, 1);    /* a full barrier: the producer sees g_asleep or we see its g_head */
@@ -62,7 +72,7 @@ static DWORD WINAPI worker(LPVOID arg) {
             const Ent *e = &g_q[t & (QSIZE - 1)];
             gs_exec_reg((int)e->reg, e->v);
             t++;
-            if (!(t & 255)) { gs_bands_flush(); g_tail = t; }
+            if (!(t & 255)) { gs_bands_flush(); tail_out(t); }
         }
         QueryPerformanceCounter(&b1);
         g_busy_q += b1.QuadPart - b0.QuadPart;
@@ -73,7 +83,7 @@ static DWORD WINAPI worker(LPVOID arg) {
 static void publish(void) {
     g_head = g_pend;
     _mm_mfence();                                 /* the position is out before we look at g_asleep (see the worker) */
-    if (g_asleep) SetEvent(g_wake);
+    if (g_asleep && InterlockedExchange(&g_asleep, 0)) SetEvent(g_wake);   /* once per sleep, not at every publish */
 }
 
 static void start(void) {
@@ -81,22 +91,26 @@ static void start(void) {
     g_mode = 2;
     if (e && *e == '0') return;
     g_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!g_wake) return;
+    g_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_wake || !g_done) return;
     if (!CreateThread(NULL, 0, worker, NULL, 0, NULL)) return;
     g_mode = 1;
 }
 
-/* wait for the worker to get through everything published; spin first, then give the processor away */
+/* Wait for the worker to get through everything published: spin a little, then sleep until the worker says it has
+ * got there (tail_out), so the main thread wakes as soon as it is done instead of at the next scheduler tick (a Sleep(1)
+ * here overslept by up to a millisecond each time). The 2 ms timeout only guards against a lost wake-up. */
 static void wait_for(uint64_t target_tail_at_least) {
     unsigned spins = 0;
     LARGE_INTEGER w0, w1;
     if (g_tail >= target_tail_at_least) return;
     QueryPerformanceCounter(&w0);
     while (g_tail < target_tail_at_least) {
-        if (g_asleep) SetEvent(g_wake);
-        if (++spins < 4000) _mm_pause();
-        else if (spins < 20000) SwitchToThread();
-        else Sleep(1);
+        if (++spins < 4000) { _mm_pause(); continue; }
+        g_mwant = target_tail_at_least;
+        InterlockedExchange(&g_mwait, 1);         /* a full barrier: the worker sees g_mwait or we see its g_tail */
+        if (g_tail < target_tail_at_least) WaitForSingleObject(g_done, 2);
+        InterlockedExchange(&g_mwait, 0);
     }
     QueryPerformanceCounter(&w1);
     g_wait_q += w1.QuadPart - w0.QuadPart;
