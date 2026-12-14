@@ -111,14 +111,14 @@ static void pend_add(Vu *u, int kind, uint32_t mac, int clip, uint64_t rdy) {
     VuPend *p = &u->pq[(u->pq_head + u->pq_n++) & 15];
     p->rdy = rdy; p->kind = (uint8_t)kind; p->mac = (uint16_t)mac; p->clip = (uint8_t)clip;
 }
-static void apply_mac(Vu *u, uint32_t mac) {
+static __forceinline void apply_mac(Vu *u, uint32_t mac) {
     u->mac = mac & 0xFFFF;
     uint32_t any = 0;   /* Z, S, U, O: any lane set */
     any |= (mac & 0x000F) ? 1u : 0; any |= (mac & 0x00F0) ? 2u : 0;
     any |= (mac & 0x0F00) ? 4u : 0; any |= (mac & 0xF000) ? 8u : 0;
     u->status = (u->status & 0xFF0) | any | (any << 6);   /* the sticky flags (6-9) keep what they had */
 }
-static void pump_at(Vu *u, uint64_t cyc) {   /* land everything whose time has come by cycle cyc */
+static __forceinline void pump_at(Vu *u, uint64_t cyc) {   /* land everything whose time has come by cycle cyc */
     while (u->pq_n && u->pq[u->pq_head].rdy <= cyc) {
         VuPend *p = &u->pq[u->pq_head];
         if (p->kind == 1) apply_mac(u, p->mac); else u->clip = ((u->clip << 6) | p->clip) & 0xFFFFFF;
@@ -130,7 +130,10 @@ static void pump_at(Vu *u, uint64_t cyc) {   /* land everything whose time has c
     }
     if (u->p_busy && cyc >= u->p_rdy) { u->p = u->p_new; u->p_busy = 0; }
 }
-static void pump(Vu *u) { pump_at(u, u->cyc); }
+static __forceinline int due(const Vu *u, uint64_t cyc) {   /* is anything to land by cycle cyc (most calls find nothing) */
+    return (u->pq_n && u->pq[u->pq_head].rdy <= cyc) || (u->q_busy && cyc >= u->q_rdy) || (u->p_busy && cyc >= u->p_rdy);
+}
+static __forceinline void pump(Vu *u) { if (due(u, u->cyc)) pump_at(u, u->cyc); }
 static void drain(Vu *u) { u->cyc += 32; pump(u); }
 
 /* ------------------------------------------------------------ data memory */
@@ -181,7 +184,7 @@ static int lmask(int dest) { return ((dest & 8) >> 3) | ((dest & 4) >> 1) | ((de
 
 /* ------------------------------------------------------------ upper instructions */
 typedef VuUpRes UpRes;
-enum { K_ADD, K_SUB, K_MUL, K_MADD, K_MSUB, K_MAX, K_MINI };
+enum { K_ADD = UK_ADD, K_SUB = UK_SUB, K_MUL = UK_MUL, K_MADD = UK_MADD, K_MSUB = UK_MSUB, K_MAX = UK_MAX, K_MINI = UK_MINI };
 enum { S_I = 4, S_Q = 5, S_FT = 6 };
 
 static void lane_flags(uint32_t r, int l, uint32_t *mac) {
@@ -239,11 +242,15 @@ static void upper_exec(Vu *u, uint32_t op, UpRes *o) {
                 o->fd = ft;
                 for (int l = 0; l < 4; l++) o->v[l] = S[l] & 0x7FFFFFFFu;
             } else if (sh == 7 && c == 3) {   /* CLIP: xyz of fs against |w| of ft */
-                uint32_t w = T[3] & 0x7FFFFFFFu, nw = w | 0x80000000u;
+                /* compared as sign-magnitude integers (exponent 0 is zero): the same order as the values, as
+                 * there is no NaN or infinity */
+                int32_t w = (int32_t)(T[3] & 0x7FFFFFFFu);
+                if (w <= 0x7FFFFF) w = 0;
                 int bits = 0;
                 for (int l = 0; l < 3; l++) {
-                    if (fval(S[l]) > fval(w)) bits |= 1 << (2 * l);
-                    if (fval(S[l]) < fval(nw)) bits |= 2 << (2 * l);
+                    int32_t m = (int32_t)(S[l] & 0x7FFFFFFFu), k = m <= 0x7FFFFF ? 0 : sgn(S[l]) ? -m : m;
+                    if (k > w) bits |= 1 << (2 * l);
+                    if (k < -w) bits |= 2 << (2 * l);
                 }
                 o->clip_upd = 1; o->clip = bits;
             } else if (sh == 11 && c == 2) {   /* OPMULA */
@@ -547,6 +554,7 @@ void vu_jx_up(Vu *u, uint32_t hi) { UpRes r; upper_exec(u, hi, &r); upper_commit
 static UpRes g_jx_tmp;   /* an upper result held back while the lower instruction of its pair reads or writes the same register */
 void vu_jx_up_tmp(Vu *u, uint32_t hi) { upper_exec(u, hi, &g_jx_tmp); }
 void vu_jx_up_commit(Vu *u) { upper_commit(u, &g_jx_tmp, u->cyc + 4); }
+void vu_jx_pend(Vu *u, uint32_t w, uint64_t cyc) { pend_add(u, (int)(w >> 16) & 255, w & 0xFFFF, (int)(w >> 24), cyc + 4); }
 void vu_jx_lo(Vu *u, uint32_t lo) { uint32_t t; lower_exec(u, lo, &t); }
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc) {
     uint32_t t = 0;
@@ -658,7 +666,7 @@ static void commit4(Vu *u, __m128i r, int lm, int fd, int toacc) {   /* upper_co
     if (!toacc) { uint64_t rdy = u->cyc + 4; for (int l = 0; l < 4; l++) if (lm >> l & 1) u->vf_rdy[fd][l] = rdy; }
 }
 
-enum { SRC_BC, SRC_I, SRC_Q, SRC_FT };
+enum { SRC_BC = US_BC, SRC_I = US_I, SRC_Q = US_Q, SRC_FT = US_FT };
 static __forceinline void fmac4(Vu *u, uint32_t hi, int kind, int toacc, int src) {
     const __m128i SIGN = V4(0x80000000u);
     int lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31, fd = (hi >> 6) & 31;
@@ -704,32 +712,49 @@ static void fm_ftoi(Vu *u, uint32_t hi) {
     commit4(u, ftoi4(_mm_loadu_si128((const __m128i *)u->vf[fs]), g_itof_n[hi & 3]), lm, ft, 0);
 }
 
-/* the four-lane routine for an upper instruction (decoded as upper_exec does), NULL for the rest
- * (OPMULA, OPMSUB, ABS, CLIP, NOP, unused codes) */
-const void *vu_jx_up_fn(uint32_t hi) {
+/* an upper instruction as a four-lane operation (decoded as upper_exec does): UK_* (vu.h, the same numbers as K_*),
+ * with *toacc and *src (SRC_*; for ITOF/FTOI the index of n); -1 for the rest (OPMULA, OPMSUB, ABS, CLIP, NOP, unused codes) */
+int vu_jx_up_decode(uint32_t hi, int *toacc, int *src) {
     static const uint8_t k[7] = { K_ADD, K_SUB, K_MADD, K_MSUB, K_MAX, K_MINI, K_MUL };
     static const uint8_t tk[0x14] = { K_MUL, K_MAX, K_MUL, K_MINI, K_ADD, K_MADD, K_ADD, K_MADD, K_SUB, K_MSUB, K_SUB, K_MSUB,
                                        K_ADD, K_MADD, K_MUL, K_MAX, K_SUB, K_MSUB, 0, K_MINI };
     static const uint8_t ts[0x14] = { SRC_Q, SRC_I, SRC_I, SRC_I, SRC_Q, SRC_Q, SRC_I, SRC_I, SRC_Q, SRC_Q, SRC_I, SRC_I,
                                        SRC_FT, SRC_FT, SRC_FT, SRC_FT, SRC_FT, SRC_FT, 0, SRC_FT };
     int f = hi & 63, sh = (hi >> 6) & 31, c = f & 3;
-    if (f < 0x1C) return (const void *)g_fm[k[f >> 2]][0][SRC_BC];
-    if (f < 0x30) return f == 0x2E ? NULL : (const void *)g_fm[tk[f - 0x1C]][0][ts[f - 0x1C]];
+    *toacc = 0; *src = SRC_BC;
+    if (f < 0x1C) return k[f >> 2];
+    if (f < 0x30) { if (f == 0x2E) return -1; *src = ts[f - 0x1C]; return tk[f - 0x1C]; }
+    *toacc = 1;
     switch (sh) {
-    case 0: return (const void *)g_fm[K_ADD][1][SRC_BC];
-    case 1: return (const void *)g_fm[K_SUB][1][SRC_BC];
-    case 2: return (const void *)g_fm[K_MADD][1][SRC_BC];
-    case 3: return (const void *)g_fm[K_MSUB][1][SRC_BC];
-    case 4: return (const void *)fm_itof;
-    case 5: return (const void *)fm_ftoi;
-    case 6: return (const void *)g_fm[K_MUL][1][SRC_BC];
-    case 7: return c == 0 ? (const void *)g_fm[K_MUL][1][SRC_Q] : c == 2 ? (const void *)g_fm[K_MUL][1][SRC_I] : NULL;
-    case 8: return (const void *)g_fm[c & 1 ? K_MADD : K_ADD][1][c & 2 ? SRC_I : SRC_Q];
-    case 9: return (const void *)g_fm[c & 1 ? K_MSUB : K_SUB][1][c & 2 ? SRC_I : SRC_Q];
-    case 10: return c < 3 ? (const void *)g_fm[c == 0 ? K_ADD : c == 1 ? K_MADD : K_MUL][1][SRC_FT] : NULL;
-    case 11: return c < 2 ? (const void *)g_fm[c == 0 ? K_SUB : K_MSUB][1][SRC_FT] : NULL;
-    default: return NULL;
+    case 0: return K_ADD;
+    case 1: return K_SUB;
+    case 2: return K_MADD;
+    case 3: return K_MSUB;
+    case 4: case 5: *toacc = 0; *src = c; return sh == 4 ? UK_ITOF : UK_FTOI;
+    case 6: return K_MUL;
+    case 7: if (c == 1 || c == 3) return -1; *src = c == 0 ? SRC_Q : SRC_I; return K_MUL;
+    case 8: *src = c & 2 ? SRC_I : SRC_Q; return c & 1 ? K_MADD : K_ADD;
+    case 9: *src = c & 2 ? SRC_I : SRC_Q; return c & 1 ? K_MSUB : K_SUB;
+    case 10: *src = SRC_FT; return c < 3 ? (c == 0 ? K_ADD : c == 1 ? K_MADD : K_MUL) : -1;
+    case 11: *src = SRC_FT; return c < 2 ? (c == 0 ? K_SUB : K_MSUB) : -1;
+    default: return -1;
     }
+}
+/* the four-lane routine (Vu *, uint32_t hi) for an upper instruction, or NULL */
+const void *vu_jx_up_fn(uint32_t hi) {
+    int toacc, src, kind = vu_jx_up_decode(hi, &toacc, &src);
+    if (kind < 0) return NULL;
+    if (kind == UK_ITOF) return (const void *)fm_itof;
+    if (kind == UK_FTOI) return (const void *)fm_ftoi;
+    return (const void *)g_fm[kind][toacc][src];
+}
+/* an upper instruction whose result is held back (recompiler): the flags go on their way now, the four lanes to out */
+void vu_jx_up_stash(Vu *u, uint32_t hi, uint32_t *out) {
+    UpRes r;
+    upper_exec(u, hi, &r);
+    if (r.mac_upd) pend_add(u, 1, r.mac, 0, u->cyc + 4);
+    if (r.clip_upd) pend_add(u, 2, 0, r.clip, u->cyc + 4);
+    memcpy(out, r.v, 16);
 }
 
 /* PCX_VU_CHECK=1: the four-lane routines against the scalar ones on random and edge-case operands */
@@ -827,12 +852,27 @@ void vu0_wait(void) {
 }
 
 /* ------------------------------------------------------------ macro mode and control registers */
+/* With the recompiler on, the FMAC operations use its four-lane routines (the same results, vu_jx_selftest), which
+ * date their results cycle + 4 as in micro mode: run with the cycle count 4 lower, so they land at the cycle itself
+ * (exact in unsigned arithmetic). PCX_VU_CHECK=1 compares every one with upper_exec. */
+static void macro_check(Vu *u, uint32_t op, void (*fn)(Vu *, uint32_t)) {
+    static Vu ref;
+    static long bad;
+    UpRes ur;
+    ref = *u;
+    upper_exec(&ref, op, &ur);
+    upper_commit(&ref, &ur, ref.cyc);
+    u->cyc -= 4; fn(u, op); u->cyc += 4;
+    if (memcmp(&ref, u, sizeof ref) && ++bad <= 20) LOG("vu check: macro op %08X differs from upper_exec", op);
+}
 void vu_macro_upper(uint32_t op) {
     Vu *u = &g_vu[0];
-    UpRes ur;
     pump(u);
-    upper_exec(u, op & 0x01FFFFFFu, &ur);
-    upper_commit(u, &ur, u->cyc);
+    op &= 0x01FFFFFFu;
+    void (*fn)(Vu *, uint32_t) = g_vu_jit ? (void (*)(Vu *, uint32_t))vu_jx_up_fn(op) : NULL;
+    if (fn && g_vu_check) macro_check(u, op, fn);
+    else if (fn) { u->cyc -= 4; fn(u, op); u->cyc += 4; }
+    else { UpRes ur; upper_exec(u, op, &ur); upper_commit(u, &ur, u->cyc); }
     drain(u);
 }
 void vu_macro_lower(uint32_t op) {

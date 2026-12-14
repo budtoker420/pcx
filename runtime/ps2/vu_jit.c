@@ -14,16 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <intrin.h>
 #include "ee.h"
 #include "ps2_hw.h"
 #include "vu.h"
 
 int g_vu_jit;
-static int g_check;
+int g_vu_check;
+static int g_sse41;   /* SSE4.1 (blendps): the upper instructions emitted as x64 need it */
 
 /* ------------------------------------------------------------ the code buffer and the block cache */
 #define CODE_SIZE (64u << 20)
-#define BLOCK_ROOM (64u << 10)   /* the most code one block can need */
+#define BLOCK_ROOM (128u << 10)  /* more than the most code one block can need */
 #define MAX_VERSIONS 8           /* blocks kept per start address (programs uploaded in turn to the same place) */
 
 typedef struct JBlock {
@@ -38,8 +40,10 @@ static size_t g_code_used;
 static JBlock *g_tab[2][2048];
 static uint32_t g_epoch[2] = { 1, 1 };
 static uint64_t g_compiled;
+static size_t g_max_block;   /* the largest block so far, in bytes (check mode logs it) */
 
 static void emit_common(void);
+static void jit_selftest(void);
 static void flush_all(void) {
     for (int u = 0; u < 2; u++)
         for (int i = 0; i < 2048; i++) {
@@ -60,13 +64,20 @@ void vu_jit_reset(void) {
         const char *e = getenv("PCX_VU_INTERP");
         g_vu_jit = !(e && atoi(e));
         e = getenv("PCX_VU_CHECK");
-        g_check = e && atoi(e);
+        g_vu_check = e && atoi(e);
+        int r[4];
+        __cpuid(r, 1);
+        g_sse41 = (r[2] >> 19) & 1;
         if (g_vu_jit) {
             g_code = VirtualAlloc(NULL, CODE_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (!g_code) { g_vu_jit = 0; LOG("vu: no memory for the recompiler, interpreting"); }
             else host_prof_code(g_code, CODE_SIZE);
         }
-        if (g_vu_jit && g_check) { LOG("vu: PCX_VU_CHECK=1, every recompiled run is compared with the interpreter"); vu_jx_selftest(); }
+        if (g_vu_jit && g_vu_check) {
+            LOG("vu: PCX_VU_CHECK=1, every recompiled run is compared with the interpreter");
+            vu_jx_selftest();
+            if (g_sse41) jit_selftest();
+        }
     }
     if (g_code) flush_all();
     g_epoch[0]++; g_epoch[1]++;
@@ -111,6 +122,46 @@ static void call(Em *e, const void *fn) { movi64(e, RAX, (uint64_t)(uintptr_t)fn
 static uint8_t *jcc(Em *e, int cc) { e1(e, 0x0F); e1(e, 0x80 | cc); e4(e, 0); return e->p; }   /* forward; patch() later */
 static uint8_t *jmp(Em *e) { e1(e, 0xE9); e4(e, 0); return e->p; }
 static void patch(uint8_t *at, const uint8_t *target) { int32_t d = (int32_t)(target - at); memcpy(at - 4, &d, 4); }
+static void setcc(Em *e, int cc, int r) { e1(e, 0x0F); e1(e, 0x90 | cc); e1(e, 0xC0 | (r & 7)); }   /* al, cl, dl */
+
+/* SSE: pfx 0x66, 0xF3, 0xF2 or 0; op the opcode bytes from 0F on (0F xx, 0F 38 xx, 0F 3A xx); xmm0-xmm7 only */
+static void sse_op(Em *e, unsigned pfx, uint32_t op, int reg, int rm) {
+    if (pfx) e1(e, pfx);
+    rex(e, 0, reg, rm);
+    if (op > 0xFFFF) e1(e, op >> 16);
+    e1(e, (op >> 8) & 0xFF); e1(e, op & 0xFF);
+}
+static void xrr(Em *e, unsigned pfx, uint32_t op, int x, int y) { sse_op(e, pfx, op, x, y); e1(e, 0xC0 | ((x & 7) << 3) | (y & 7)); }
+static void xrri(Em *e, unsigned pfx, uint32_t op, int x, int y, int imm) { xrr(e, pfx, op, x, y); e1(e, (unsigned)imm); }
+static void xrm(Em *e, unsigned pfx, uint32_t op, int x, int base, int32_t d) {   /* base: rbx, rsi or rdi */
+    sse_op(e, pfx, op, x, base); e1(e, 0x80 | ((x & 7) << 3) | (base & 7)); e4(e, (uint32_t)d);
+}
+static void xsh(Em *e, uint32_t op, int ext, int x, int n) { sse_op(e, 0x66, op, 0, x); e1(e, 0xC0 | (ext << 3) | (x & 7)); e1(e, (unsigned)n); }
+enum {   /* with the 66 prefix unless noted */
+    MOVDQU = 0x0F6F /* F3: load */, MOVDQU_ST = 0x0F7F /* F3 */, MOVDQA = 0x0F6F, MOVD = 0x0F6E, PAND = 0x0FDB, PANDN = 0x0FDF,
+    POR = 0x0FEB, PXOR = 0x0FEF, PADDD = 0x0FFE, PSUBD = 0x0FFA, PCMPEQD = 0x0F76, PCMPGTD = 0x0F66, PSHUFD = 0x0F70,
+    PUNPCKLDQ = 0x0F62, PUNPCKHDQ = 0x0F6A, PACKSSDW = 0x0F6B, PACKSSWB = 0x0F63, PMOVMSKB = 0x0FD7, PMAXUD = 0x0F383F,
+    PTEST = 0x0F3817, BLENDPS = 0x0F3A0C, PSHIFT = 0x0F72 /* ext 2 srl, 4 sra, 6 sll */, PMINUD = 0x0F383B,
+    PMAXSD = 0x0F383D, PABSD = 0x0F381E, PSHUFB = 0x0F3800,
+    MOVMSKPS = 0x0F50 /* no prefix */, MULPS = 0x0F59 /* no prefix */, ADDPS = 0x0F58 /* no prefix */,
+    CVTDQ2PS = 0x0F5B /* no prefix */, CVTTPS2DQ = 0x0F5B /* F3 */,
+};
+static void x66(Em *e, uint32_t op, int x, int y) { xrr(e, 0x66, op, x, y); }
+/* constants for the SSE code, 16 bytes each, at the start of the code buffer (rdi points there in generated code) */
+enum { K_ABS, K_MANT, K_SIGN, K_FMAXM, K_MIN, K_2, K_23, K_31, K_127, K_0, K_REV, K_MXCSR, K_ITOF, K_FTOI = K_ITOF + 3,
+       K_LM = K_FTOI + 3, K_COUNT = K_LM + 16 };
+#define KOFF(k) ((int32_t)(k) * 16)
+#define MXCSR_VU 0xFFC0u   /* all exceptions masked, denormal inputs are zero (DAZ), round toward zero, flush to zero */
+static void konst(uint32_t *k) {
+    static const uint32_t v[] = { 0x7FFFFFFFu, 0x007FFFFFu, 0x80000000u, 0x7F7FFFFEu, 0x00800000u, 2, 23, 31, 127, 0 };
+    for (int i = 0; i < K_REV; i++) for (int l = 0; l < 4; l++) k[i * 4 + l] = v[i];
+    k[K_REV * 4 + 0] = 0x00010203u; k[K_REV * 4 + 1] = 0x04050607u; k[K_REV * 4 + 2] = 0x08090A0Bu; k[K_REV * 4 + 3] = 0x80808080u;
+    k[K_MXCSR * 4] = MXCSR_VU; k[K_MXCSR * 4 + 1] = k[K_MXCSR * 4 + 2] = k[K_MXCSR * 4 + 3] = 0;
+    static const uint32_t sc[6] = { 0x3D800000u, 0x39800000u, 0x38000000u, 0x41800000u, 0x45800000u, 0x47000000u };   /* 2^-4, -12, -15, 4, 12, 15 */
+    for (int i = 0; i < 6; i++) for (int l = 0; l < 4; l++) k[(K_ITOF + i) * 4 + l] = sc[i];
+    for (int m = 0; m < 16; m++) for (int l = 0; l < 4; l++) k[(K_LM + m) * 4 + l] = (m >> l & 1) ? 0xFFFFFFFFu : 0;
+}
+static void xk(Em *e, unsigned pfx, uint32_t op, int x, int k) { xrm(e, pfx, op, x, RDI, KOFF(k)); }
 
 #define OFF(f) ((int32_t)offsetof(Vu, f))
 #define OFF_RDY(r, l) (OFF(vf_rdy) + ((r) * 4 + (l)) * 8)
@@ -163,6 +214,15 @@ static int lo_touches_vf(uint32_t lo) {
     switch (lkey(lo)) {
     case 59: case 62: case 63: case 104: case 105: case 108: case 123: return 0;   /* WAITQ ILWR ISWR XTOP XITOP XGKICK WAITP */
     default: return 1;
+    }
+}
+/* does the lower instruction's C routine use the host's floating point (the EFU's libm functions) or leave the
+ * VU (XGKICK): it runs with the host's MXCSR */
+static int lo_hostfp(uint32_t lo) {
+    if (!(lo & 0x80000000u) || (lo & 0x3C) != 0x3C) return 0;
+    switch (lkey(lo)) {
+    case 108: case 116: case 117: case 124: case 125: case 126: return 1;   /* XGKICK EATANxy EATANxz ESIN EATAN EEXP */
+    default: return 0;
     }
 }
 /* does the lower instruction read or write MAC, status, clip, Q or P (step() lands due results before every pair;
@@ -257,14 +317,60 @@ static void add_r14(Em *e, int n) { e1(e, 0x41); e1(e, 0x83); e1(e, 0xC6); e1(e,
 static void push_all(Em *e) { e1(e, 0x53); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57); }
 static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5B); }
 
+static void mem_bi(Em *e, int w, unsigned op, int reg, int idx, int32_t d) {   /* op reg, [rbx + idx + d] (idx rax, rcx or rdx) */
+    rex(e, w, reg, 0); opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d);
+}
+/* vu_jx_pump(u, c) only when something is due by cycle c (in register c, r13 or rdx): most of the time nothing is */
+static void emit_pump(Em *e, int c) {
+    uint8_t *call_at[2], *done[2];
+    ld32(e, RAX, OFF(pq_n)); test32(e, RAX, RAX); uint8_t *l1 = jcc(e, CC_E);
+    ld32(e, RAX, OFF(pq_head)); shl_ri(e, RAX, 4);
+    mem_bi(e, 1, 0x39, c, RAX, OFF(pq)); call_at[0] = jcc(e, CC_BE);        /* pq[head].rdy <= c */
+    patch(l1, e->p);
+    cmp32i8(e, OFF(q_busy), 0); uint8_t *l2 = jcc(e, CC_E);
+    mem_op(e, 1, 0x39, c, OFF(q_rdy)); call_at[1] = jcc(e, CC_BE);
+    patch(l2, e->p);
+    cmp32i8(e, OFF(p_busy), 0); done[0] = jcc(e, CC_E);
+    mem_op(e, 1, 0x39, c, OFF(p_rdy)); done[1] = jcc(e, CC_A);
+    for (int i = 0; i < 2; i++) patch(call_at[i], e->p);
+    mov64(e, RCX, RBX); if (c != RDX) mov64(e, RDX, c);
+    call(e, (const void *)vu_jx_pump);
+    for (int i = 0; i < 2; i++) patch(done[i], e->p);
+}
+
 /* the entry (one per unit, as the data memory differs) and the two exits, at the start of the code buffer */
+/* The stack frame of generated code: 32 bytes of shadow space for the calls, the host's MXCSR, a held-back upper
+ * result, and xmm6 and xmm7 (the Windows x64 convention has the callee keep them) */
+enum { FR_MX = 0x20, FR_STASH = 0x30, FR_X6 = 0x40, FR_X7 = 0x50, FR_SIZE = 0x60 };
+static void xrsp(Em *e, unsigned pfx, uint32_t op, int x, int32_t d) {   /* op xmm, [rsp + d] */
+    sse_op(e, pfx, op, x, RSP); e1(e, 0x84 | ((x & 7) << 3)); e1(e, 0x24); e4(e, (uint32_t)d);
+}
+static void mxcsr_host(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x94); e1(e, 0x24); e4(e, FR_MX); }          /* ldmxcsr [rsp + FR_MX] */
+static void mxcsr_vu(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x97); e4(e, (uint32_t)KOFF(K_MXCSR)); }      /* ldmxcsr [rdi + K_MXCSR] */
+static void prologue(Em *e) {   /* seven pushes and the frame keep rsp 16-byte aligned at the calls */
+    push_all(e);
+    e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, FR_SIZE);
+    xrsp(e, 0xF3, MOVDQU_ST, 6, FR_X6); xrsp(e, 0xF3, MOVDQU_ST, 7, FR_X7);
+    e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x9C); e1(e, 0x24); e4(e, FR_MX);                                     /* stmxcsr [rsp + FR_MX] */
+    mov64(e, RBX, RCX);
+    movi64(e, RDI, (uint64_t)(uintptr_t)g_code);
+    mxcsr_vu(e);
+}
+static void epilogue(Em *e) {
+    mxcsr_host(e);
+    xrsp(e, 0xF3, MOVDQU, 6, FR_X6); xrsp(e, 0xF3, MOVDQU, 7, FR_X7);
+    e1(e, 0x48); e1(e, 0x83); e1(e, 0xC4); e1(e, FR_SIZE);
+    pop_all(e);
+    e1(e, 0xC3);
+}
+
 static void emit_common(void) {
     Em em = { g_code }, *e = &em;
+    konst((uint32_t *)e->p); e->p += KOFF(K_COUNT);
     for (int unit = 0; unit < 2; unit++) {
         g_enter[unit] = (EnterFn)(void *)e->p;
-        push_all(e);   /* seven pushes and 32 bytes of shadow space keep rsp 16-byte aligned at the calls */
-        e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, 0x20);
-        mov64(e, RBX, RCX); mov64(e, R12, RDX); mov64(e, R15, R8); ld64(e, R13, OFF(cyc));
+        prologue(e);
+        mov64(e, R12, RDX); mov64(e, R15, R8); ld64(e, R13, OFF(cyc));
         e1(e, 0x45); e1(e, 0x31); e1(e, 0xF6);                   /* xor r14d, r14d */
         movi64(e, RSI, (uint64_t)(uintptr_t)vu_data_mem(unit));
         e1(e, 0x41); e1(e, 0xFF); e1(e, 0xE1);                   /* jmp r9 */
@@ -272,14 +378,11 @@ static void emit_common(void) {
     }
     g_exit_pump = e->p;
     st64(e, R13, OFF(cyc));
-    mov64(e, RCX, RBX);
     e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0xFF);           /* lea rdx, [r13 - 1]: the last pair's cycle */
-    call(e, (const void *)vu_jx_pump);
+    emit_pump(e, RDX);
     g_exit_stop = e->p;                                          /* the unit stopped: u->cyc is already right */
     mov32(e, RAX, R14);
-    e1(e, 0x48); e1(e, 0x83); e1(e, 0xC4); e1(e, 0x20);
-    pop_all(e);
-    e1(e, 0xC3);
+    epilogue(e);
     while ((uintptr_t)e->p & 15) e1(e, 0xCC);
     g_code_used = (size_t)(e->p - g_code);
 }
@@ -290,6 +393,8 @@ typedef struct {
     int len, synced, unit;
     uint32_t mask;
     uint8_t *exit_at[VU_JIT_MAXLEN];      /* jump to the exit stub after pair j */
+    int nslow;
+    struct { uint8_t *from, *back; uint32_t hi; int tmp; } slow[VU_JIT_MAXLEN];   /* FMAC operands the SSE code does not take */
 } Gen;
 
 static void sync_cyc(Gen *g) { if (!g->synced) { st64(&g->e, R13, OFF(cyc)); g->synced = 1; } }
@@ -349,7 +454,7 @@ static int emit_lower(Gen *g, const JIns *in) {
     int it = ft & 15, is = fs & 15, id = fd & 15, vu1 = g->unit, fsf = (lo >> 21) & 3;
     int one = dest & 8 ? 0 : dest & 4 ? 1 : dest & 2 ? 2 : 3;   /* the lane ILW and ILWR read */
     int32_t imm11 = ((int32_t)(lo << 21)) >> 21;
-    uint32_t imm15 = (lo & 0x7FF) | (((lo >> 21) & 15) << 11);
+    uint32_t imm15 = (lo & 0x7FF) | (((lo >> 21) & 15) << 11), imm12 = (lo & 0x7FF) | (((lo >> 21) & 1) << 11);
     if (in->br) { emit_branch(g, in); return 1; }
     if (!(lo & 0x80000000u)) {
         switch (lo >> 25) {
@@ -362,6 +467,31 @@ static int emit_lower(Gen *g, const JIns *in) {
         case 0x08: case 0x09:                                                                                              /* IADDIU, ISUBIU */
             if (it) { ld16z(e, RAX, OFF_VI(is)); alu_ri(e, (lo >> 25) == 0x08 ? 0 : 5, RAX, imm15); st16(e, RAX, OFF_VI(it)); }
             return 1;
+        /* the flag instructions (the due results were landed before the pair) */
+        case 0x10: case 0x12:                                                                                              /* FCEQ, FCAND */
+            alu_rr(e, 0x31, RAX, RAX);
+            if ((lo >> 25) == 0x10) mem_op(e, 0, 0x81, 7, OFF(clip)); else mem_op(e, 0, 0xF7, 0, OFF(clip));         /* cmp / test [clip], imm */
+            e4(e, lo & 0xFFFFFF);
+            setcc(e, (lo >> 25) == 0x10 ? CC_E : CC_NE, RAX); st16(e, RAX, OFF_VI(1));
+            return 1;
+        case 0x11: st32i(e, OFF(clip), lo & 0xFFFFFF); return 1;                                                           /* FCSET */
+        case 0x13:                                                                                                         /* FCOR */
+            alu_rr(e, 0x31, RAX, RAX); ld32(e, RCX, OFF(clip)); alu_ri(e, 1, RCX, lo & 0xFFFFFF); alu_ri(e, 4, RCX, 0xFFFFFF);
+            alu_ri(e, 7, RCX, 0xFFFFFF); setcc(e, CC_E, RAX); st16(e, RAX, OFF_VI(1));
+            return 1;
+        case 0x14:                                                                                                         /* FSEQ */
+            if (it) { alu_rr(e, 0x31, RAX, RAX); ld32(e, RCX, OFF(status)); alu_ri(e, 4, RCX, 0xFFF); alu_ri(e, 7, RCX, imm12); setcc(e, CC_E, RAX); st16(e, RAX, OFF_VI(it)); }
+            return 1;
+        case 0x15: ld32(e, RAX, OFF(status)); alu_ri(e, 4, RAX, 0x3F); alu_ri(e, 1, RAX, imm12 & 0xFC0); st32(e, RAX, OFF(status)); return 1;   /* FSSET */
+        case 0x16: if (it) { ld32(e, RAX, OFF(status)); alu_ri(e, 4, RAX, imm12); st16(e, RAX, OFF_VI(it)); } return 1;  /* FSAND */
+        case 0x17: if (it) { ld32(e, RAX, OFF(status)); alu_ri(e, 4, RAX, 0xFFF); alu_ri(e, 1, RAX, imm12); st16(e, RAX, OFF_VI(it)); } return 1;   /* FSOR */
+        case 0x18:                                                                                                         /* FMEQ */
+            if (it) { alu_rr(e, 0x31, RAX, RAX); ld16z(e, RCX, OFF_VI(is)); mem_op(e, 0, 0x39, RCX, OFF(mac)); setcc(e, CC_E, RAX); st16(e, RAX, OFF_VI(it)); }
+            return 1;
+        case 0x1A: case 0x1B:                                                                                              /* FMAND, FMOR */
+            if (it) { ld32(e, RAX, OFF(mac)); ld16z(e, RCX, OFF_VI(is)); alu_rr(e, (lo >> 25) == 0x1A ? 0x21 : 0x09, RAX, RCX); st16(e, RAX, OFF_VI(it)); }
+            return 1;
+        case 0x1C: if (it) { ld32(e, RAX, OFF(clip)); alu_ri(e, 4, RAX, 0xFFF); st16(e, RAX, OFF_VI(it)); } return 1;    /* FCGET */
         default: return 0;
         }
     }
@@ -407,6 +537,206 @@ static int emit_lower(Gen *g, const JIns *in) {
     }
 }
 
+/* pend_add(u, kind, mac, clip, cycle + 4) with eax = mac | kind << 16 | clip << 24 */
+static void emit_pend(Em *e) {
+    ld32(e, RCX, OFF(pq_n)); alu_ri(e, 7, RCX, 16); uint8_t *full = jcc(e, CC_E);
+    ld32(e, RDX, OFF(pq_head)); alu_rr(e, 0x01, RDX, RCX); alu_ri(e, 4, RDX, 15); shl_ri(e, RDX, 4);
+    e1(e, 0x49); e1(e, 0x8D); e1(e, 0x4D); e1(e, 0x04);                         /* lea rcx, [r13 + 4] */
+    mem_bi(e, 1, 0x89, RCX, RDX, OFF(pq));
+    mem_bi(e, 0, 0x89, RAX, RDX, OFF(pq) + 8);
+    mem_op(e, 0, 0xFF, 0, OFF(pq_n));                                           /* inc dword [pq_n] */
+    uint8_t *done = jmp(e);
+    patch(full, e->p);
+    mov32(e, RDX, RAX); mov64(e, RCX, RBX); mov64(e, R8, R13);
+    call(e, (const void *)vu_jx_pend);
+    patch(done, e->p);
+}
+/* xmm r to vf[fd] (the lanes in lm; fd > 0), ready four cycles on */
+static void emit_vf_store(Em *e, int r, int fd, int lm, int tmp) {
+    if (lm != 15) { xrm(e, 0xF3, MOVDQU, tmp, RBX, OFF_VF(fd, 0)); xrri(e, 0x66, BLENDPS, tmp, r, lm); r = tmp; }
+    xrm(e, 0xF3, MOVDQU_ST, r, RBX, OFF_VF(fd, 0));
+    set_rdy(e, fd, lm);
+}
+/* CLIP: x, y, z of fs against +|w| and -|w| of ft, compared as sign-magnitude integers (exponent 0 is zero) */
+static void emit_clip(Em *e, uint32_t hi) {
+    int ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
+    xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0));
+    xrm(e, 0x66, MOVD, 1, RBX, OFF_VF(ft, 3)); xrri(e, 0x66, PSHUFD, 1, 1, 0);
+    x66(e, MOVDQA, 2, 0); xk(e, 0x66, PAND, 2, K_ABS);
+    x66(e, MOVDQA, 3, 2); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 2, 3);       /* |S|, 0 when the exponent is 0 */
+    xsh(e, PSHIFT, 4, 0, 31); x66(e, PXOR, 2, 0); x66(e, PSUBD, 2, 0);              /* signed */
+    xk(e, 0x66, PAND, 1, K_ABS); x66(e, MOVDQA, 3, 1); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 1, 3);   /* |w| */
+    x66(e, PXOR, 4, 4); x66(e, PSUBD, 4, 1);                                         /* -|w| */
+    x66(e, MOVDQA, 5, 2); x66(e, PCMPGTD, 5, 1);                                     /* S > |w| */
+    x66(e, PCMPGTD, 4, 2);                                                           /* S < -|w| */
+    x66(e, MOVDQA, 0, 5); x66(e, PUNPCKLDQ, 0, 4); x66(e, PUNPCKHDQ, 5, 4);
+    xrr(e, 0, MOVMSKPS, RAX, 0); xrr(e, 0, MOVMSKPS, RCX, 5);
+    alu_ri(e, 4, RCX, 3); shl_ri(e, RCX, 4); alu_rr(e, 0x09, RAX, RCX);
+    shl_ri(e, RAX, 24); alu_ri(e, 1, RAX, 2u << 16);
+    emit_pend(e);
+}
+/* ------------------------------------------------------------ FMAC operations as SSE
+ * The generated code runs with MXCSR = MXCSR_VU, so a float multiply or add gives the exactly computed result cut
+ * toward zero to 24 bits, as the VU does, with operands whose exponent is 0 read as zero (DAZ) and results under
+ * 2^-126 coming out as signed zeros (FTZ; exponent-0 results are also zeroed here). What the host floats cannot
+ * hold goes to the C routine (vu.c, exact double arithmetic): a lane in the dest mask with an operand of exponent
+ * 255 or a result of 0x7F7FFFFF or more (where round toward zero stops). For an add the smaller operand first loses
+ * the bits more than two places below the larger one's last (the VU's two guard bits), as in fadd. */
+static void kmov(Em *e, int x, int k) { xk(e, 0x66, MOVDQA, x, k); }
+static void kop(Em *e, uint32_t op, int x, int k) { xk(e, 0x66, op, x, k); }
+static void xmov(Em *e, int d, int s) { x66(e, MOVDQA, d, s); }
+static void xsrc(Em *e, int x, uint32_t hi, int src) {   /* x = the second operand */
+    int ft = (hi >> 16) & 31;
+    if (src == US_FT) { xrm(e, 0xF3, MOVDQU, x, RBX, OFF_VF(ft, 0)); return; }
+    xrm(e, 0x66, MOVD, x, RBX, src == US_BC ? OFF_VF(ft, hi & 3) : src == US_I ? OFF(i) : OFF(q));
+    xrri(e, 0x66, PSHUFD, x, x, 0);
+}
+/* x6 = a * b (a in x0, b in x1), x4 = the largest |operand|, x5 = underflow lanes, x7 = zero lanes; x0-x3 are free after */
+static void fm_mul(Em *e) {
+    xmov(e, 3, 0); xrr(e, 0, MULPS, 3, 1);
+    xmov(e, 4, 0); kop(e, PAND, 4, K_ABS);
+    xmov(e, 6, 1); kop(e, PAND, 6, K_ABS);
+    xmov(e, 5, 4); x66(e, PMINUD, 5, 6); x66(e, PMAXUD, 4, 6);
+    xmov(e, 6, 3); kop(e, PAND, 6, K_ABS); x66(e, PMAXUD, 4, 6);
+    kmov(e, 7, K_MIN); x66(e, PCMPGTD, 7, 6);                    /* zero result */
+    kop(e, PCMPGTD, 5, K_MANT); x66(e, PAND, 5, 7);              /* both operands nonzero, result zero: underflow */
+    xmov(e, 6, 7); kop(e, PAND, 6, K_ABS); x66(e, PANDN, 6, 3);   /* the zero lanes keep their sign only */
+}
+/* a += b: x4 (largest |operand|) and x5 (underflow lanes) are updated (set when first), x7 = zero lanes; t0-t3 are
+ * free registers */
+static void fm_add(Em *e, int a, int b, int first, int t0, int t1, int t2, int t3) {
+    xmov(e, t0, a); kop(e, PAND, t0, K_ABS);
+    xmov(e, t1, b); kop(e, PAND, t1, K_ABS);
+    if (first) xmov(e, 4, t0); else x66(e, PMAXUD, 4, t0);
+    x66(e, PMAXUD, 4, t1);
+    xmov(e, t2, t0); xsh(e, PSHIFT, 2, t2, 23); xmov(e, t3, t1); xsh(e, PSHIFT, 2, t3, 23); x66(e, PSUBD, t2, t3);   /* d = ea - eb */
+    x66(e, PMINUD, t0, t1); kop(e, PCMPGTD, t0, K_MANT);        /* t0: both nonzero */
+    x66(e, PXOR, t1, t1); x66(e, PCMPGTD, t1, t2);               /* t1: a is the smaller */
+    x66(e, PABSD, t2, t2); kop(e, PSUBD, t2, K_2); kop(e, PMAXSD, t2, K_0);   /* bits to drop: |d| - 2 ... */
+    xmov(e, t3, t2); kop(e, PCMPGTD, t3, K_23); x66(e, POR, t2, t3); kop(e, PMINUD, t2, K_31);   /* ... all from 24 on */
+    kop(e, PADDD, t2, K_127); xsh(e, PSHIFT, 6, t2, 23); xrr(e, 0xF3, CVTTPS2DQ, t2, t2);       /* 2^n (2^31: 0x80000000) */
+    x66(e, PXOR, t3, t3); x66(e, PSUBD, t3, t2);                 /* t3: the mask -2^n */
+    xmov(e, t2, t1); x66(e, POR, t2, t3); x66(e, PAND, b, t2);
+    x66(e, PCMPEQD, t2, t2); x66(e, PXOR, t1, t2); x66(e, POR, t1, t3); x66(e, PAND, a, t1);
+    xmov(e, t1, a); x66(e, PXOR, t1, b); kop(e, PCMPEQD, t1, K_SIGN); x66(e, PANDN, t1, t0);   /* t1: nonzero, not x - x */
+    xrr(e, 0, ADDPS, a, b);
+    xmov(e, t0, a); kop(e, PAND, t0, K_ABS); x66(e, PMAXUD, 4, t0);
+    kmov(e, 7, K_MIN); x66(e, PCMPGTD, 7, t0);                   /* zero result */
+    xmov(e, t2, 7); kop(e, PAND, t2, K_ABS); x66(e, PANDN, t2, a); xmov(e, a, t2);
+    x66(e, PAND, t1, 7);                                         /* a zero from two nonzero operands that do not cancel: underflow */
+    if (first) xmov(e, 5, t1); else { x66(e, PAND, 5, 7); x66(e, POR, 5, t1); }
+}
+/* the result in x r to where it goes: vf[dst] (dst > 0), ACC (dst < 0) or the frame (tmp) */
+static void fm_store(Em *e, int r, int dst, int lm, int tmp, int t) {
+    if (tmp) { xrsp(e, 0xF3, MOVDQU_ST, r, FR_STASH); return; }
+    if (dst > 0) { emit_vf_store(e, r, dst, lm, t); return; }
+    if (dst < 0) {
+        if (lm != 15) { xrm(e, 0xF3, MOVDQU, t, RBX, OFF(acc)); xrri(e, 0x66, BLENDPS, t, r, lm); r = t; }
+        xrm(e, 0xF3, MOVDQU_ST, r, RBX, OFF(acc));
+    }
+}
+static uint64_t g_slow_runs;   /* times the C routine took an operation the SSE code did not (check mode logs it) */
+/* the upper instruction as SSE; 0 when it is not an FMAC operation */
+static int emit_fmac(Gen *g, const JIns *in) {
+    Em *e = &g->e;
+    uint32_t hi = in->hi;
+    int toacc, src, kind = vu_jx_up_decode(hi, &toacc, &src);
+    if (kind < 0) return 0;
+    int lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31, fd = (hi >> 6) & 31, tmp = in->tmp;
+    int dst = toacc ? -1 : kind >= UK_ITOF ? ft : fd;
+    xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0));
+    if (kind == UK_ITOF) {                                       /* the conversion truncates; 2^-n is exact */
+        xrr(e, 0, CVTDQ2PS, 0, 0);
+        if (src) xk(e, 0, MULPS, 0, K_ITOF + src - 1);
+        fm_store(e, 0, dst, lm, tmp, 1);
+        return 1;
+    }
+    if (kind == UK_FTOI) {                                       /* out of range (and exponent 255) gives 0x80000000 */
+        xmov(e, 1, 0);
+        if (src) xk(e, 0, MULPS, 1, K_FTOI + src - 1);
+        xrr(e, 0xF3, CVTTPS2DQ, 1, 1);
+        kmov(e, 2, K_SIGN); x66(e, PCMPEQD, 2, 1); xsh(e, PSHIFT, 4, 0, 31); x66(e, PANDN, 0, 2); x66(e, PXOR, 1, 0);   /* 0x7FFFFFFF if positive */
+        fm_store(e, 1, dst, lm, tmp, 2);
+        return 1;
+    }
+    xsrc(e, 1, hi, src);
+    if (kind == UK_MAX || kind == UK_MINI) {                     /* compared as sign-magnitude integers */
+        xmov(e, 2, 0); xsh(e, PSHIFT, 4, 2, 31); xsh(e, PSHIFT, 2, 2, 1); x66(e, PXOR, 2, 0);
+        xmov(e, 3, 1); xsh(e, PSHIFT, 4, 3, 31); xsh(e, PSHIFT, 2, 3, 1); x66(e, PXOR, 3, 1);
+        if (kind == UK_MAX) x66(e, PCMPGTD, 2, 3); else { x66(e, PCMPGTD, 3, 2); xmov(e, 2, 3); }
+        x66(e, PXOR, 0, 1); x66(e, PAND, 0, 2); x66(e, PXOR, 0, 1);
+        fm_store(e, 0, dst, lm, tmp, 1);
+        return 1;
+    }
+    int r;
+    if (kind == UK_ADD || kind == UK_SUB) {
+        if (kind == UK_SUB) kop(e, PXOR, 1, K_SIGN);
+        fm_add(e, 0, 1, 1, 2, 3, 6, 7);
+        r = 0;
+    } else {
+        fm_mul(e);
+        r = 6;
+        if (kind != UK_MUL) {                                    /* MADD, MSUB: ACC plus or minus the product */
+            if (kind == UK_MSUB) kop(e, PXOR, 6, K_SIGN);
+            xrm(e, 0xF3, MOVDQU, 2, RBX, OFF(acc));
+            fm_add(e, 2, 6, 0, 0, 1, 3, 7);
+            r = 2;
+        }
+    }
+    /* out of the host's range in a lane that counts: the C routine does it all */
+    kop(e, PCMPGTD, 4, K_FMAXM); xk(e, 0x66, PTEST, 4, K_LM + lm);
+    int n = g->nslow++;
+    g->slow[n].from = jcc(e, CC_NE); g->slow[n].hi = hi; g->slow[n].tmp = tmp;
+    /* MAC: zero, sign and underflow of each lane (x = bit 3), no overflow */
+    int t = r == 0 ? 1 : 0;
+    xmov(e, t, 7); x66(e, PACKSSDW, t, r); x66(e, PACKSSDW, 5, 5); x66(e, PACKSSWB, t, 5);
+    kop(e, PSHUFB, t, K_REV); xrr(e, 0x66, PMOVMSKB, RAX, t);
+    int rl = ((lm & 1) << 3) | ((lm & 2) << 1) | ((lm & 4) >> 1) | ((lm & 8) >> 3);
+    alu_ri(e, 4, RAX, (uint32_t)rl * 0x111u); alu_ri(e, 1, RAX, 1u << 16);
+    fm_store(e, r, dst, lm, tmp, t);
+    emit_pend(e);
+    g->slow[n].back = e->p;
+    return 1;
+}
+/* the slow paths of the block's FMAC operations, after its code */
+static void emit_slow(Gen *g) {
+    Em *e = &g->e;
+    for (int i = 0; i < g->nslow; i++) {
+        patch(g->slow[i].from, e->p);
+        movi64(e, RAX, (uint64_t)(uintptr_t)&g_slow_runs); e1(e, 0x48); e1(e, 0xFF); e1(e, 0x00);   /* inc qword [rax] */
+        st64(e, R13, OFF(cyc));
+        mov64(e, RCX, RBX); movi32(e, RDX, g->slow[i].hi);
+        if (g->slow[i].tmp) {
+            e1(e, 0x4C); e1(e, 0x8D); e1(e, 0x84); e1(e, 0x24); e4(e, FR_STASH);                     /* lea r8, [rsp + FR_STASH] */
+            call(e, (const void *)vu_jx_up_stash);
+        } else call(e, vu_jx_up_fn(g->slow[i].hi));
+        jmp_to(e, g->slow[i].back);
+    }
+}
+/* a held-back result (tmp) from the frame to its register, after the lower instruction */
+static void emit_unstash(Em *e, uint32_t hi) {
+    int toacc, src, kind = vu_jx_up_decode(hi, &toacc, &src), lm = lmask((hi >> 21) & 15);
+    int dst = kind >= UK_ITOF ? (int)((hi >> 16) & 31) : (int)((hi >> 6) & 31);
+    xrsp(e, 0xF3, MOVDQU, 0, FR_STASH);
+    if (dst > 0) emit_vf_store(e, 0, dst, lm, 1);
+}
+
+/* the upper instruction as x64; 0 when it is left to a C routine */
+static int emit_upper(Gen *g, const JIns *in) {
+    Em *e = &g->e;
+    uint32_t hi = in->hi;
+    int f = hi & 63, sh = (hi >> 6) & 31, c = f & 3, lm = lmask((hi >> 21) & 15), ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
+    if (!g_sse41) return 0;
+    if (emit_fmac(g, in)) return 1;
+    if (in->tmp || f < 0x3C) return 0;
+    if (sh == 7 && c == 3) { emit_clip(e, hi); return 1; }
+    if (sh == 7 && c == 1) {                                                         /* ABS */
+        if (ft) { xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0)); xk(e, 0x66, PAND, 0, K_ABS); emit_vf_store(e, 0, ft, lm, 1); }
+        return 1;
+    }
+    return 0;
+}
+
 /* the end of a block that ran to its last pair: on to the next block if possible */
 static void emit_chain(Gen *g, const JIns *in, uint32_t next) {
     Em *e = &g->e;
@@ -439,14 +769,23 @@ static void emit_pair(Gen *g, int j) {
     for (int k = 0; k < in->nchk; k++) { ld64(e, RAX, OFF_RDY(in->chk_reg[k], in->chk_lane[k])); cmp64(e, RAX, R13); cmova64(e, R13, RAX); }
     if (in->nd.qw) { cmp32i8(e, OFF(q_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(q_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
     if (in->nd.pw) { cmp32i8(e, OFF(p_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(p_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
-    if (in->obs) { sync_cyc(g); mov64(e, RCX, RBX); mov64(e, RDX, R13); call(e, (const void *)vu_jx_pump); }
+    if (in->obs) emit_pump(e, R13);
     /* the pair */
+    int stashed = 0;
     if (!in->up_nop) {
-        const void *fn = in->tmp ? NULL : vu_jx_up_fn(in->hi);
-        call_u_imm(g, fn ? fn : in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
+        if (emit_upper(g, in)) stashed = in->tmp;
+        else {
+            const void *fn = in->tmp ? NULL : vu_jx_up_fn(in->hi);
+            call_u_imm(g, fn ? fn : in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
+        }
     }
-    if (!in->lo_nop && !emit_lower(g, in)) call_u_imm(g, (const void *)vu_jx_lo, in->lo);
-    if (in->tmp) call_u(g, (const void *)vu_jx_up_commit);
+    if (!in->lo_nop && !emit_lower(g, in)) {
+        int host = lo_hostfp(in->lo);
+        if (host) mxcsr_host(e);
+        call_u_imm(g, (const void *)vu_jx_lo, in->lo);
+        if (host) mxcsr_vu(e);
+    }
+    if (in->tmp) { if (stashed) emit_unstash(e, in->hi); else call_u(g, (const void *)vu_jx_up_commit); }
     if (in->ibit) st32i(e, OFF(i), in->lo);
     if (in->dslot) {   /* the branch before decided where to go */
         movi32(e, RAX, next);
@@ -469,7 +808,9 @@ static void emit_pair(Gen *g, int j) {
     if (in->dt) {
         if (!in->dslot) st32i(e, OFF(pc), next);
         if (in->ebit) st32i(e, OFF(e_slots), 1);
+        mxcsr_host(e);
         call_u_imm(g, (const void *)vu_jx_dt, in->hi);
+        mxcsr_vu(e);
         test32(e, RAX, RAX);
         uint8_t *p = jcc(e, CC_E);
         add_r14(e, j + 1);
@@ -496,7 +837,9 @@ static const void *generate(int unit, JIns *ins, int len, uint8_t *buf) {
         add_r14(e, j + 1);
         jmp_to(e, g_exit_pump);
     }
+    emit_slow(&g);
     while ((uintptr_t)e->p & 15) e1(e, 0xCC);
+    if ((size_t)(e->p - buf) > g_max_block) g_max_block = (size_t)(e->p - buf);
     g_code_used += (size_t)(e->p - buf);
     return buf;
 }
@@ -546,6 +889,98 @@ static JBlock *find(int unit, uint32_t pc) {
         while (d) { JBlock *x = d->next; free(d); d = x; }
     }
     return b;
+}
+
+/* ------------------------------------------------------------ PCX_VU_CHECK=1: the SSE forms against the interpreter's
+ * Every FMAC form (with four dest masks, written at once and held back) is emitted into a small routine and run on
+ * random and edge-case operands next to vu_jx_up; registers, ACC, ready cycles, flags and the flag queue must match. */
+static uint32_t st_rnd(uint64_t *s) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return (uint32_t)(*s >> 16); }
+static uint32_t st_flt(uint64_t *s, int near_e) {
+    uint32_t r = st_rnd(s), e;
+    if (near_e >= 0 && (r & 1)) e = (uint32_t)(near_e + (int)(st_rnd(s) % 61) - 30) & 255;
+    else switch ((r >> 1) & 15) {
+        case 0: e = 0; break;
+        case 1: e = 255; break;
+        case 2: e = 254 - st_rnd(s) % 3; break;
+        case 3: e = 1 + st_rnd(s) % 40; break;
+        case 4: e = 200 + st_rnd(s) % 55; break;
+        default: e = 90 + st_rnd(s) % 76; break;
+    }
+    uint32_t m = st_rnd(s) & 0x7FFFFF;
+    switch ((r >> 5) & 7) { case 0: m = 0; break; case 1: m = 0x7FFFFF; break; case 2: m &= 0x7FFF00; break; default: break; }
+    return (r & 0x80000000u) | (e << 23) | m;
+}
+static int st_same(const Vu *a, const Vu *b) {
+    return !memcmp(a->vf[2], b->vf[2], 32) && !memcmp(a->acc, b->acc, 16) && !memcmp(a->vf_rdy[2], b->vf_rdy[2], 64) &&
+           a->mac == b->mac && a->status == b->status && a->pq_n == b->pq_n && a->pq_head == b->pq_head && !memcmp(a->pq, b->pq, sizeof a->pq);
+}
+static void jit_selftest(void) {
+    static Vu va, vb;
+    uint64_t s = 0x2545F4914F6CDD1Dull;
+    long forms = 0, n = 0, bad = 0;
+    uint64_t slow0 = g_slow_runs;
+    flush_all();
+    for (uint32_t f = 0; f < 0x40; f++)
+        for (uint32_t sh = 0; sh < (f >= 0x3C ? 12u : 1u); sh++)
+            for (int dv = 0; dv < 4; dv++)
+                for (int tmp = 0; tmp < 2; tmp++) {
+                    static const uint32_t dests[4] = { 15, 8, 6, 5 };
+                    uint32_t hi = dests[dv] << 21 | 2u << 16 | 1u << 11 | (f >= 0x3C ? sh : 3u) << 6 | f;
+                    int toacc, src, kind = vu_jx_up_decode(hi, &toacc, &src);
+                    if (kind < 0 || (tmp && toacc)) continue;
+                    Gen g;
+                    memset(&g, 0, sizeof g);
+                    g.e.p = g_code + g_code_used; g.unit = 1; g.mask = 0x7FF;
+                    Em *e = &g.e;
+                    uint8_t *fn = e->p;
+                    prologue(e); ld64(e, R13, OFF(cyc));
+                    JIns in;
+                    memset(&in, 0, sizeof in);
+                    in.hi = hi; in.tmp = (uint8_t)tmp;
+                    emit_fmac(&g, &in);
+                    if (tmp) emit_unstash(e, hi);
+                    epilogue(e);
+                    emit_slow(&g);
+                    g_code_used = (size_t)(e->p - g_code);
+                    FlushInstructionCache(GetCurrentProcess(), fn, (SIZE_T)(e->p - fn));
+                    forms++;
+                    for (int it = 0; it < 3000; it++) {
+                        Vu *u = &va;
+                        memset(u->vf[1], 0, 48); memset(u->vf_rdy[1], 0, 96);
+                        for (int l = 0; l < 4; l++) {
+                            uint32_t a = kind == UK_ITOF ? st_rnd(&s) : st_flt(&s, -1);
+                            uint32_t b = st_flt(&s, (int)((a >> 23) & 255));
+                            uint32_t c = st_flt(&s, (int)((a >> 23) & 255) + (int)((b >> 23) & 255) - 127);
+                            switch (st_rnd(&s) & 15) {
+                            case 0: b = a ^ 0x80000000u; break;                 /* x - x */
+                            case 1: b = 0x3F800000u; c = a ^ 0x80000000u; break;   /* ACC - x * 1 */
+                            case 2: c = a; b = 0x3F800000u; break;
+                            default: break;
+                            }
+                            u->vf[1][l] = a; u->vf[2][l] = b; u->acc[l] = c; u->vf[3][l] = st_rnd(&s);
+                        }
+                        u->i = st_flt(&s, -1); u->q = st_flt(&s, -1);
+                        u->cyc = st_rnd(&s); u->mac = st_rnd(&s) & 0xFFFF; u->status = st_rnd(&s) & 0xFFF;
+                        u->pq_head = (int)(st_rnd(&s) & 15); u->pq_n = (st_rnd(&s) & 7) == 0 ? 16 : (int)(st_rnd(&s) & 3);
+                        for (int q = 0; q < 16; q++) { u->pq[q].rdy = st_rnd(&s); u->pq[q].mac = (uint16_t)st_rnd(&s); u->pq[q].kind = (uint8_t)(1 + (q & 1)); u->pq[q].clip = 0; }
+                        uint32_t opa[4], opb[4], opc[4];
+                        memcpy(opa, u->vf[1], 16); memcpy(opb, u->vf[2], 16); memcpy(opc, u->acc, 16);
+                        vb = va;
+                        ((void (*)(Vu *))(void *)fn)(&va);
+                        vu_jx_up(&vb, hi);
+                        n++;
+                        if (!st_same(&va, &vb) && ++bad <= 20) {
+                            LOG("vu selftest: SSE form %08X%s: a %08X %08X %08X %08X b %08X %08X %08X %08X acc %08X %08X %08X %08X", hi, tmp ? " (held)" : "",
+                                opa[0], opa[1], opa[2], opa[3], opb[0], opb[1], opb[2], opb[3], opc[0], opc[1], opc[2], opc[3]);
+                            LOG("  got %08X %08X %08X %08X acc %08X %08X %08X %08X mac %04X, want %08X %08X %08X %08X acc %08X %08X %08X %08X mac %04X",
+                                va.vf[3][0], va.vf[3][1], va.vf[3][2], va.vf[3][3], va.acc[0], va.acc[1], va.acc[2], va.acc[3], va.pq[(va.pq_head + va.pq_n - 1) & 15].mac,
+                                vb.vf[3][0], vb.vf[3][1], vb.vf[3][2], vb.vf[3][3], vb.acc[0], vb.acc[1], vb.acc[2], vb.acc[3], vb.pq[(vb.pq_head + vb.pq_n - 1) & 15].mac);
+                        }
+                    }
+                }
+    LOG("vu selftest: %ld of %ld SSE results differ from the interpreter's (%ld forms; %llu went to the C routine)",
+        bad, n, forms, (unsigned long long)(g_slow_runs - slow0));
+    flush_all();
 }
 
 /* ------------------------------------------------------------ the checker */
@@ -615,8 +1050,8 @@ static int check_block(Vu *u, JBlock *b, uint64_t limit, uint32_t maxpairs) {
         if (g_differ <= 100) LOG("vu check: VU%d from %03X (block of %u pairs, start cycle %llu, limit %llu): %s",
                                  unit, pc0, b->len, (unsigned long long)s_vu[unit].cyc, (unsigned long long)limit, msg);
     }
-    if (!(g_checked & (g_checked - 1)) || !(g_checked & ((1u << 20) - 1))) LOG("vu check: %llu runs compared, %llu differed, %llu blocks compiled",
-                                             (unsigned long long)g_checked, (unsigned long long)g_differ, (unsigned long long)g_compiled);
+    if (!(g_checked & (g_checked - 1)) || !(g_checked & ((1u << 20) - 1))) LOG("vu check: %llu runs compared, %llu differed, %llu blocks compiled, %llu FMAC operations left to C, largest block %zu bytes",
+                                             (unsigned long long)g_checked, (unsigned long long)g_differ, (unsigned long long)g_compiled, (unsigned long long)g_slow_runs, g_max_block);
     return n;
 }
 
@@ -629,6 +1064,6 @@ int vu_jit_run(Vu *u, uint64_t limit, uint32_t maxpairs) {
         b = find(unit, pc);
         if (!b) return 0;
     }
-    if (g_check) return check_block(u, b, limit, maxpairs);
+    if (g_vu_check) return check_block(u, b, limit, maxpairs);
     return g_enter[unit](u, limit, maxpairs, b->body);
 }

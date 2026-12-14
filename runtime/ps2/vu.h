@@ -45,8 +45,13 @@ void vu_jx_up(Vu *u, uint32_t hi);             /* upper instruction, result writ
 void vu_jx_up_tmp(Vu *u, uint32_t hi);         /* upper instruction, result held until vu_jx_up_commit */
 void vu_jx_up_commit(Vu *u);
 void vu_jx_lo(Vu *u, uint32_t lo);             /* lower instruction other than a branch */
+void vu_jx_pend(Vu *u, uint32_t w, uint64_t cyc);  /* pend_add: w = MAC | kind << 16 | clip << 24, ready at cyc + 4 */
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc);/* a branch at pc: sets br_pending/br_target when taken */
 const void *vu_jx_up_fn(uint32_t hi);          /* a four-lane routine (Vu *, uint32_t hi) for the upper instruction, or NULL */
+enum { UK_ADD, UK_SUB, UK_MUL, UK_MADD, UK_MSUB, UK_MAX, UK_MINI, UK_ITOF, UK_FTOI };   /* vu_jx_up_decode's kinds */
+enum { US_BC, US_I, US_Q, US_FT };             /* and sources: ft's broadcast lane, I, Q, ft */
+int vu_jx_up_decode(uint32_t hi, int *toacc, int *src);
+void vu_jx_up_stash(Vu *u, uint32_t hi, uint32_t *out);   /* the upper result to out (the flags go on their way) */
 void vu_jx_selftest(void);                     /* compares those routines with the interpreter's (logs the result) */
 #define VU_KICK_LOG 64
 extern int g_vu_ref;                           /* checker: 1 records XGKICKs, 2 also drops them and the D/T interrupts (reference run) */
@@ -56,6 +61,7 @@ extern int g_vu_nkicks;
 /* the recompiler: vu_jit.c */
 #define VU_JIT_MAXLEN 64                       /* most pairs in one block */
 extern int g_vu_jit;                           /* 1 unless PCX_VU_INTERP=1 */
+extern int g_vu_check;                         /* PCX_VU_CHECK=1 */
 void vu_jit_reset(void);
 void vu_jit_dirty(int unit);                   /* micro memory may have been written */
 int vu_jit_run(Vu *u, uint64_t limit, uint32_t maxpairs);   /* run blocks from u->pc (no branch or E bit pending)
