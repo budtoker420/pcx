@@ -181,6 +181,23 @@ static void rx_push(const uint8_t *p, int n) {
     for (int i = 0; i < n && g_rxn < FIFO_SIZE; i++) g_rx[g_rxn++] = p[i];
 }
 
+/* how long a command takes, in IOP cycles (36.864 MHz). The port's bit clock is 48 MHz divided by its baud divider
+ * (public ps2sdk: mx4sio_bd gives 2 = 24 MHz and 78h = 400 kHz; C0h is the controllers' 250 kHz of psx-spx):
+ * PCTRL0 bits 16-23, or bits 24-31 when SEND3 bit 30 picks the second divider (sio2regs.h). MCMAN sets divider 2 on
+ * the card ports. A byte is 8 clocks plus the inter-byte period of PCTRL1 bits 16-23
+ * (assumed to count the same clocks). The link is full duplex, every clock moves a bit each way, so a command lasts as
+ * long as its longer direction. The card's ACK delay and its flash busy time are not modelled (assumed small).
+ * The pad ports keep their earlier cost for now (both directions counted, C0h = 1200 cycles a byte): the formula
+ * below makes PADMAN's polls about a third shorter, which moves the test disc's intro animation by a few frames, so
+ * that change is left for its own round */
+static int64_t cmd_cycles(uint32_t s, int port, int txn, int rxn) {
+    if (port < 2) { int d = (int)(g_port1[port] >> 16 & 0xFF), per = d ? d * 1200 / 0xC0 : 1200; if (per < 300) per = 300; return (int64_t)(txn + rxn) * per; }
+    uint32_t div = (s >> 30 & 1) ? g_port1[port] >> 24 : g_port1[port] >> 16 & 0xFF, gap = g_port2[port] >> 16 & 0xFF;
+    if (!div) div = 0xC0;   /* a port nobody set up: the controllers' rate (assumed) */
+    int64_t n = txn > rxn ? txn : rxn;
+    return (n * (8 + gap) * div * 96 + 124) / 125;   /* 36.864 / 48 = 96 / 125 */
+}
+
 /* run the next command in SEND3 if all its bytes are here; returns its length in bytes, 0 if it has to wait, -1 when none is left */
 static int run_command(void) {
     if (g_cmd >= 16 || !g_send3[g_cmd]) return -1;
@@ -213,14 +230,7 @@ static int run_command(void) {
     rx_push(rx, rxn);
     if (rxblk > rxn) { uint8_t z[0x200]; memset(z, 0, sizeof z); rx_push(z, rxblk - rxn); }   /* and the receive block is as big as the transmit block */
     g_cmd++;
-    {   /* the byte time follows the port's divider (PCTRL0 bits 16-23): C0h for the pads, which psx-spx gives as 250 kHz
-         * (about 1200 IOP cycles a byte, the pad's port setting), 02h for MCMAN's PS2 card ports. What clock the divider
-         * divides is not documented, so the card's speed is assumed: about 8 us a byte (300 cycles). Much faster than
-         * that (under ~200 cycles a byte) the test disc lost the result of a card check and never polled the cards again */
-        int div = (int)(g_port1[port] >> 16 & 0xFF), per = div ? div * 1200 / 0xC0 : 1200;
-        if (per < 300) per = 300;
-        g_cost = (int64_t)(txn + rxn) * per;
-    }
+    g_cost = cmd_cycles(s, port, txn, rxn);
     return txn + rxn;
 }
 
