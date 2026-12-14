@@ -19,7 +19,7 @@ PlayStation side (the plan is in [docs/ps2-plan.md](docs/ps2-plan.md), the
 details in [docs/ps2-hardware.md](docs/ps2-hardware.md)). PS2 discs start and
 boot, but games are not playable yet: the first test disc plays its 3D intro
 with sound, goes through its title screen and main menu, formats a memory card
-and creates its save file (broken on current main, see below; or skips saving), plays the new-game cutscene and
+and creates its save file (or skips saving), plays the new-game cutscene and
 reaches gameplay with the player character walking the level, below real speed.
 
 | Round | Part | Status |
@@ -29,18 +29,13 @@ reaches gameplay with the player character walking the level, below real speed.
 | R3 | DMA controller, timers, GIF, GS software renderer, display output | done: test programs draw on screen |
 | R4 | Vector units (VU0/VU1), VIF, GIF paths 1 and 2 | done: vector unit and VIF test programs match the console |
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
-| R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`), SPU2 sound chip; the test disc loads its sound bank |
+| R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`) at the card port's own clock (formatting takes about 3 s, the first save about 6 s), SPU2 sound chip; the test disc loads its sound bank |
 | R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player stays on the ground and the streaks across gameplay are gone |
 | R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
 | R9+ | Speed (recompilers) and a Direct3D 11 GS renderer | in progress: x64 recompilers for the EE and both vector units are done (checked against the interpreters), the software GS renderer draws on several threads; the Direct3D 11 renderer is not started |
 
 ### Current roadblocks
 
-- **Memory cards.** Formatting a card hangs on current main: the card checks
-  stop partway through boot, so the game never sends the format. An earlier
-  build ([f6635ca](https://github.com/budtoker420/pcx/commit/f6635ca)) still formats, and the change that broke it is being tracked
-  down. Card writes are also too slow: formatting and the first save took
-  minutes even when they worked. Both are being fixed.
 - **Speed.** Headless test runs on a quiet machine reach about 49 VBlanks per
   second at boot and about 36 in gameplay (real speed is 60). The software GS
   renderer takes about 12 ms per VBlank on its own threads; a Direct3D 11 GS
