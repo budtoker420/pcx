@@ -10,7 +10,8 @@
  *    called code may look at them) and when the generated code returns;
  *  - before a call out, g_ee_ipc, pc and npc (and in_delay in a delay slot) are what the loop has set at that point;
  *  - a block runs only when the slice has room for all of it (r12 holds what is left), as in ee_block.c, so a slice
- *    ends after exactly the same instruction; the rest of a slice that has no room for the next block is stepped;
+ *    ends after exactly the same instruction; when the next block does not fit, its first instructions up to the
+ *    slice end run as a short block (none of them a branch) and anything left is stepped;
  *  - after every taken backward branch the loop-skipping hit counter (ee_loop_hit) is counted inline, and called
  *    with the same state as ee_block.c calls it when it says a loop may be skipped;
  *  - an instruction that calls out and leaves the CPU halted or idle, or drops recompiled code, ends the run there.
@@ -53,6 +54,7 @@ typedef struct JB {
     uint32_t pc, nwords, code;              /* where it starts, the words it was built from, its code */
     uint32_t link[2];                       /* next block (index + 1) in the list of its first and of its last page */
     uint32_t dead;
+    uint32_t slot;                          /* a short block: its g_short entry + 1 (0: the block of g_jmap) */
 } JB;
 static JB *g_jb;
 static uint32_t g_njb;
@@ -62,6 +64,13 @@ static uint32_t g_gen;                      /* counts dropped blocks: a run stop
 static int g_step_here;                     /* the block found is a "step this instruction" stub */
 static uint64_t g_impure;                   /* call outs that can touch more than EE registers and RAM (PCX_EE_CHECK) */
 static uint64_t g_n_compiled, g_n_dropped, g_n_flushes;
+/* Short blocks: when a slice ends inside the next block, the instructions left are what ee_cpu.c would step one at a
+ * time. Instead the first n instructions of the block (none of them a branch) run as a block of their own, made on
+ * demand per (pc, n) and kept in a small table; code 0 means there is nothing to run (pc is a branch). */
+#define SHORT_N 16384
+typedef struct { uint32_t pc, n, code, jb; } Short;
+static Short g_short[SHORT_N];
+static uint32_t short_slot(uint32_t pc, int n) { return ((pc >> 2) * 37u + (uint32_t)n) & (SHORT_N - 1); }
 
 typedef int (*EnterFn)(int n, const void *code);
 static EnterFn g_enter;
@@ -892,7 +901,8 @@ static int classify(uint32_t op) {   /* as ee_block.c's decode() sorts instructi
 
 static void kill(JB *j) {
     j->dead = 1;
-    g_jmap[j->pc >> 2] = 0;
+    if (!j->slot) g_jmap[j->pc >> 2] = 0;
+    else if (g_short[j->slot - 1].jb == (uint32_t)(j - g_jb) + 1) g_short[j->slot - 1].pc = ~0u;
     for (uint32_t w = j->pc >> 2; w < (j->pc >> 2) + j->nwords; w++) g_ee_code_map[w] -= EE_CODE_JIT;
     g_gen++;
     g_n_dropped++;
@@ -901,6 +911,7 @@ static void kill(JB *j) {
 static void reset_all(void) {
     for (uint32_t i = 0; i < g_njb; i++) if (!g_jb[i].dead) { kill(&g_jb[i]); g_n_dropped--; }
     memset(g_pg_head, 0, sizeof g_pg_head);
+    memset(g_short, 0xFF, sizeof g_short);
     for (uint32_t p = 0; p < RAM_SIZE / 4096; p++) g_ee_code_pg[p] &= (uint8_t)~EE_CODE_JIT;
     g_njb = 0;
     g_gen++;
@@ -924,19 +935,21 @@ void ee_jit_invalidate(uint32_t off, uint32_t len) {
     }
 }
 
-static uint32_t compile(uint32_t pc) {
+/* the block at pc; limit > 0: the short block of at most limit instructions, NULL-like 0 if it would be empty */
+static uint32_t compile(uint32_t pc, int limit) {
     static Gen gen;
     Ins ins[MAXBODY + 2];
-    int nb = 0, br = 0;
+    int nb = 0, br = 0, maxb = limit > 0 && limit < MAXBODY ? limit : MAXBODY;
     if (g_used + BLOCK_ROOM > CODE_SIZE || g_njb >= MAX_JB) {
         if (g_depth) return 0;
         LOG("ee jit: code buffer full (%u blocks, %zu KB), starting again", g_njb, g_used >> 10);
         reset_all();
     }
-    for (uint32_t a = pc; nb < MAXBODY && a + 4 <= RAM_SIZE; a += 4) {
+    for (uint32_t a = pc; nb < maxb && a + 4 <= RAM_SIZE; a += 4) {
         uint32_t op, sop;
         memcpy(&op, g_ee_ram + a, 4);
         int c = classify(op);
+        if (c == K_BRANCH && limit) break;   /* a short block stops before a branch */
         if (c == K_BRANCH) {   /* with its delay slot, if that is a plain instruction; else the branch is stepped */
             if (a + 8 <= RAM_SIZE) {
                 memcpy(&sop, g_ee_ram + a + 4, 4);
@@ -948,6 +961,7 @@ static uint32_t compile(uint32_t pc) {
         nb++;
         if (c == K_TERM) break;
     }
+    if (limit && !nb) return 0;
     Gen *g = &gen;
     uint8_t *start = g_code + g_used;
     uint32_t words = (uint32_t)nb + (br ? 2u : 0u);
@@ -987,13 +1001,17 @@ static uint32_t compile(uint32_t pc) {
     /* the block's record, its pages and its words */
     JB *j = &g_jb[g_njb];
     uint32_t idx = ++g_njb, p0 = pc >> 12, p1 = (pc + 4 * words - 1) >> 12;
-    j->pc = pc; j->nwords = words; j->code = (uint32_t)(start - g_code); j->dead = 0;
+    j->pc = pc; j->nwords = words; j->code = (uint32_t)(start - g_code); j->dead = 0; j->slot = 0;
     j->link[0] = g_pg_head[p0]; g_pg_head[p0] = idx;
     j->link[1] = 0;
     if (p1 != p0) { j->link[1] = g_pg_head[p1]; g_pg_head[p1] = idx; }
     for (uint32_t w = pc >> 2; w < (pc >> 2) + words; w++) g_ee_code_map[w] += EE_CODE_JIT;
     g_ee_code_pg[p0] |= EE_CODE_JIT; g_ee_code_pg[p1] |= EE_CODE_JIT;
-    g_jmap[pc >> 2] = j->code;
+    if (limit) {
+        uint32_t sl = short_slot(pc, limit);
+        g_short[sl].pc = pc; g_short[sl].n = (uint32_t)limit; g_short[sl].code = j->code; g_short[sl].jb = idx;
+        j->slot = sl + 1;
+    } else g_jmap[pc >> 2] = j->code;
     g_n_compiled++;
     if (!(g_n_compiled & (g_n_compiled - 1)) && g_n_compiled >= 1024)
         LOG("ee jit: %llu blocks compiled, %llu dropped, %llu flushes, %zu KB of code", (unsigned long long)g_n_compiled,
@@ -1085,6 +1103,7 @@ int ee_jit_enabled(int spin) {
             g_code = alloc_near(CODE_SIZE);
             g_jmap = VirtualAlloc(NULL, RAM_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             g_jb = malloc(sizeof(JB) * MAX_JB);
+            memset(g_short, 0xFF, sizeof g_short);
             if (!g_code || !g_jmap || !g_jb || far1 < -0x7F000000ll || far1 > 0x7F000000ll || far2 < -0x7F000000ll || far2 > 0x7F000000ll) {
                 g_on = 0;
                 LOG("ee jit: cannot set up the recompiler, interpreting");
@@ -1104,12 +1123,26 @@ int ee_jit_run(int *pn) {
     if (g_reset_pending && !g_depth) { g_reset_pending = 0; reset_all(); }   /* blocks made since go too: the buffer starts again */
     if (pc & 0xFE000003u) return 0;   /* only kuseg addresses in RAM (the same code at a kseg0 address is left to ee_block.c) */
     off = g_jmap[pc >> 2];
-    if (!off && !(off = compile(pc))) return 0;
+    if (!off && !(off = compile(pc, 0))) return 0;
     g_step_here = 0;
     g_depth++;
     n2 = g_check ? check_run(n, off, pc) : g_enter(n, g_code + off);
     g_depth--;
     *pn = n2;
     if (n2 != n) return 1;
-    return g_step_here ? 0 : -1;
+    if (g_step_here) return 0;
+    {   /* no room for the block: its first n instructions as a short block */
+        Short *sh = &g_short[short_slot(pc, n)];
+        if (sh->pc != pc || sh->n != (uint32_t)n) {
+            if (g_depth && (g_used + BLOCK_ROOM > CODE_SIZE || g_njb >= MAX_JB)) return -1;
+            off = compile(pc, n);
+            if (!off) { sh = &g_short[short_slot(pc, n)]; sh->pc = pc; sh->n = (uint32_t)n; sh->code = 0; sh->jb = 0; }
+        } else off = sh->code;
+        if (!off) return -1;
+        g_depth++;
+        n2 = g_check ? check_run(n, off, pc) : g_enter(n, g_code + off);
+        g_depth--;
+        *pn = n2;
+        return n2 != n ? 1 : -1;
+    }
 }
