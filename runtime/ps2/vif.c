@@ -48,7 +48,7 @@ static int g_busy;                   /* run() is executing */
 void vif_reset(void) { memset(g, 0, sizeof g); }
 
 /* ---- word queue */
-static int popw(Vif *v, uint32_t *w) {
+static __forceinline int popw(Vif *v, uint32_t *w) {
     if (!v->n) return 0;
     *w = v->w[v->head++ & (WORDS - 1)]; v->n--;
     return 1;
@@ -94,12 +94,14 @@ static int wait_ok(Vif *v, int u) {
     return 1;
 }
 
-/* ---- UNPACK */
-static uint32_t get_bits(Vif *v, int nb) {      /* nb <= 32; the words are known to be in the queue */
-    uint32_t w;
-    while (v->accbits < nb) { popw(v, &w); v->acc |= (uint64_t)w << v->accbits; v->accbits += 32; }
-    uint32_t x = (uint32_t)(v->acc & (nb == 32 ? 0xFFFFFFFFu : (1u << nb) - 1));
-    v->acc >>= nb; v->accbits -= nb;
+/* ---- UNPACK
+ * The data words are read through a copy of the queue position and the bit accumulator in locals (Bits), written
+ * back when unpack_run stops: kept in the Vif they were stored and reloaded for every component. */
+typedef struct { const uint32_t *w; uint32_t head, n; uint64_t acc; int accbits; } Bits;
+static __forceinline uint32_t get_bits(Bits *q, int nb) {     /* nb <= 32; the words are known to be in the queue */
+    while (q->accbits < nb) { q->acc |= (uint64_t)q->w[q->head++ & (WORDS - 1)] << q->accbits; q->n--; q->accbits += 32; }
+    uint32_t x = (uint32_t)(q->acc & (nb == 32 ? 0xFFFFFFFFu : (1u << nb) - 1));
+    q->acc >>= nb; q->accbits -= nb;
     return x;
 }
 
@@ -109,18 +111,21 @@ static int unpack_bits(int cmd) {               /* bits of data per vector */
 }
 
 /* read one vector's data and spread it over four words */
-static void unpack_fetch(Vif *v, uint32_t d[4]) {
-    int vn = v->ucmd >> 2 & 3, vl = v->ucmd & 3;
+static __forceinline void unpack_fetch(Bits *q, int ucmd, int usn, uint32_t d[4]) {
+    int vn = ucmd >> 2 & 3, vl = ucmd & 3;
     if (vl == 3) {
-        uint32_t x = get_bits(v, 16);
+        uint32_t x = get_bits(q, 16);
         d[0] = (x & 31) << 3; d[1] = (x >> 5 & 31) << 3; d[2] = (x >> 10 & 31) << 3; d[3] = (x >> 15 & 1) << 7;
         return;
     }
     int w = 32 >> vl, comps = vn + 1;
     d[0] = d[1] = d[2] = d[3] = 0;
+    if (vl == 0 && !q->accbits) {   /* 32-bit components on a word boundary (the usual case): whole words, as get_bits gives them */
+        for (int i = 0; i < comps; i++) { d[i] = q->w[q->head++ & (WORDS - 1)]; q->n--; }
+    } else
     for (int i = 0; i < comps; i++) {
-        uint32_t x = get_bits(v, w);
-        if (w < 32 && !v->usn && (x >> (w - 1) & 1)) x |= ~((1u << w) - 1);
+        uint32_t x = get_bits(q, w);
+        if (w < 32 && !usn && (x >> (w - 1) & 1)) x |= ~((1u << w) - 1);
         d[i] = x;
     }
     if (comps == 1) d[1] = d[2] = d[3] = d[0];                  /* S: x everywhere */
@@ -128,7 +133,7 @@ static void unpack_fetch(Vif *v, uint32_t d[4]) {
 }
 
 /* what the next vector does: 0 write data, 1 fill (a filling write: no data), 2 skip (skipping write); j = position in the write cycle */
-static int unpack_slot(const Vif *v, int *j) {
+static __forceinline int unpack_slot(const Vif *v, int *j) {
     int cl = v->cycle & 0xFF, wl = v->cycle >> 8 & 0xFF, p = (int)v->cpos;
     *j = p;
     if (!wl) return 0;                                          /* WL 0: never wraps, never skips */
@@ -136,7 +141,7 @@ static int unpack_slot(const Vif *v, int *j) {
     return p >= cl ? 1 : 0;
 }
 
-static void unpack_advance(Vif *v) {
+static __forceinline void unpack_advance(Vif *v) {
     int cl = v->cycle & 0xFF, wl = v->cycle >> 8 & 0xFF;
     int lim = !wl ? 0 : (!cl || cl >= wl) ? (cl ? cl : wl) : wl;
     v->cpos++;
@@ -148,20 +153,30 @@ static void unpack_advance(Vif *v) {
 static int unpack_run(Vif *v, int u) {
     uint8_t *mem = vu_data_mem(u);
     uint32_t qmask = u ? 0x3FF : 0xFF;
-    int vbits = unpack_bits(v->ucmd);
+    int vbits = unpack_bits(v->ucmd), ucmd = v->ucmd, usn = v->usn, mode = (int)(v->mode & 3), done = 1;
+    Bits q = { v->w, v->head, v->n, v->acc, v->accbits };
+    uint8_t mt[4][4];                           /* per write-cycle row (j, capped at 3): 0 data, 1 row, 2 column, 3 write protect */
+    for (int r = 0; r < 4; r++)
+        for (int f = 0; f < 4; f++) mt[r][f] = v->umask ? (uint8_t)(v->mask >> (2 * (4 * r + f)) & 3) : 0;
     while (v->num) {
         int j, kind = unpack_slot(v, &j), jj = j > 3 ? 3 : j;
         uint8_t *dest = mem + ((v->ubase + v->widx) & qmask) * 16;
         if (kind == 2) { v->widx++; unpack_advance(v); continue; }
-        int m[4], need = 0;
-        for (int f = 0; f < 4; f++) {
-            m[f] = v->umask ? (int)(v->mask >> (2 * (4 * jj + f)) & 3) : 0;   /* 0 data, 1 row, 2 column, 3 write protect */
-            if (!m[f] && kind == 0) need = 1;                                 /* a vector that is all masked reads no data */
+        if (kind == 0 && !v->umask && !mode) {   /* no mask, normal mode: the data as it is (the general path below gives the same) */
+            uint32_t d[4];
+            if (q.accbits + 32 * (int)q.n < vbits) { done = 0; break; }
+            unpack_fetch(&q, ucmd, usn, d);
+            for (int f = 0; f < 4; f++) memcpy(dest + f * 4, &d[f], 4);   /* word stores: one 16-byte load of d just after its word stores stalled on store forwarding */
+            v->widx++; v->num--;
+            unpack_advance(v);
+            continue;
         }
+        const uint8_t *m = mt[jj];
+        int need = kind == 0 && (!m[0] || !m[1] || !m[2] || !m[3]);   /* a vector that is all masked reads no data */
         uint32_t d[4] = { 0, 0, 0, 0 };
         if (need) {
-            if (v->accbits + 32 * (int)v->n < vbits) return 0;
-            unpack_fetch(v, d);
+            if (q.accbits + 32 * (int)q.n < vbits) { done = 0; break; }
+            unpack_fetch(&q, ucmd, usn, d);
         }
         for (int f = 0; f < 4; f++) {
             uint32_t out;
@@ -170,7 +185,7 @@ static int unpack_run(Vif *v, int u) {
             case 2: out = v->c[jj]; break;
             case 3: continue;
             default:
-                switch (v->mode & 3) {                    /* normal, offset, difference; mode 3 (recorded): the data, and the row takes it */
+                switch (mode) {                           /* normal, offset, difference; mode 3 (recorded): the data, and the row takes it */
                 case 1: out = d[f] + v->r[f]; break;
                 case 2: v->r[f] += d[f]; out = v->r[f]; break;
                 case 3: v->r[f] = d[f]; out = d[f]; break;
@@ -182,6 +197,8 @@ static int unpack_run(Vif *v, int u) {
         v->widx++; v->num--;
         unpack_advance(v);
     }
+    v->head = q.head; v->n = q.n;
+    if (!done) { v->acc = q.acc; v->accbits = q.accbits; return 0; }
     v->acc = 0; v->accbits = 0;                 /* the rest of the last word is padding */
     return 1;
 }

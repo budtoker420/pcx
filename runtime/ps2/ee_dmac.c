@@ -23,6 +23,7 @@
 #include "ps2_hw.h"
 #include "ipu.h"
 #include "ps2_state.h"
+#include "ee_priv.h"     /* ee_code_range */
 
 typedef struct DCh {
     uint32_t chcr, madr, qwc, tadr, asr[2], sadr;
@@ -150,9 +151,17 @@ static uint32_t add_addr(uint32_t a, uint32_t bytes) {   /* scratchpad addresses
     return a + bytes;
 }
 
-static uint8_t *mptr(uint32_t a, int ch, uint32_t len) {
+/* the memory side of a transfer; wr: the DMA writes it (code built from it is dropped). Main RAM is the first test
+ * of ee_ptr's translation (physical addresses below 32 MB); a read leaves the code map alone: nothing changes there,
+ * and checking it for every quadword sent to the VIF or GIF was a measurable part of the run. */
+static uint8_t *mptr(uint32_t a, int ch, uint32_t len, int wr) {
     if ((a & 0x80000000u) && ch != 8 && ch != 9) return g_ee_spr + (a & 0x3FF0u);
-    return ee_ptr(a & 0x1FFFFFF0u, len);
+    a &= 0x1FFFFFF0u;
+    if (a < (32u << 20) && len <= (32u << 20) - a) {
+        if (wr) ee_code_range(a, len);
+        return g_ee_ram + a;
+    }
+    return ee_ptr(a, len);
 }
 
 static int from_mem(int ch, uint32_t chcr) {
@@ -193,14 +202,21 @@ static int xfer(int ch, DCh *c, int nmax) {
             k = nmax - moved < 8 ? nmax - moved : 8;
             if ((uint32_t)k > c->qwc) k = (int)c->qwc;
             if (c->madr & 0x80000000u) { int room = (int)((0x4000 - (c->madr & 0x3FFF)) >> 4); if (k > room) k = room; }
+        } else if (ch <= 1 && from && !il) {     /* VIF0/VIF1 take up to their FIFO's room in one call (vif_dma_write pushes and
+                                                  * runs the unit one quadword at a time, as one call per quadword did) */
+            k = nmax - moved < 8 ? nmax - moved : 8;
+            if ((uint32_t)k > c->qwc) k = (int)c->qwc;
+            if (c->madr & 0x80000000u) { int room = (int)((0x4000 - (c->madr & 0x3FFF)) >> 4); if (k > room) k = room; }
         }
-        uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16);
-        if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16); }
+        uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16, !from);
+        if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16, !from); }
         if (!p) return -1;
         if (ch >= 5 && ch <= 7) {                /* SIF0/1/2: one quadword through the FIFO; a full or empty FIFO stalls */
             if (from ? !sif_ee_fifo_push(ch == 6 ? 1 : 3, (const uint32_t *)p) : !sif_ee_fifo_pop(ch == 5 ? 0 : 2, (uint32_t *)p)) break;
         } else if (ch <= 1 && (from || ch == 1)) {      /* VIF0/VIF1 (R4): the VIF may stall */
-            if (!(from ? vif_dma_write(ch, (const uint64_t *)p, 1) : vif_dma_read((uint64_t *)p, 1))) break;
+            int took = from ? vif_dma_write(ch, (const uint64_t *)p, k) : vif_dma_read((uint64_t *)p, 1);
+            if (!took) break;
+            k = took;
         } else if (ch == 4) {                    /* IPU_TO: the IPU's input FIFO (8 quadwords); a full FIFO stalls */
             if (!ipu_fifo_write(p)) break;
         } else if (ch == 3) {                    /* IPU_FROM: the output FIFO; an empty one stalls */
@@ -233,7 +249,7 @@ static int chain_tag(int ch, DCh *c) {
         else if (ch != 8) { warn_no_target(ch); c->tag_end = 1; c->qwc = 0; return 0; }
         else { memcpy(t, g_ee_spr + (c->sadr & 0x3FFF), 16); c->sadr = (c->sadr + 16) & 0x3FFF; }
     } else {
-        uint8_t *p = mptr(c->tadr, ch, 16);
+        uint8_t *p = mptr(c->tadr, ch, 16, 0);
         if (!p) return -1;
         memcpy(t, p, 16);
     }
