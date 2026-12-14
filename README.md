@@ -278,7 +278,7 @@ Games run without one. Profiles are not kept in git: write your own in
   interpreter instead of the recompiler, `PCX_EE_CHECK=1` compares every
   recompiled block with the interpreter and logs the first differences.
 - PlayStation 2 GS drawing: `PCX_GS_THREADS=N` sets how many threads draw
-  (default: one fewer than the processor count, at most 8; `1` draws on the
+  (default: two fewer than the processor count, at most 6; `1` draws on the
   single GS thread as before). The picture is the same for every N.
   `PCX_GS_STATS=1` logs their busy time, waits and primitives drawn alone with
   each status line. `PCX_GS_THREAD=0` runs the GS on the main thread.

@@ -621,6 +621,40 @@ textured Z-tested alpha-blended sprites, the main load of this disc, would give 
 `hle_tick()` (IOP thread scheduler, `iop_thread.c`) scans every thread and alarm every 32 IOP cycles and now takes
 about 10% of the run: a cached next-wake time would remove it.
 
+### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
+
+The GS thread applies the register writes in order as before, but no longer draws: it builds the drawing state once
+per change of a register `draw_setup` depends on (a set-up block, shared read-only) and passes each primitive through
+a ring to `PCX_GS_THREADS` band threads (default two fewer than the processors, at most 6; `1` keeps the single-thread
+path). Every band thread reads every primitive in order and draws only the rows whose 8-row strip it owns (strip `s`
+belongs to thread `s mod N`), so each pixel is drawn by one thread in the original order. Nothing about the console
+changes; the output is byte for byte the same for any thread count.
+
+That holds as long as no thread touches memory another thread writes at the same time. Tracked per 8 KB page:
+
+| Case | Handling |
+| --- | --- |
+| Frame/depth writes, same layout (base, width, format) | free: a layout ties each word to one pixel, so to one thread |
+| Page written with a second layout (a buffer reused in another format, Z over a frame buffer) | waits for the earlier writes |
+| Texture page with writes still running | waits for them; pages are bounded by the primitive's own texture coordinates (a convex combination of the vertex values, every reachable mip level, the wrap modes) |
+| Write to a page a running primitive reads as a texture | waits for those reads |
+| Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn alone on the GS thread after a full wait |
+| CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; expanded CLUTs live in 64 copies so running primitives keep theirs |
+| Host-to-local IMAGE | TRXDIR waits for drawing on the destination pages; a later IMAGE word waits for a primitive queued in between that touches them |
+| Local-to-local copy | waits for all drawing |
+| PCRTC read-out, local-to-host, `gs_sync` | wait for all drawing |
+| Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
+
+`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, primitives, waits and primitives
+drawn alone.
+
+Measured on the test disc's 3600-frame boot (`--fast`, one machine, other work running, so +-10%): GS thread busy
+56 -> 25 ms per VBlank, the EE waiting for it 26 -> 2 ms, 17.6 -> 22 pictures/s, 155 -> 130 s wall. 2, 4 and 8
+threads land within a few seconds of the default; 15 (more threads than free cores) is slower than 1. The GS thread
+setting up primitives (~25 ms) and the EE (~40 ms) are now the limit, not the drawing. A band thread spins 2000 pauses
+before it sleeps: 300 was clearly slower (wake-ups), 20000 the same as 2000. Each case gave the same screenshots as
+the single thread.
+
 ## Save states (`runtime/ps2/ps2_state.c`)
 
 Not hardware: a snapshot of the whole emulated machine at a frame boundary (the end of `host_present`), so a test can

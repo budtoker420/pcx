@@ -32,6 +32,7 @@ static int g_dirty = 1;         /* a register the set-up depends on changed sinc
 static uint64_t g_min_done;     /* the least band thread's progress, as last seen (dispatching thread only) */
 static void bands_wait(uint64_t target);
 static void bands_mem_read(int psm, uint32_t bp, int bw, int x0, int y0, int x1, int y1);
+static void bands_state_loaded(void);
 
 void gs_draw_reset(void) {
     memset(&S, 0, sizeof S);
@@ -654,6 +655,7 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 
 #define BAND_SH 3                   /* strips of 8 rows: a multiple of the 2 rows of a 64-byte column, so no cache line is shared */
 #define MAXB 16
+#define BAND_SPIN 2000              /* pause loops before a band thread sleeps: 300 measured slower (wake-ups), 20000 the same as 2000 */
 #define DL_SIZE 8192u               /* commands in the ring */
 #define SB_N 256u                   /* set-up blocks in their ring */
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
@@ -681,6 +683,7 @@ static uint32_t g_stamp, g_mkF[512], g_mkZ[512], g_mkT[512], g_mkX[512];
 static uint16_t g_lsF[512], g_lsZ[512], g_lsT[512];
 static uint32_t g_trx_stamp;
 static int g_trx_on;                        /* a host-to-local transfer is open; its pages are marked in g_mkX */
+static int g_trx_all;                       /* an open transfer whose pages are not marked (after a state load): wait for all */
 static uint64_t g_trx_wait;                 /* its next IMAGE word waits for this command */
 static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains;   /* statistics (PCX_GS_STATS) */
 
@@ -727,7 +730,7 @@ static DWORD WINAPI band_main(LPVOID arg) {
         LARGE_INTEGER b0, b1;
         if (i == h) {                       /* nothing to do: spin a little, then sleep until the next publish */
             int spins;
-            for (spins = 0; spins < 20000 && g_dl_head == i; spins++) _mm_pause();
+            for (spins = 0; spins < BAND_SPIN && g_dl_head == i; spins++) _mm_pause();
             if (g_dl_head == i) {
                 InterlockedExchange(&me->asleep, 1);    /* a full barrier: the publisher sees the flag or we see its position */
                 if (g_dl_head == i) WaitForSingleObject(me->wake, 2);
@@ -753,8 +756,8 @@ static void bands_start(void) {
     int n, w, y;
     g_bands_ready = 1;
     GetSystemInfo(&si);
-    n = (int)si.dwNumberOfProcessors - 1;
-    if (n > 8) n = 8;
+    n = (int)si.dwNumberOfProcessors - 2;   /* leave the EE and the GS thread a core each */
+    if (n > 6) n = 6;                       /* 6 and 8 measured the same; fewer hold up better on a busy machine */
     if (e && *e) n = atoi(e);
     if (n > MAXB) n = MAXB;
     if (n < 2) return;
@@ -1026,7 +1029,7 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
     Surf s;
     int i, n;
     uint64_t wait = 0;
-    g_trx_on = 0; g_trx_wait = 0; g_ctrx = 0;
+    g_trx_on = 0; g_trx_wait = 0; g_ctrx = 0; g_trx_all = 0;
     if (!g_nb) return;
     if (dir == 2) { if (g_dl_pend > g_min_done) { bands_wait(g_dl_pend); g_st_drains++; } return; }
     if (dir != 0) return;
@@ -1049,8 +1052,12 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
     g_trx_on = 1;
 }
 
+/* A save state was loaded (gs_draw_state; the band threads are idle after gs_sync): a transfer that was open when it
+ * was saved has no marked pages here, so until the next TRXDIR each IMAGE word waits for all the drawing. */
+static void bands_state_loaded(void) { g_trx_on = 0; g_trx_wait = 0; g_ctrx = 0; g_trx_all = 1; }
 /* an IMAGE word of a host-to-local transfer is about to be written */
 void gs_bands_trx_write(void) {
+    if (g_trx_all && g_dl_pend > g_min_done) { bands_wait(g_dl_pend); g_st_drains++; }
     if (g_trx_wait) { if (g_trx_wait > g_min_done) { bands_wait(g_trx_wait); g_st_waits++; } g_trx_wait = 0; }
 }
 
@@ -1179,5 +1186,5 @@ void gs_exec_reg(int reg, uint64_t v) {
  * gs_sync). The expanded CLUT is a cache: a new generation number makes the next textured draw rebuild it. */
 void gs_draw_state(StIO *s) {
     ST(s, S); ST(s, g_clut);
-    if (st_loading(s)) g_clut_gen++;
+    if (st_loading(s)) { g_clut_gen++; g_dirty = 1; bands_state_loaded(); }   /* a new set-up block; see bands_state_loaded */
 }
