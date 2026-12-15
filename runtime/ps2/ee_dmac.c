@@ -14,7 +14,8 @@
  * of 8 quadwords per channel in turn; a tag read costs one cycle. The real
  * memory system is slower; this is a documented approximation.
  *
- * Not implemented: MFIFO (D_RBSR/D_RBOR are stored only), stall control
+ * MFIFO: the ring wrap, the drain's stall on an empty ring and the MFIFO-empty
+ * status (see mf_drain). Not implemented: stall control
  * (D_CTRL STS/STD, D_STADR stored only), cycle stealing/release period,
  * channel priority (D_PCR), and the DMAC's bus-error conditions other than an
  * unmapped address. */
@@ -151,6 +152,18 @@ static uint32_t add_addr(uint32_t a, uint32_t bytes) {   /* scratchpad addresses
     return a + bytes;
 }
 
+/* MFIFO (ps2tek "DMAC"): with D_CTRL MFD 2 (VIF1) or 3 (GIF), SPR_FROM fills the ring D_RBOR/D_RBSR and that channel
+ * drains it as a source chain. Addresses in the ring wrap to D_RBOR | (address & D_RBSR); a drain tag read at
+ * SPR_FROM's MADR stalls the drain and sets D_STAT bit 14 (MFIFO empty). Assumed: the bit is set again on every
+ * stalled attempt, and data that follows a tag in the ring also stops at SPR_FROM's MADR. */
+static int mf_drain(void) { uint32_t m = (g_ctrl >> 2) & 3; return m == 2 ? 1 : m == 3 ? 2 : -1; }
+static uint32_t mf_wrap(uint32_t a) { return g_rbor | (a & g_rbsr); }
+static int mf_ring_data(int ch, const DCh *c) {   /* the drain's current data lies in the ring (not REFE/REF/REFS) */
+    uint32_t id = (c->chcr >> 28) & 7;
+    return ch == mf_drain() && ((c->chcr >> 2) & 3) == 1 && id != 0 && id != 3 && id != 4;
+}
+static void mf_empty(void) { g_stat |= 1u << 14; update_irq(); }
+
 /* the memory side of a transfer; wr: the DMA writes it (code built from it is dropped). Main RAM is the first test
  * of ee_ptr's translation (physical addresses below 32 MB); a read leaves the code map alone: nothing changes there,
  * and checking it for every quadword sent to the VIF or GIF was a measurable part of the run. */
@@ -191,6 +204,7 @@ static void finish(int ch, int buserr) {
 static int xfer(int ch, DCh *c, int nmax) {
     int moved = 0, from = from_mem(ch, c->chcr), il = ((c->chcr >> 2) & 3) == 2;
     uint32_t tq = (g_sqwc >> 16) & 0xFF, sk = g_sqwc & 0xFF;
+    int mf = mf_ring_data(ch, c), mf_fill = ch == 8 && mf_drain() >= 0;   /* MFIFO: the drain reads the ring, SPR_FROM fills it */
     if (il && !tq) {   /* hardware: nothing is skipped so it runs as a plain transfer; with a skip it never ends (the tests leave that out) */
         if (sk) { LOG("dmac: interleave with a zero transfer count and a skip on channel %d: stopped", ch); c->qwc = 0; return 0; }
         il = 0;
@@ -207,6 +221,13 @@ static int xfer(int ch, DCh *c, int nmax) {
             k = nmax - moved < 8 ? nmax - moved : 8;
             if ((uint32_t)k > c->qwc) k = (int)c->qwc;
             if (c->madr & 0x80000000u) { int room = (int)((0x4000 - (c->madr & 0x3FFF)) >> 4); if (k > room) k = room; }
+        }
+        if (mf) {   /* MFIFO drain: up to the ring's end and SPR_FROM's MADR */
+            c->madr = mf_wrap(c->madr);
+            int room = (int)((g_rbsr + 16 - (c->madr & g_rbsr)) >> 4), filled = (int)(((mf_wrap(g_ch[8].madr) - c->madr) & g_rbsr) >> 4);
+            if (!filled) { mf_empty(); break; }
+            if (k > room) k = room;
+            if (k > filled) k = filled;
         }
         uint8_t *p = mptr(c->madr, ch, (uint32_t)k * 16, !from);
         if (!p && k > 1) { k = 1; p = mptr(c->madr, ch, 16, !from); }
@@ -231,6 +252,7 @@ static int xfer(int ch, DCh *c, int nmax) {
         }
         for (int i = 0; i < k; i++) {
             c->madr = add_addr(c->madr, 16);
+            if (mf || mf_fill) c->madr = mf_wrap(c->madr);
             if (ch >= 8) c->sadr = (c->sadr + 16) & 0x3FFF;
             c->qwc--;
             if (il && ++c->blk == (int)tq) { c->blk = 0; c->madr = add_addr(c->madr, sk * 16); }
@@ -249,6 +271,10 @@ static int chain_tag(int ch, DCh *c) {
         else if (ch != 8) { warn_no_target(ch); c->tag_end = 1; c->qwc = 0; return 0; }
         else { memcpy(t, g_ee_spr + (c->sadr & 0x3FFF), 16); c->sadr = (c->sadr + 16) & 0x3FFF; }
     } else {
+        if (ch == mf_drain()) {   /* MFIFO: the tag is read from the ring; an empty ring stalls the drain */
+            c->tadr = mf_wrap(c->tadr);
+            if (c->tadr == mf_wrap(g_ch[8].madr)) { mf_empty(); return 1; }
+        }
         uint8_t *p = mptr(c->tadr, ch, 16, 0);
         if (!p) return -1;
         memcpy(t, p, 16);
@@ -285,6 +311,12 @@ static int chain_tag(int ch, DCh *c) {
         default: c->madr = add_addr(ta, 16); c->tag_end = 1; break;                                      /* end */
         }
         c->chcr = (c->chcr & ~(3u << 4)) | ((asp & 3) << 4);
+        if (ch == mf_drain()) {   /* ps2tek: TADR wraps, MADR too for data in the ring; REFE/REF/REFS data is elsewhere: no stall, but the empty interrupt */
+            int ref = id == 0 || id == 3 || id == 4;
+            c->tadr = mf_wrap(c->tadr);
+            if (qwc && !ref) c->madr = mf_wrap(c->madr);
+            if (qwc && ref && c->tadr == mf_wrap(g_ch[8].madr)) mf_empty();
+        }
     }
     if (irq && (c->chcr & CHCR_TIE)) c->tag_end = 1;
     return 0;
