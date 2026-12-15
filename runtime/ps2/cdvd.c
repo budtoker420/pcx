@@ -16,6 +16,7 @@
 #include <time.h>
 #include "ee.h"
 #include "ps2_hw.h"
+#include "iop.h"
 #include "ps2_state.h"
 
 #define MS 36864                         /* IOP cycles per millisecond */
@@ -32,7 +33,9 @@ enum { X_NODISC = 0x100, X_RANGE, X_BADCMD };
 static uint8_t g_ncmd, g_nparam[16], g_nparams;
 static uint8_t g_sin[16], g_sins, g_sout[32], g_souts, g_sread;
 static int g_intr, g_error, g_status, g_phase, g_cmd;
-static int g_sbusy;
+static int g_sbusy;                      /* IOP cycles until the S command is done (status bit 7) */
+static uint64_t g_sbusy_t;               /* the IOP clock when g_sbusy was last counted down (not in states: set again on the first use) */
+static int g_sbusy_t_ok;
 static int g_pend;                       /* the complete interrupt waits for the data to reach the IOP (cycles left before it is raised anyway) */
 static int g_wait;                       /* IOP cycles until the current phase step happens */
 static uint32_t g_pos;                   /* LSN under the laser */
@@ -43,11 +46,20 @@ static int g_fh, g_ft, g_fn;             /* head, tail, bytes */
 static uint8_t g_nvm[1024];
 static uint8_t g_keystate, g_keyxor, g_dec;
 
+/* S busy counts the IOP clock itself, so it also runs out while an interrupt handler polls it (CDVDMAN's handler sends
+ * an S command and waits for bit 7 of register 17 in place; devices are not stepped inside a handler) */
+static void sbusy_update(void) {
+    uint64_t now = g_iop.cycles;
+    if (g_sbusy > 0 && g_sbusy_t_ok) g_sbusy = now - g_sbusy_t >= (uint64_t)g_sbusy ? 0 : g_sbusy - (int)(now - g_sbusy_t);
+    g_sbusy_t = now; g_sbusy_t_ok = 1;
+}
+
 static uint8_t bcd(int v) { return (uint8_t)((v / 10 << 4) | (v % 10)); }
 
 void cdvd_reset(void) {
     g_ncmd = g_nparams = g_sins = g_souts = g_sread = 0;
     g_intr = g_error = g_pend = g_sbusy = g_wait = g_fh = g_ft = g_fn = 0;
+    g_sbusy_t_ok = 0;
     g_phase = PH_IDLE; g_pos = g_lsn = g_left = 0;
     g_status = ps2_disc_is_open() ? ST_SPIN : ST_STOP;
     memset(g_nvm, 0, sizeof g_nvm);
@@ -206,7 +218,7 @@ static void ncommand(int cmd) {
 }
 
 void cdvd_run(int cyc) {
-    if (g_sbusy > 0) g_sbusy -= cyc;
+    sbusy_update();
     if (g_pend > 0 && (g_pend -= cyc) <= 0) { g_pend = 0; irq(IR_DONE); }    /* nobody took the data: finish anyway */
     while (g_phase != PH_IDLE) {
         if (cyc < g_wait) { g_wait -= cyc; return; }
@@ -254,7 +266,7 @@ static void scommand(int cmd) {
     }
     memcpy(g_sout, r, n); g_souts = (uint8_t)n; g_sread = 0;
     g_sins = 0;
-    g_sbusy = 300;
+    g_sbusy = 300; g_sbusy_t = g_iop.cycles; g_sbusy_t_ok = 1;
 }
 
 /* ------------------------------------------------------------ registers */
@@ -267,7 +279,7 @@ uint8_t cdvd_io_rd(uint32_t a) {
     case 0x08: return (uint8_t)g_intr;
     case 0x0A: return (uint8_t)(ps2_disc_is_open() ? g_status : ST_OPEN);
     case 0x0F: return (uint8_t)disc_type();
-    case 0x17: return (uint8_t)((g_sbusy > 0 ? 0x80 : 0) | (g_sread >= g_souts ? 0x40 : 0));
+    case 0x17: sbusy_update(); return (uint8_t)((g_sbusy > 0 ? 0x80 : 0) | (g_sread >= g_souts ? 0x40 : 0));
     case 0x18: return g_sread < g_souts ? g_sout[g_sread++] : 0;
     case 0x38: return g_keystate;
     case 0x39: return g_keyxor;
@@ -307,4 +319,5 @@ void cdvd_state(StIO *s) {
     ST(s, g_intr); ST(s, g_error); ST(s, g_status); ST(s, g_phase); ST(s, g_cmd); ST(s, g_sbusy); ST(s, g_pend); ST(s, g_wait);
     ST(s, g_pos); ST(s, g_lsn); ST(s, g_left); ST(s, g_ssize); ST(s, g_dvd_read); ST(s, g_spin);
     ST(s, g_fifo); ST(s, g_fh); ST(s, g_ft); ST(s, g_fn); ST(s, g_nvm); ST(s, g_keystate); ST(s, g_keyxor); ST(s, g_dec);
+    if (st_loading(s)) g_sbusy_t_ok = 0;
 }
