@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <emmintrin.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
 #include "ps2_state.h"
@@ -217,6 +218,26 @@ static __forceinline uint32_t texel_px(const Tex *t, int lvl, int iu, int iv) {
 
 static inline void unpack_px(uint32_t p, int o[4]) { o[0] = p & 255; o[1] = (p >> 8) & 255; o[2] = (p >> 16) & 255; o[3] = (int)(p >> 24); }
 
+/* The bilinear sum of sample_level, (a*(16-wu)*(16-wv) + b*wu*(16-wv) + c*(16-wu)*wv + d*wu*wv) >> 8 per channel, for
+ * weights 0-15. Each product is at most 255 * 256, and so is the sum of the four (the weights add up to 256), so
+ * unsigned 16-bit lanes hold every product and partial sum exactly: the same values as the int sums. */
+static __forceinline void bilerp(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int wu, int wv, int o[4]) {
+    __m128i t = _mm_set_epi32((int)d, (int)c, (int)b, (int)a), z = _mm_setzero_si128();
+    short wa = (short)((16 - wu) * (16 - wv)), wb = (short)(wu * (16 - wv)), wc = (short)((16 - wu) * wv), wd = (short)(wu * wv);
+    __m128i s = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(t, z), _mm_set_epi16(wb, wb, wb, wb, wa, wa, wa, wa)),
+                              _mm_mullo_epi16(_mm_unpackhi_epi8(t, z), _mm_set_epi16(wd, wd, wd, wd, wc, wc, wc, wc)));
+    s = _mm_srli_epi16(_mm_add_epi16(s, _mm_srli_si128(s, 8)), 8);
+    unpack_px((uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(s, s)), o);
+}
+/* the same with any weights (out of 0-15 only for huge or NaN coordinates): the int sums themselves */
+static __forceinline void bilerp_any(uint32_t pa, uint32_t pb, uint32_t pc, uint32_t pd, int wu, int wv, int o[4]) {
+    int a[4], b[4], cc[4], d[4], c;
+    if ((unsigned)wu < 16u && (unsigned)wv < 16u) { bilerp(pa, pb, pc, pd, wu, wv, o); return; }
+    unpack_px(pa, a); unpack_px(pb, b); unpack_px(pc, cc); unpack_px(pd, d);
+    for (c = 0; c < 4; c++)
+        o[c] = (a[c] * (16 - wu) * (16 - wv) + b[c] * wu * (16 - wv) + cc[c] * (16 - wu) * wv + d[c] * wu * wv) >> 8;
+}
+
 static __forceinline void sample_level(const Tex *t, int lvl, double u, double v, int bilinear, int o[4]) {
     if (lvl) { double sc = 1.0 / (double)(1 << lvl); u *= sc; v *= sc; }   /* level 0: sc is 1.0, multiplying changes nothing */
     if (!bilinear) {
@@ -224,15 +245,11 @@ static __forceinline void sample_level(const Tex *t, int lvl, double u, double v
     } else {
         double fu = u - 0.5, fv = v - 0.5;
         int iu = ifloor(fu), iv = ifloor(fv);
-        int wu = (int)((fu - iu) * 16.0), wv = (int)((fv - iv) * 16.0), c;
-        int a[4], b[4], cc[4], d[4];
+        int wu = (int)((fu - iu) * 16.0), wv = (int)((fv - iv) * 16.0);
         /* each of the two columns and two rows is wrapped once for the four texels (the same coordinates) */
         int u0 = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu), u1 = wrap_coord(iu + 1, t->w[lvl], t->wms, t->minu, t->maxu);
         int v0 = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv), v1 = wrap_coord(iv + 1, t->h[lvl], t->wmt, t->minv, t->maxv);
-        unpack_px(texel_at(t, lvl, u0, v0), a); unpack_px(texel_at(t, lvl, u1, v0), b);
-        unpack_px(texel_at(t, lvl, u0, v1), cc); unpack_px(texel_at(t, lvl, u1, v1), d);
-        for (c = 0; c < 4; c++)
-            o[c] = (a[c] * (16 - wu) * (16 - wv) + b[c] * wu * (16 - wv) + cc[c] * (16 - wu) * wv + d[c] * wu * wv) >> 8;
+        bilerp_any(texel_at(t, lvl, u0, v0), texel_at(t, lvl, u1, v0), texel_at(t, lvl, u0, v1), texel_at(t, lvl, u1, v1), wu, wv, o);
     }
 }
 
@@ -267,6 +284,38 @@ static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
     }
 }
 
+/* A sprite's texture lookups worked out once per column and once per row (draw_sprite): a sprite samples one mip level
+ * with one filter (its Q is the second vertex's), and its U depends only on the column and its V only on the row, so
+ * the wrapped texel columns u0/u1 and weight wu of sample_level are the same down a column, v0/v1/wv along a row. The
+ * texels come from local memory (texel_at) or from a decoded copy of the box they lie in (tc, made by the band thread
+ * that draws the rows, see draw_sprite); with the copy u0/u1 are offsets into a row of it and v0/v1 offsets of rows. */
+typedef struct {
+    const int *u0, *u1;             /* per column (index x - x0) */
+    const __m128i *wq;              /* per column: 16 - wu in the low four 16-bit lanes, wu in the high four */
+    int v0, v1;                     /* the current row */
+    __m128i wv0, wv1;               /* the current row: 16 - wv and wv in every lane */
+    int lvl, bil;
+    const uint32_t *tc;             /* the decoded box, or NULL */
+} SprTex;
+
+/* The texel a sprite fragment reads, as sample_level gives it, as RGBA: mode 1 from local memory, mode 2 from the
+ * decoded box. The weights are 0-15 (draw_sprite checks), so the bilinear sum is bilerp's, with the column's and the
+ * row's factors multiplied in one after the other: a*(16-wu) is at most 4080 and a*(16-wu)*(16-wv) at most 65280, so
+ * every product and partial sum is exact in unsigned 16-bit lanes, and the sum is the same. */
+static __forceinline uint32_t spr_sample(const Tex *t, const SprTex *sp, int mode, int k) {
+#define SPR_TX(U, V) (mode == 2 ? sp->tc[(V) + (U)] : texel_at(t, sp->lvl, (U), (V)))
+    if (!sp->bil) return SPR_TX(sp->u0[k], sp->v0);
+    {
+        __m128i z = _mm_setzero_si128(), w = sp->wq[k], s;
+        __m128i ab = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v0)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v0))), z);
+        __m128i cd = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v1)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v1))), z);
+        s = _mm_add_epi16(_mm_mullo_epi16(_mm_mullo_epi16(ab, w), sp->wv0), _mm_mullo_epi16(_mm_mullo_epi16(cd, w), sp->wv1));
+        s = _mm_srli_epi16(_mm_add_epi16(s, _mm_srli_si128(s, 8)), 8);
+        return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(s, s));
+    }
+#undef SPR_TX
+}
+
 /* ---- per-primitive state ---- */
 typedef struct {
     int tme, fge, abe, fst, iip, ctx;
@@ -274,6 +323,8 @@ typedef struct {
     uint32_t fbp, zbp, fbmsk, zmask;
     int sx0, sy0, sx1, sy1, aa, ab, ac, ad, afix, fba, dthe, clamp, pabe, scanmsk;
     int fogr, fogg, fogb;
+    int zacc, wold;                 /* the depth buffer is read or written; frag reads the old frame pixel */
+    int bsel;                       /* the blend's A, B and D selections as A * 9 + B * 3 + D (3, "0", counted as 2) */
     int dm[16];
     Surf fs, zs;                    /* the frame buffer and the depth buffer */
     Tex tx;
@@ -300,12 +351,15 @@ static void draw_setup(Draw *d) {
     d->aa = (int)(S.alpha[c] & 3); d->ab = (int)((S.alpha[c] >> 2) & 3);
     d->ac = (int)((S.alpha[c] >> 4) & 3); d->ad = (int)((S.alpha[c] >> 6) & 3);
     d->afix = (int)((S.alpha[c] >> 32) & 255);
+    d->bsel = (d->aa > 2 ? 2 : d->aa) * 9 + (d->ab > 2 ? 2 : d->ab) * 3 + (d->ad > 2 ? 2 : d->ad);
     d->fba = (int)(S.fba[c] & 1); d->dthe = (int)(S.dthe & 1); d->clamp = (int)(S.colclamp & 1);
     d->pabe = (int)(S.pabe & 1); d->scanmsk = (int)(S.scanmsk & 3);
     d->fogr = (int)(S.fogcol & 255); d->fogg = (int)((S.fogcol >> 8) & 255); d->fogb = (int)((S.fogcol >> 16) & 255);
     for (i = 0; i < 16; i++) { int n = (int)((S.dimx >> (i * 4)) & 7); d->dm[i] = n >= 4 ? n - 8 : n; }
     gs_surf(&d->fs, d->fpsm, d->fbp, d->fbw);
     gs_surf(&d->zs, d->zpsm, d->zbp, d->fbw);   /* the depth buffer shares the frame buffer's width */
+    d->zacc = (d->zte && d->ztst >= 2) || !d->zmsk;
+    d->wold = d->date || d->abe || d->fbmsk || (d->ate && d->afail == 3);
     if (d->tme) tex_setup(&d->tx, c);
 }
 
@@ -331,51 +385,109 @@ static __forceinline uint32_t fb_encode(int psm, uint32_t m) {       /* m = ABGR
 }
 static inline int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 
+/* Format classes, so frag can be compiled for one frame and one depth format (its FK and ZK, constants at the call):
+ * FK 1 CT32 or Z32, 2 CT24 or Z24, 3 CT16 or CT16S, 0 any (d->fpsm); ZK 1 the depth buffer is not touched (!zacc),
+ * 2 Z32, 3 Z24, 4 Z16 or Z16S, 0 any (d->zpsm). The formats of a class take the same path through every step of frag
+ * (the access width, fb_decode, fb_encode, the destination alpha bit, the dither, the depth mask) and have the same page
+ * shape (64x32 pixels for the 32-bit ones, 64x64 for the 16-bit ones); only their layout table differs, and that comes
+ * from the surface. So the class's first format stands for all of them. */
+static int fk_of(int psm) {
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: return 1;
+    case GS_PSMCT24: case GS_PSMZ24: return 2;
+    case GS_PSMCT16: case GS_PSMCT16S: return 3;
+    default: return 0;
+    }
+}
+static int zk_of(const Draw *d) {
+    if (!d->zacc) return 1;
+    switch (d->zpsm) {
+    case GS_PSMZ32: return 2;
+    case GS_PSMZ24: return 3;
+    case GS_PSMZ16: case GS_PSMZ16S: return 4;
+    default: return 0;
+    }
+}
+#define FK_PSM(FK, d) ((FK) == 1 ? GS_PSMCT32 : (FK) == 2 ? GS_PSMCT24 : (FK) == 3 ? GS_PSMCT16 : (d)->fpsm)
+#define ZK_PSM(ZK, d) ((ZK) == 2 ? GS_PSMZ32 : (ZK) == 3 ? GS_PSMZ24 : (ZK) == 4 ? GS_PSMZ16 : (d)->zpsm)
+
 /* The tests that need the old frame pixel and the depth buffer: the destination alpha test and the depth test
  * (the frame pixel is read only when something uses it). *z is cut to the depth format's width. Returns 0 when
- * the fragment is dropped. */
-static __forceinline int frag_tests(const Draw *d, int x, int y, uint32_t *z, int want_old, uint32_t *oldraw, int dest[4]) {
+ * the fragment is dropped. fpsm and zpsm are the formats (FK_PSM, ZK_PSM), ZK the depth class. */
+static __forceinline int frag_tests(const Draw *d, int fpsm, int zpsm, int ZK, uint32_t fo, uint32_t zo, uint32_t *z, int want_old, uint32_t *oldraw, int dest[4]) {
     if (want_old) {
-        *oldraw = surf_rd(&d->fs, d->fpsm, x, y);
-        fb_decode(d->fpsm, *oldraw, dest);
+        *oldraw = surf_rd_at(g_gs_mem, &d->fs, fpsm, fo);
+        fb_decode(fpsm, *oldraw, dest);
     } else { *oldraw = 0; dest[0] = dest[1] = dest[2] = dest[3] = 0; }
-    if (d->date && d->fpsm != GS_PSMCT24 && d->fpsm != GS_PSMZ24) {
-        int bit = (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32) ? (int)((*oldraw >> 31) & 1) : (int)((*oldraw >> 15) & 1);
+    if (d->date && fpsm != GS_PSMCT24 && fpsm != GS_PSMZ24) {
+        int bit = (fpsm == GS_PSMCT32 || fpsm == GS_PSMZ32) ? (int)((*oldraw >> 31) & 1) : (int)((*oldraw >> 15) & 1);
         if (bit != d->datm) return 0;
     }
-    *z &= d->zmask;
+    if (ZK == 1) return !(d->zte && d->ztst == 0);   /* no depth read (a test other than NEVER or ALWAYS would be one), no write */
+    *z &= ZK == 2 ? 0xFFFFFFFFu : ZK == 3 ? 0xFFFFFFu : ZK == 4 ? 0xFFFFu : d->zmask;
     if (d->zte && d->ztst != 1) {           /* ALWAYS passes without looking at the old depth */
         uint32_t zold;
         if (d->ztst == 0) return 0;
-        zold = surf_rd(&d->zs, d->zpsm, x, y) & d->zmask;
+        zold = surf_rd_at(g_gs_mem, &d->zs, zpsm, zo) & (ZK == 2 ? 0xFFFFFFFFu : ZK == 3 ? 0xFFFFFFu : ZK == 4 ? 0xFFFFu : d->zmask);
         if (d->ztst == 2 ? *z < zold : *z <= zold) return 0;
     }
     return 1;
 }
 
+/* spm: 0 the texture is sampled from s, t, q, u, v; 1 or 2 from a sprite's per-column and per-row lookups (sp, column
+ * k), mode 1 reading local memory and mode 2 the decoded box (spr_sample). FK, ZK: the format classes (fk_of, zk_of) or
+ * 0. nosc: x and y are known to be inside the scissor. All constants at the call. */
 static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, int g, int b, int a, int f,
-                 double s, double t, double q, double u, double v) {
+                 double s, double t, double q, double u, double v, const SprTex *sp, int spm, int k, int FK, int ZK, int nosc) {
     int cv[3], av, c, pass_fb = 1, pass_z = 1, rgbonly = 0;
     int dest[4];
-    uint32_t oldraw;
-    if (x < d->sx0 || x > d->sx1 || y < d->sy0 || y > d->sy1) return;
+    const int fpsm = FK_PSM(FK, d), zpsm = ZK_PSM(ZK, d);
+    uint32_t oldraw, fo, zo;
+    if (!nosc && (x < d->sx0 || x > d->sx1 || y < d->sy0 || y > d->sy1)) return;
     if (d->scanmsk == 2 && !(y & 1)) return;
     if (d->scanmsk == 3 && (y & 1)) return;
-    /* Without an alpha test nothing the texture gives can stop the fragment (the alpha test is the only thing
-     * that looks at the colour before the write), so the destination alpha and depth tests go first and a hidden
-     * fragment costs no texture work. With an alpha test they run after it, as the hardware orders them. */
-    if (!d->ate && !frag_tests(d, x, y, &z, d->date || d->abe || d->fbmsk, &oldraw, dest)) return;
+    /* the pixel's place in the frame buffer, for the read and the write, and in the depth buffer */
+    fo = FK ? surf_off_sh(&d->fs, x, y, 6, FK == 3 ? 6 : 5) : surf_off0(&d->fs, x, y);
+    zo = ZK == 1 ? 0 : ZK ? surf_off_sh(&d->zs, x, y, 6, ZK == 4 ? 6 : 5) : (d->zacc ? surf_off0(&d->zs, x, y) : 0);
+    /* The destination alpha and depth tests go first, also with an alpha test (the hardware runs them after it): they
+     * only read, and a fragment either of them drops is dropped whatever the alpha test gives, so the order changes
+     * nothing but the work spent on hidden fragments (no texture work). The old pixel is read when the destination
+     * alpha test, blending, the frame mask or an RGB-only write (a failed alpha test with AFAIL 3) can use it;
+     * otherwise dest[] is unused. */
+    if (!frag_tests(d, fpsm, zpsm, ZK, fo, zo, &z, d->wold, &oldraw, dest)) return;
     cv[0] = r; cv[1] = g; cv[2] = b; av = a;
     if (d->tme) {
         int ct[4];
         const Tex *tx = &d->tx;
-        double tu, tv, tq = 1.0;
-        if (d->fst) { tu = u; tv = v; }
-        else {
-            tq = q != 0.0 ? q : 1.0;
-            tu = s / tq * (double)(1 << tx->tw); tv = t / tq * (double)(1 << tx->th);
+        if (spm) {   /* (separate values, not an array: an array here was stored and read back through memory) */
+            uint32_t p = spr_sample(tx, sp, spm, k);
+            int t0 = (int)(p & 255), t1 = (int)((p >> 8) & 255), t2 = (int)((p >> 16) & 255), t3 = (int)(p >> 24);
+            switch (tx->tfx) {
+            case 0:
+                cv[0] = clamp255((t0 * cv[0]) >> 7); cv[1] = clamp255((t1 * cv[1]) >> 7); cv[2] = clamp255((t2 * cv[2]) >> 7);
+                av = tx->tcc ? clamp255((t3 * a) >> 7) : a;
+                break;
+            case 1:
+                cv[0] = t0; cv[1] = t1; cv[2] = t2;
+                av = tx->tcc ? t3 : a;
+                break;
+            default:
+                cv[0] = clamp255(((t0 * cv[0]) >> 7) + a); cv[1] = clamp255(((t1 * cv[1]) >> 7) + a); cv[2] = clamp255(((t2 * cv[2]) >> 7) + a);
+                if (tx->tfx == 2) av = tx->tcc ? clamp255(t3 + a) : a;
+                else av = tx->tcc ? t3 : a;
+                break;
+            }
+            goto textured;
         }
-        tex_sample(tx, tu, tv, tq, ct);
+        {
+            double tu, tv, tq = 1.0;
+            if (d->fst) { tu = u; tv = v; }
+            else {
+                tq = q != 0.0 ? q : 1.0;
+                tu = s / tq * (double)(1 << tx->tw); tv = t / tq * (double)(1 << tx->th);
+            }
+            tex_sample(tx, tu, tv, tq, ct);
+        }
         switch (tx->tfx) {
         case 0:
             for (c = 0; c < 3; c++) cv[c] = clamp255((ct[c] * cv[c]) >> 7);
@@ -392,6 +504,7 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
             break;
         }
     }
+textured:
     if (d->fge) {
         cv[0] = (f * cv[0] + (256 - f) * d->fogr) >> 8;
         cv[1] = (f * cv[1] + (256 - f) * d->fogg) >> 8;
@@ -417,35 +530,46 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
             default: pass_z = 0; rgbonly = 1; break;
             }
         }
-        /* The old pixel is only used by the destination alpha test, blending, the frame mask and RGB-only writes
-         * (the last needs the mask too), so a plain write skips the read; dest[] is then unused. */
-        if (!frag_tests(d, x, y, &z, d->date || d->abe || d->fbmsk || rgbonly, &oldraw, dest)) return;
     }
     if (pass_fb) {
         uint32_t m, o32, mask = d->fbmsk;
         if (d->abe && !(d->pabe && !(av & 0x80))) {
-            for (c = 0; c < 3; c++) {
-                int A = d->aa == 0 ? cv[c] : (d->aa == 1 ? dest[c] : 0);
-                int B = d->ab == 0 ? cv[c] : (d->ab == 1 ? dest[c] : 0);
-                int C = d->ac == 0 ? av : (d->ac == 1 ? dest[3] : d->afix);
-                int D = d->ad == 0 ? cv[c] : (d->ad == 1 ? dest[c] : 0);
-                int res = (((A - B) * C) >> 7) + D;
-                cv[c] = d->clamp ? clamp255(res) : (res & 255);
+            int C = d->ac == 0 ? av : (d->ac == 1 ? dest[3] : d->afix), res[3];
+            /* (A - B) * C >> 7 + D per channel; the common selections written out (the same sums) */
+            switch (d->bsel) {
+            case 0 * 9 + 1 * 3 + 1:         /* (Cs - Cd) * C + Cd */
+                for (c = 0; c < 3; c++) res[c] = (((cv[c] - dest[c]) * C) >> 7) + dest[c];
+                break;
+            case 0 * 9 + 2 * 3 + 1:         /* Cs * C + Cd */
+                for (c = 0; c < 3; c++) res[c] = (((cv[c] - 0) * C) >> 7) + dest[c];
+                break;
+            case 2 * 9 + 0 * 3 + 1:         /* (0 - Cs) * C + Cd */
+                for (c = 0; c < 3; c++) res[c] = (((0 - cv[c]) * C) >> 7) + dest[c];
+                break;
+            default:
+                for (c = 0; c < 3; c++) {
+                    int A = d->aa == 0 ? cv[c] : (d->aa == 1 ? dest[c] : 0);
+                    int B = d->ab == 0 ? cv[c] : (d->ab == 1 ? dest[c] : 0);
+                    int D = d->ad == 0 ? cv[c] : (d->ad == 1 ? dest[c] : 0);
+                    res[c] = (((A - B) * C) >> 7) + D;
+                }
+                break;
             }
+            for (c = 0; c < 3; c++) cv[c] = d->clamp ? clamp255(res[c]) : (res[c] & 255);
         }
-        if (d->dthe && (d->fpsm == GS_PSMCT16 || d->fpsm == GS_PSMCT16S)) {
+        if (d->dthe && (fpsm == GS_PSMCT16 || fpsm == GS_PSMCT16S)) {
             int dv = d->dm[(y & 3) * 4 + (x & 3)];
             for (c = 0; c < 3; c++) cv[c] = clamp255(cv[c] + dv);
         }
         if (d->fba) av |= 0x80;
         m = (uint32_t)cv[0] | ((uint32_t)cv[1] << 8) | ((uint32_t)cv[2] << 16) | ((uint32_t)(av & 255) << 24);
         o32 = (uint32_t)dest[0] | ((uint32_t)dest[1] << 8) | ((uint32_t)dest[2] << 16) | ((uint32_t)dest[3] << 24);
-        if (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32) o32 = oldraw;
+        if (fpsm == GS_PSMCT32 || fpsm == GS_PSMZ32) o32 = oldraw;
         if (rgbonly) mask |= 0xFF000000u;
         m = (m & ~mask) | (o32 & mask);
-        surf_wr(&d->fs, d->fpsm, x, y, fb_encode(d->fpsm, m));
+        surf_wr_at(&d->fs, fpsm, fo, fb_encode(fpsm, m));
     }
-    if (pass_z && !d->zmsk) surf_wr(&d->zs, d->zpsm, x, y, z);
+    if (ZK != 1 && pass_z && !d->zmsk) surf_wr_at(&d->zs, zpsm, zo, z);
 }
 
 /* ---- primitives ---- */
@@ -453,7 +577,14 @@ typedef struct { double r, g, b, a, f, z, s, t, q, u, v; } Attr;
 
 /* The rows one drawing thread draws (see "several drawing threads" below): all of them, or the rows whose strip
  * belongs to thread w. Also the thread's own scratch space. */
-typedef struct { int all, w; double cs[2048], cu[2048]; } Band;
+#define TC_MAX (256 * 1024)          /* texels in a band thread's decoded box (draw_sprite) */
+typedef struct {
+    int all, w;
+    double cs[2048], cu[2048];
+    int su0[2048], su1[2048], swu[2048], rv0[2048], rv1[2048], rwv[2048];   /* draw_sprite's per-column and per-row lookups */
+    __m128i swq[2048];
+    uint32_t *tc;                   /* its decoded box (TC_MAX texels, allocated when first needed) */
+} Band;
 static uint8_t g_rowown[2048];   /* the thread that draws each row (rows past 2047 are outside every scissor) */
 static inline int band_row(const Band *bd, int y) { return bd->all || g_rowown[y] == bd->w; }
 
@@ -463,7 +594,7 @@ static void emit_px(const Draw *d, int x, int y, const Attr *A, const Vtx *flat,
     uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
     if (gouraud) { r = clamp255((int)A->r); g = clamp255((int)A->g); b = clamp255((int)A->b); a = clamp255((int)A->a); }
     else { r = flat->r; g = flat->g; b = flat->b; a = flat->a; }
-    frag(d, x, y, zi, r, g, b, a, clamp255((int)A->f), A->s, A->t, A->q, A->u, A->v);
+    frag(d, x, y, zi, r, g, b, a, clamp255((int)A->f), A->s, A->t, A->q, A->u, A->v, NULL, 0, 0, 0, 0, 0);
 }
 
 /* a point or a line pixel: only when its row is this thread's (a row outside 0-2047 is outside every scissor) */
@@ -626,7 +757,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
         if (!d->tme) {   /* the texture coordinates are not used */
             for (py = y0; py <= y1; py++) {
                 if (!band_row(bd, py)) continue;
-                for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0);
+                for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, NULL, 0, 0, 0, 0, 0);
             }
             return;
         }
@@ -635,12 +766,104 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             cs[px - x0] = a->s + (b->s - a->s) * tx;
             cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
         }
+        {   /* one mip level and filter (the Q frag gives tex_sample is the same for every fragment): the lookups per column and row */
+            const Tex *t = &d->tx;
+            double tq = d->fst ? 1.0 : ((double)b->q != 0.0 ? (double)b->q : 1.0);
+            int lvl, bil, fr = 0;
+            if (tex_pick(t, tq, &lvl, &bil, &fr) == 1) {
+                SprTex sp;
+                int fk, zk, n = x1 - x0 + 1, k, rows = 0, umin = INT_MAX, umax = INT_MIN, vmin = INT_MAX, vmax = INT_MIN, mode = 1;
+                int W = t->w[lvl], H = t->h[lvl];
+                for (k = 0; k < n; k++) {   /* frag's U, then sample_level's */
+                    double uu = d->fst ? cu[k] : cs[k] / tq * (double)(1 << t->tw);
+                    int u0, u1;
+                    if (lvl) { double sc = 1.0 / (double)(1 << lvl); uu *= sc; }
+                    if (bil) {
+                        double fu = uu - 0.5;
+                        int iu = ifloor(fu);
+                        bd->swu[k] = (int)((fu - iu) * 16.0);
+                        u0 = wrap_coord(iu, W, t->wms, t->minu, t->maxu); u1 = wrap_coord(iu + 1, W, t->wms, t->minu, t->maxu);
+                    } else { u0 = u1 = wrap_coord(ifloor(uu), W, t->wms, t->minu, t->maxu); bd->swu[k] = 0; }
+                    bd->su0[k] = u0; bd->su1[k] = u1;
+                    if (u0 < umin) umin = u0;
+                    if (u0 > umax) umax = u0;
+                    if (u1 < umin) umin = u1;
+                    if (u1 > umax) umax = u1;
+                }
+                for (py = y0; py <= y1; py++) {   /* the same for V, on this thread's rows */
+                    double ty, vv;
+                    int v0, v1, j = py - y0;
+                    if (!band_row(bd, py)) continue;
+                    ty = spr_frac(py, a->y, b->y);
+                    double st = a->t + (b->t - a->t) * ty, sv = (a->v + (b->v - a->v) * ty) / 16.0;
+                    vv = d->fst ? sv : st / tq * (double)(1 << t->th);
+                    if (lvl) { double sc = 1.0 / (double)(1 << lvl); vv *= sc; }
+                    if (bil) {
+                        double fv = vv - 0.5;
+                        int iv = ifloor(fv);
+                        bd->rwv[j] = (int)((fv - iv) * 16.0);
+                        v0 = wrap_coord(iv, H, t->wmt, t->minv, t->maxv); v1 = wrap_coord(iv + 1, H, t->wmt, t->minv, t->maxv);
+                    } else { v0 = v1 = wrap_coord(ifloor(vv), H, t->wmt, t->minv, t->maxv); bd->rwv[j] = 0; }
+                    bd->rv0[j] = v0; bd->rv1[j] = v1;
+                    if (v0 < vmin) vmin = v0;
+                    if (v0 > vmax) vmax = v0;
+                    if (v1 < vmin) vmin = v1;
+                    if (v1 > vmax) vmax = v1;
+                    rows++;
+                }
+                if (!rows) return;
+                for (k = 0; k < n; k++) {   /* the weights are 0-15 except for huge or NaN coordinates: those take the general path */
+                    if ((unsigned)bd->swu[k] > 15u) break;
+                    bd->swq[k] = _mm_set_epi16((short)bd->swu[k], (short)bd->swu[k], (short)bd->swu[k], (short)bd->swu[k],
+                                               (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]));
+                }
+                if (k < n) goto general;
+                for (py = y0; py <= y1; py++) if (band_row(bd, py) && (unsigned)bd->rwv[py - y0] > 15u) goto general;
+                /* A band thread drawing its rows of a command drawn by every thread decodes the box of texels they read
+                 * once, when that is fewer texels than it would read: nothing writes those texels while the command runs
+                 * (a command waits for the writes to its texture pages, a later write waits for it, and a primitive that
+                 * writes its own texture is drawn alone or from a copy), so each read gives what texel_at gives. */
+                if (!bd->all) {
+                    int64_t box = (int64_t)(umax - umin + 1) * (vmax - vmin + 1), reads = (int64_t)n * rows * (bil ? 4 : 1);
+                    if (box <= TC_MAX && box * 2 <= reads && (bd->tc || (bd->tc = (uint32_t *)malloc(TC_MAX * sizeof(uint32_t))) != NULL)) {
+                        int bw = umax - umin + 1, u, v;
+                        uint32_t *o = bd->tc;
+                        for (v = vmin; v <= vmax; v++)
+                            for (u = umin; u <= umax; u++) *o++ = texel_at(t, lvl, u, v);
+                        for (k = 0; k < n; k++) { bd->su0[k] -= umin; bd->su1[k] -= umin; }
+                        for (py = y0; py <= y1; py++)
+                            if (band_row(bd, py)) { bd->rv0[py - y0] = (bd->rv0[py - y0] - vmin) * bw; bd->rv1[py - y0] = (bd->rv1[py - y0] - vmin) * bw; }
+                        mode = 2;
+                    }
+                }
+                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
+                fk = fk_of(d->fpsm); zk = zk_of(d);
+                for (py = y0; py <= y1; py++) {
+                    int j = py - y0;
+                    if (!band_row(bd, py)) continue;
+                    sp.v0 = bd->rv0[j]; sp.v1 = bd->rv1[j];
+                    sp.wv0 = _mm_set1_epi16((short)(16 - bd->rwv[j])); sp.wv1 = _mm_set1_epi16((short)bd->rwv[j]);
+                    if (mode == 1) {
+                        for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, 1, px - x0, 0, 0, 1);
+                        continue;
+                    }
+                    /* from the decoded box: frag compiled for the frame and depth formats */
+#define SPR_ROW(FK, ZK) for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, 2, px - x0, FK, ZK, 1); break
+#define SPR_ZK(FK) switch (zk) { case 1: SPR_ROW(FK, 1); case 2: SPR_ROW(FK, 2); case 3: SPR_ROW(FK, 3); case 4: SPR_ROW(FK, 4); default: SPR_ROW(FK, 0); } break
+                    switch (fk) { case 1: SPR_ZK(1); case 2: SPR_ZK(2); case 3: SPR_ZK(3); default: SPR_ZK(0); }
+#undef SPR_ZK
+#undef SPR_ROW
+                }
+                return;
+            }
+        }
+general:
         for (py = y0; py <= y1; py++) {
             double ty;
             if (!band_row(bd, py)) continue;
             ty = spr_frac(py, a->y, b->y);
             double st = a->t + (b->t - a->t) * ty, sv = (a->v + (b->v - a->v) * ty) / 16.0;
-            for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, cs[px - x0], st, b->q, cu[px - x0], sv);
+            for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, cs[px - x0], st, b->q, cu[px - x0], sv, NULL, 0, 0, 0, 0, 0);
         }
     }
 }

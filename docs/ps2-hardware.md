@@ -659,8 +659,8 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
 
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
-still handles each fragment through the general `frag()` (per-setup spans and a decoded-texture cache are the next
-step there); on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
+handles each fragment through `frag()`; textured sprites have per-column lookups, a decoded box and a build per format
+(see "Sprite fill" below), triangles do not yet; on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
 the largest exact items left.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
@@ -737,6 +737,25 @@ waiting 14.8% -> 7.3% of its samples (`PSX_PROFILE`); the 3600-frame boot, GS th
 waiting 4.2 -> 1.7 ms, 25.6 -> 30.7 pictures/s, 88 -> 73 s wall. The event wait alone measured the same as the
 polling on a quiet machine. The rest of the EE's wait is the GS thread finishing the frame before the read-out:
 removing it would mean reading out a frame later.
+
+Sprite fill (`draw_sprite`, `frag`). The PAL fighting game's heavy effect stages draw about 400 large blended sprites a
+picture (about 26 million pixels), bilinear from a 64x64 PSMT8 texture, depth-tested; the band threads spent about 90%
+of their time in them. All exact, each step the same arithmetic:
+
+| Step | Why it gives the same result |
+| --- | --- |
+| A sprite's mip level and filter are worked out once (its Q is the second vertex's); its texel columns, column weight, rows and row weight once per column and per row | U depends only on the column and V only on the row: the same expressions as per pixel |
+| A band thread drawing its rows of a command drawn by every thread first decodes the box of texels they read (when that is under half the reads, at most 256K texels) and samples from it | nothing writes those texels while the command runs (it waits for writes to its texture pages, a later write waits for it, a primitive writing its own texture is drawn alone or from a copy); not done for a command drawn alone |
+| Bilinear sums in 16-bit SIMD lanes (SSE2) when the weights are 0-15 | every product and partial sum is at most 255 * 256 |
+| `frag` compiled per frame format class (CT32/Z32, CT24/Z24, CT16/CT16S) and depth class (none, Z32, Z24, Z16/Z16S) for sprites from a decoded box | the formats of a class take the same path in every step and have the same page shape; only the layout table differs, read from the surface |
+| The destination alpha and depth tests run before the texture also with an alpha test; each pixel's frame and depth offsets are worked out once for the read and the write | the tests only read, and a fragment they drop is dropped whatever the alpha test gives |
+| The blend's common selections ((Cs-Cd)*C+Cd, Cs*C+Cd, (0-Cs)*C+Cd) are written out, C once per pixel | the same sums |
+
+Pairs run at the same time from a save state in the attract demo's steam stage (both start orders): 2 band threads,
+0.99 -> 2.49 VBlanks/s over 60 frames, GS thread busy 996 -> 372 ms per VBlank; 6 band threads, 2.2 -> 4.8 VBlanks/s.
+The NTSC test disc's gameplay (1500 frames from a save state, 2 band threads): 29.5 -> 32.2 VBlanks/s, the EE's wait for
+the GS 6.4 -> 2.7 ms per VBlank; boot (4200 frames) 44.6 -> 49.8 VBlanks/s. Shots and end states byte-identical at 2
+and 6 band threads.
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 

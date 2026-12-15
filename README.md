@@ -55,7 +55,8 @@ modes.
   reproduced yet.
 - **Heavy effect stages.** Some stages of the PAL fighting game draw hundreds
   of large blended sprites from a reduced copy of the frame every picture, and
-  run at only 1 to 2 VBlanks per second in the software GS renderer.
+  run at about 2.5 VBlanks per second with 2 GS drawing threads (about 5 with
+  6) in the software GS renderer (1 to 2 before the sprite fill work).
 
 ps2autotests (real-console results): 54 of 55 programs match. The other one,
 the vector unit's elementary functions, matches 222 of its 223 lines; one result

@@ -21,16 +21,18 @@ int gs_psm_valid(int psm);
 typedef struct { const uint16_t *loc; uint32_t bp; int pw_sh, ph_sh, ppr; } Surf;
 void gs_surf(Surf *s, int psm, uint32_t bp, int bw);    /* loc is NULL when psm is not a pixel format */
 #define SURF_NIB (1u << 23)                             /* in an offset: the pixel is the high nibble of its byte (PSMT4) */
-static __forceinline uint32_t surf_off(const Surf *s, int x, int y) {
-    uint32_t e = s->loc[((y & ((1 << s->ph_sh) - 1)) << s->pw_sh) | (x & ((1 << s->pw_sh) - 1))];
-    uint32_t page = (uint32_t)((y >> s->ph_sh) * s->ppr + (x >> s->pw_sh));
+/* with the page shape given (pw_sh, ph_sh: the surface's own, as constants where the format is known) */
+static __forceinline uint32_t surf_off_sh(const Surf *s, int x, int y, int pw_sh, int ph_sh) {
+    uint32_t e = s->loc[((y & ((1 << ph_sh) - 1)) << pw_sh) | (x & ((1 << pw_sh) - 1))];
+    uint32_t page = (uint32_t)((y >> ph_sh) * s->ppr + (x >> pw_sh));
     return ((((s->bp + page * 32 + (e >> 9)) & 0x3FFF) << 8) + (e & 255)) | ((e & 256) << 15);
 }
-/* the same value gs_mem_rd gives for the pixel, from local memory or from a copy of it (mem) */
-static __forceinline uint32_t surf_rd_in(const uint8_t *mem, const Surf *s, int psm, int x, int y) {
-    uint32_t o, v;
+static __forceinline uint32_t surf_off(const Surf *s, int x, int y) { return surf_off_sh(s, x, y, s->pw_sh, s->ph_sh); }
+/* the same value gs_mem_rd gives for the pixel at offset o (surf_off; any value when s->loc is NULL), from local
+ * memory or from a copy of it (mem) */
+static __forceinline uint32_t surf_rd_at(const uint8_t *mem, const Surf *s, int psm, uint32_t o) {
+    uint32_t v;
     if (!s->loc) return 0;
-    o = surf_off(s, x, y);
     switch (psm) {
     case GS_PSMCT32: case GS_PSMZ32: return *(const uint32_t *)(mem + o);
     case GS_PSMCT24: case GS_PSMZ24: return *(const uint32_t *)(mem + o) & 0xFFFFFF;
@@ -43,13 +45,17 @@ static __forceinline uint32_t surf_rd_in(const uint8_t *mem, const Surf *s, int 
     default: v = *(const uint32_t *)(mem + o); return v;
     }
 }
+/* the offset of a pixel, or 0 when the surface has no layout (then surf_rd_at and surf_wr_at do not use it) */
+static __forceinline uint32_t surf_off0(const Surf *s, int x, int y) { return s->loc ? surf_off(s, x, y) : 0; }
+/* the same value gs_mem_rd gives for the pixel, from local memory or from a copy of it (mem) */
+static __forceinline uint32_t surf_rd_in(const uint8_t *mem, const Surf *s, int psm, int x, int y) {
+    return surf_rd_at(mem, s, psm, surf_off0(s, x, y));
+}
 static __forceinline uint32_t surf_rd(const Surf *s, int psm, int x, int y) { return surf_rd_in(g_gs_mem, s, psm, x, y); }
-/* the same effect as gs_mem_wr */
-static __forceinline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t v) {
-    uint32_t o;
+/* the same effect as gs_mem_wr, for the pixel at offset o (surf_off) */
+static __forceinline void surf_wr_at(const Surf *s, int psm, uint32_t o, uint32_t v) {
     uint32_t *p;
     if (!s->loc) return;
-    o = surf_off(s, x, y);
     p = (uint32_t *)(g_gs_mem + o);
     switch (psm) {
     case GS_PSMCT32: case GS_PSMZ32: *p = v; break;
@@ -67,6 +73,7 @@ static __forceinline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t
     default: *p = v; break;
     }
 }
+static __forceinline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t v) { surf_wr_at(s, psm, surf_off0(s, x, y), v); }
 
 /* One pixel in its stored form (CT32 word, CT24 low 24 bits, 16-bit halfword,
  * index byte/nibble, ...). bp is in 64-word blocks, bw in 64-pixel units. */
