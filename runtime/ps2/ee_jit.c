@@ -66,11 +66,27 @@ static uint64_t g_impure;                   /* call outs that can touch more tha
 static uint64_t g_n_compiled, g_n_dropped, g_n_flushes;
 /* Short blocks: when a slice ends inside the next block, the instructions left are what ee_cpu.c would step one at a
  * time. Instead the first n instructions of the block (none of them a branch) run as a block of their own, made on
- * demand per (pc, n) and kept in a small table; code 0 means there is nothing to run (pc is a branch). */
-#define SHORT_N 16384
+ * demand per (pc, n) and kept in a table; code 0 means there is nothing to run (pc is a branch). The table has 256K
+ * entries in buckets of 4: with the 16K-entry direct-mapped table it had, gameplay on the test disc kept replacing
+ * entries it still used (86% of short blocks made replaced a live one), made over 600 000 blocks in 1500 frames and
+ * filled the 128 MB code buffer every 500 frames; now under 65 000 and no restart. Which blocks are kept changes
+ * only what is compiled again, never what runs. */
+#define SHORT_BITS 18
+#define SHORT_N (1u << SHORT_BITS)
 typedef struct { uint32_t pc, n, code, jb; } Short;
 static Short g_short[SHORT_N];
-static uint32_t short_slot(uint32_t pc, int n) { return ((pc >> 2) * 37u + (uint32_t)n) & (SHORT_N - 1); }
+static uint32_t short_bucket(uint32_t pc, int n) { return (((pc >> 2) * 0x9E3779B1u + (uint32_t)n * 0x85EBCA6Bu) >> (32 - SHORT_BITS)) & ~3u; }
+static Short *short_find(uint32_t pc, int n) {
+    Short *b = &g_short[short_bucket(pc, n)];
+    for (int i = 0; i < 4; i++) if (b[i].pc == pc && b[i].n == (uint32_t)n) return &b[i];
+    return NULL;
+}
+static uint32_t short_new_slot(uint32_t pc, int n) {   /* a free entry in the bucket, else each entry in turn */
+    static uint32_t turn;
+    uint32_t b = short_bucket(pc, n);
+    for (uint32_t i = 0; i < 4; i++) if (g_short[b + i].pc == ~0u) return b + i;
+    return b + (turn++ & 3);
+}
 
 typedef int (*EnterFn)(int n, const void *code);
 static EnterFn g_enter;
@@ -1022,7 +1038,7 @@ static uint32_t compile(uint32_t pc, int limit) {
     for (uint32_t w = pc >> 2; w < (pc >> 2) + words; w++) g_ee_code_map[w] += EE_CODE_JIT;
     g_ee_code_pg[p0] |= EE_CODE_JIT; g_ee_code_pg[p1] |= EE_CODE_JIT;
     if (limit) {
-        uint32_t sl = short_slot(pc, limit);
+        uint32_t sl = short_new_slot(pc, limit);
         g_short[sl].pc = pc; g_short[sl].n = (uint32_t)limit; g_short[sl].code = j->code; g_short[sl].jb = idx;
         j->slot = sl + 1;
     } else g_jmap[pc >> 2] = j->code;
@@ -1146,11 +1162,11 @@ int ee_jit_run(int *pn) {
     if (n2 != n) return 1;
     if (g_step_here) return 0;
     {   /* no room for the block: its first n instructions as a short block */
-        Short *sh = &g_short[short_slot(pc, n)];
-        if (sh->pc != pc || sh->n != (uint32_t)n) {
+        Short *sh = short_find(pc, n);
+        if (!sh) {
             if (g_depth && (g_used + BLOCK_ROOM > CODE_SIZE || g_njb >= MAX_JB)) return -1;
             off = compile(pc, n);
-            if (!off) { sh = &g_short[short_slot(pc, n)]; sh->pc = pc; sh->n = (uint32_t)n; sh->code = 0; sh->jb = 0; }
+            if (!off) { sh = &g_short[short_new_slot(pc, n)]; sh->pc = pc; sh->n = (uint32_t)n; sh->code = 0; sh->jb = 0; }
         } else off = sh->code;
         if (!off) return -1;
         g_depth++;
