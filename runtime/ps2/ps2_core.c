@@ -177,7 +177,7 @@ static void ps2_run(void) {
              * with the EE running the whole slice first, a DMA it started could land up to 20000 cycles late, on top of
              * data the program had written after starting it (on the console a short copy is over in a few hundred). */
             for (int k = 0; k < g_substeps; k++) {
-                ee_kernel_irq_poll(); gs_priv_irq();
+                gs_priv_irq();
                 if (!g_ee.idle && !g_ee.halted) ee_run_slice(slice / g_substeps);
                 dmac_run(slice / g_substeps); vu_run(slice / g_substeps); vif_run(slice / g_substeps);
             }
