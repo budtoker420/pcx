@@ -26,19 +26,22 @@
 #include <intrin.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
+#include "gs_queue.h"
 
-#define QSIZE (1u << 18)                          /* entries (16 bytes each) */
-typedef struct { uint64_t v; uint32_t reg, pad; } Ent;
-static Ent g_q[QSIZE];
+#define QSIZE GS_QSIZE
+typedef GsQEnt Ent;
+GsQEnt g_gsq[GS_QSIZE];                           /* the queue (gs_queue.h: gs_put writes it directly) */
+int g_gsq_on;
+#define g_q g_gsq
 /* each position on a cache line of its own (a 64-byte struct): the side that writes one does not take the other
  * side's line away */
 typedef struct { __declspec(align(64)) volatile uint64_t v; } Line;
 static Line g_head_l, g_tail_l;
 #define g_head g_head_l.v                         /* published by the producer */
 #define g_tail g_tail_l.v                         /* published by the worker: entries before this are applied */
-static struct { __declspec(align(64)) uint64_t pend, tail_seen; } g_prod;
-#define g_pend g_prod.pend                        /* the producer's own write position (>= g_head) */
-#define g_tail_seen g_prod.tail_seen              /* the producer's last look at g_tail (<= g_tail): the room check reads it */
+GsQProd g_gsq_prod;
+#define g_pend g_gsq_prod.pend                    /* the producer's own write position (>= g_head) */
+#define g_tail_seen g_gsq_prod.tail_seen          /* the producer's last look at g_tail (<= g_tail): the room check reads it */
 static volatile LONG g_asleep;                    /* the worker is waiting on g_wake */
 static HANDLE g_wake;
 static volatile LONG g_mwait;                     /* the main thread is waiting on g_done for g_tail to reach g_mwant */
@@ -99,6 +102,7 @@ static void start(void) {
     if (!g_wake || !g_done) return;
     if (!CreateThread(NULL, 0, worker, NULL, 0, NULL)) return;
     g_mode = 1;
+    g_gsq_on = 1;
 }
 
 /* Wait for the worker to get through everything published: spin a little, then sleep until the worker says it has

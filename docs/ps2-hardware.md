@@ -719,7 +719,11 @@ pairs of runs at the same time, 1000 gameplay frames from a save state, 2 band t
 sleep, not at every publish. The queue positions (`gs_thread.c`: the producer's, the worker's, the producer's private
 count; `gs_draw.c`: the position the band threads poll) each sit on a cache line of their own, the producer checks
 for room against its last look at the worker's position, publishes every 64 entries instead of 16, and the
-publish/sleep hand-shake uses a LOCK-prefixed exchange (the same full barrier as MFENCE, and cheaper).
+publish/sleep hand-shake uses a LOCK-prefixed exchange (the same full barrier as MFENCE, and cheaper). The GIF decoder
+writes its registers (PACKED, REGLIST, A+D, IMAGE words) with an inline `gs_put` (`gs_queue.h`) that stores the entry
+itself and calls `gs_write_reg` only when that would do more (no room, a publish due, the queue not running) or for
+SIGNAL/FINISH/LABEL: the same entries and the same publishes as before. Pairs run at the same time, 1000 gameplay
+frames, 2 band threads, 4 pairs: main thread CPU 34.7-36.7 -> 34.1-34.8 s (every pair less, 1.7-5.5%).
 
 Set-up and page tracking (later): a set-up block is built only when a register it reads changes; a block's pages are
 checked once from its fifth primitive (block mode); sprites reading ahead in their own frame buffer draw from a copy.

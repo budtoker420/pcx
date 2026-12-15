@@ -1,8 +1,8 @@
 /* GIF: the three data paths (PATH1 from VU1 XGKICK, PATH2 from VIF1 DIRECT,
  * PATH3 from DMA channel 2 and the GIF FIFO), GIFtag parsing and the PACKED /
  * REGLIST / IMAGE formats, the GIF registers at 0x10003000-0x100037FF. The
- * decoded register writes go to the GS drawing side (gs_write_reg /
- * gs_write_hwreg).
+ * decoded register writes go to the GS drawing side (gs_put, gs_queue.h;
+ * gs_write_reg for SIGNAL, FINISH and LABEL).
  *
  * Source: ps2tek "GIF" (psi-rockin.github.io/ps2tek, public) for the register
  * map, GIFtag, the PACKED layouts and the path priorities; ps2sdk's
@@ -24,6 +24,7 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_priv.h"
+#include "gs_queue.h"
 #include "ps2_state.h"
 
 enum { FLG_PACKED = 0, FLG_REGLIST = 1, FLG_IMAGE = 2 };
@@ -74,9 +75,10 @@ static int path3_masked(void) { return (g_mode & 1) || g_vif_mask; }
 static int blocked(void) { return g_tstop || gs_priv_stalled(); }
 
 /* one doubleword to a general register */
-static void reg_write(int reg, uint64_t v) {
+static __forceinline void reg_write(int reg, uint64_t v) {
     if (reg == 1) g_rgbaq = v;
-    gs_write_reg(reg, v);
+    if ((unsigned)(reg - 0x60) < 3u) gs_write_reg(reg, v);   /* SIGNAL, FINISH, LABEL: handled at once */
+    else gs_put(reg, v);
 }
 
 /* PACKED: one quadword for register descriptor d */
@@ -168,7 +170,7 @@ static void packed_run(Q *q) {
 static void image_run(Q *q) {
     const uint64_t *qw = q->d + q->head * 2;
     size_t n = q->n < P.loops ? q->n : P.loops;
-    for (size_t i = 0; i < n; i++, qw += 2) { gs_write_hwreg(qw[0]); gs_write_hwreg(qw[1]); }
+    for (size_t i = 0; i < n; i++, qw += 2) { gs_put(0x54, qw[0]); gs_put(0x54, qw[1]); }   /* HWREG (gs_write_hwreg) */
     q->head += n; q->n -= n;
     if ((P.loops -= (uint32_t)n) == 0) { P.act = 0; P.at_eop = P.eop; }
 }
