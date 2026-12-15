@@ -364,7 +364,12 @@ void dmac_run(int ee_cycles) {
             g_rr = g_rr >= 9 ? 0 : g_rr + 1;
         }
     }
+    /* ps2tek: "INT1 is asserted when (status & mask) != 0", a level, not an edge. A channel that finishes while the
+     * line is already up (a handler that starts a transfer which ends at once) is still served on the next pass: the
+     * PAL fighting game's VIF1 handler starts a GIF transfer that ended inside it, the GIF bit stayed pending with the
+     * line never dropping, and every later SIF0 completion (the RPC ends the EE waits for) was lost. */
     if (g_irq_pending) { g_irq_pending = 0; ee_kernel_dmac_irq(); }
+    else if (g_irq_prev && ee_kernel_dmac_handled(g_stat & (g_mask >> 16) & 0xE3FFu)) ee_kernel_dmac_irq();
 }
 
 /* save states */

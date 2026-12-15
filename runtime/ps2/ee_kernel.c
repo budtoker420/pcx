@@ -328,6 +328,11 @@ void ee_kernel_dmac_irq(void) {
     resched();
 }
 
+int ee_kernel_dmac_handled(uint32_t pend) {
+    for (int c = 0; c < 16; c++) if (((pend >> c) & 1) && g_dh_n[c]) return 1;
+    return 0;
+}
+
 /* an INTC source other than VBLANK (the timers) fired */
 void ee_kernel_intc_irq(int cause) {
     if (g_ended || cause < 0 || cause > 15 || !g_ih_n[cause] || !((g_ih_enabled >> cause) & 1)) return;

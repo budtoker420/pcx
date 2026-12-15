@@ -76,6 +76,7 @@ int ee_kernel_signal_sema(int id);              /* what an interrupt handler's i
 void ee_kernel_run(int cycles);                 /* this much EE time has passed: alarms expire */
 int ee_kernel_tick(void);                       /* called between slices */
 void ee_kernel_dmac_irq(void);                  /* the DMAC raised its interrupt: run DMAC handlers for D_STAT bits that are set and unmasked */
+int ee_kernel_dmac_handled(uint32_t pend);      /* a handler is registered for one of these D_STAT bits */
 void ee_kernel_intc_irq(int cause);             /* an INTC source (timers: 9-12) fired: run its INTC handlers */
 
 /* ee_dmac.c */
