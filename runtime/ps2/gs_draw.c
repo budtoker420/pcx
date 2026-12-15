@@ -723,15 +723,25 @@ static uint64_t bands_min_done(void) {
     return m;
 }
 
-/* The thread that syncs (gs_bands_sync, the EE at a PCRTC read-out) sleeps on an event that the band thread which gets
- * there sets, instead of polling with SwitchToThread / Sleep(0), which kept a core busy that the band threads need on a
- * loaded machine. The dispatching thread's waits (bands_wait) are short and frequent, so it polls: a wake-up costs more. */
-static volatile LONG g_sw_on;
-static volatile uint64_t g_sw_want;
-static HANDLE g_sw_ev;
+/* The thread that syncs (gs_bands_sync, the EE at a PCRTC read-out) and the dispatching thread (bands_wait) spin a
+ * little, then sleep on an event that the band thread which gets there sets, instead of polling with SwitchToThread /
+ * Sleep(0), which kept a core busy that the band threads need on a loaded machine. Each band thread publishes its count
+ * with a full barrier (a LOCK-prefixed exchange) before it looks at the flags, and a waiter raises its flag with one
+ * before it looks at the counts, so one of the two always sees the other: no wake-up is lost or late. */
+static struct { __declspec(align(64)) volatile LONG sw_on, dw_on; volatile uint64_t sw_want, dw_want; } g_wk;   /* read by every band thread after every command: a line of its own */
+#define g_sw_on g_wk.sw_on
+#define g_sw_want g_wk.sw_want
+#define g_dw_on g_wk.dw_on
+#define g_dw_want g_wk.dw_want
+static HANDLE g_sw_ev, g_dw_ev;
+static volatile LONGLONG g_dw_q;            /* QPC ticks the dispatching thread spent in bands_wait (stats only) */
 
-static void bw_check(void) {                /* a band thread, after it moved on: wake the syncing thread if this is it */
-    if (g_sw_on && bands_min_done() >= g_sw_want && InterlockedExchange(&g_sw_on, 0)) SetEvent(g_sw_ev);
+static void bw_check(void) {                /* a band thread, after it moved on: wake a waiting thread if this is it */
+    uint64_t m;
+    if (!(g_sw_on | g_dw_on)) return;
+    m = bands_min_done();
+    if (g_sw_on && m >= g_sw_want && InterlockedExchange(&g_sw_on, 0)) SetEvent(g_sw_ev);
+    if (g_dw_on && m >= g_dw_want && InterlockedExchange(&g_dw_on, 0)) SetEvent(g_dw_ev);
 }
 
 static void bands_publish(void) {
@@ -740,16 +750,23 @@ static void bands_publish(void) {
     for (w = 0; w < g_nb; w++) if (g_bt[w].asleep) SetEvent(g_bt[w].wake);
 }
 
-/* wait until every band thread has finished the first `target` commands */
+/* wait until every band thread has finished the first `target` commands: spin a little, then sleep until the band
+ * thread that gets there wakes us (the 2 ms timeout only guards against a lost wake-up) */
 static void bands_wait(uint64_t target) {
     unsigned spins = 0;
+    LARGE_INTEGER w0, w1;
     if (g_min_done >= target) return;
     if (g_dl_head != g_dl_pend) bands_publish();
+    QueryPerformanceCounter(&w0);
     while ((g_min_done = bands_min_done()) < target) {
-        if (++spins < 4000) _mm_pause();
-        else if (spins < 20000) SwitchToThread();
-        else Sleep(0);
+        if (++spins < 4000) { _mm_pause(); continue; }
+        g_dw_want = target;
+        InterlockedExchange(&g_dw_on, 1);   /* a full barrier: a band thread sees the flag or we see its count */
+        if ((g_min_done = bands_min_done()) < target) WaitForSingleObject(g_dw_ev, 2);
+        InterlockedExchange(&g_dw_on, 0);
     }
+    QueryPerformanceCounter(&w1);
+    g_dw_q += w1.QuadPart - w0.QuadPart;
 }
 
 static int band_hits(int w, int y0, int y1) {
@@ -769,8 +786,7 @@ static DWORD WINAPI band_main(LPVOID arg) {
         LARGE_INTEGER b0, b1;
         if (i == h) {                       /* nothing to do: spin a little, then sleep until the next publish */
             int spins;
-            _mm_mfence();                   /* our count is out before we look at g_sw_on (see gs_bands_sync) */
-            bw_check();
+            bw_check();                     /* (our count went out with a full barrier) */
             for (spins = 0; spins < BAND_SPIN && g_dl_head == i; spins++) _mm_pause();
             if (g_dl_head == i) {
                 InterlockedExchange(&me->asleep, 1);    /* a full barrier: the publisher sees the flag or we see its position */
@@ -784,8 +800,8 @@ static DWORD WINAPI band_main(LPVOID arg) {
             const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
             if (c->solo < 0) { if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v); }
             else if (c->solo == w) run_prim(&g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
-            me->done = ++i;
-            if (g_sw_on) bw_check();        /* no fence here: a missed look is caught at the end of the batch */
+            InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)++i);   /* a full barrier: our count is out before we look at the flags */
+            if (g_sw_on | g_dw_on) bw_check();
         }
         QueryPerformanceCounter(&b1);
         me->busy += b1.QuadPart - b0.QuadPart;
@@ -808,6 +824,8 @@ static void bands_start(void) {
     g_sb = (StateBlk *)_aligned_malloc(sizeof(StateBlk) * SB_N, 64);
     if (!g_dl || !g_sb) return;
     g_sw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);   /* none: gs_bands_sync only spins */
+    g_dw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_dw_ev) return;
     for (y = 0; y < 2048; y++) g_rowown[y] = (uint8_t)((y >> BAND_SH) % n);
     for (w = 0; w < n; w++) {
         g_band[w].all = 0; g_band[w].w = w;
@@ -1321,9 +1339,9 @@ long long gs_bands_sync(void) {
     return w1.QuadPart - w0.QuadPart;
 }
 
-/* statistics since the last call: band threads' busy time (summed), commands, waits, primitives drawn alone, sprites
- * drawn from a copy */
-void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *waits, long long *serial, long long *snap) {
+/* statistics since the last call: band threads' busy time (summed), the dispatching thread's time waiting for them,
+ * commands, waits, primitives drawn by one thread alone, sprites drawn from a copy */
+void gs_bands_stats(int *threads, double *busy_ms, double *wait_ms, long long *cmds, long long *waits, long long *serial, long long *snap) {
     LARGE_INTEGER f;
     LONGLONG b = 0;
     int w;
@@ -1331,6 +1349,7 @@ void gs_bands_stats(int *threads, double *busy_ms, long long *cmds, long long *w
     for (w = 0; w < g_nb; w++) { b += g_bt[w].busy; g_bt[w].busy = 0; }
     *threads = g_nb ? g_nb : 1;
     *busy_ms = (double)b * 1000.0 / (double)f.QuadPart;
+    *wait_ms = (double)g_dw_q * 1000.0 / (double)f.QuadPart; g_dw_q = 0;
     *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *serial = g_st_serial; *snap = g_st_snap;
     g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = 0;
 }

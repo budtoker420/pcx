@@ -680,8 +680,8 @@ That holds as long as no thread touches memory another thread writes at the same
 | PCRTC read-out, local-to-host, `gs_sync` | wait for all drawing |
 | Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
 
-`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, primitives, waits, primitives
-drawn by one thread alone and sprites drawn from a copy.
+`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, the GS thread's time waiting for
+them, primitives, waits, primitives drawn by one thread alone and sprites drawn from a copy.
 
 Measured on the test disc's 3600-frame boot (`--fast`, one machine, other work running, so +-10%): GS thread busy
 56 -> 25 ms per VBlank, the EE waiting for it 26 -> 2 ms, 17.6 -> 22 pictures/s, 155 -> 130 s wall. 2, 4 and 8
@@ -693,7 +693,11 @@ the single thread.
 The EE waits for the GS thread and the band threads only at a sync (PCRTC read-out once per VBlank, local-to-host,
 save states): it spins 4000 pauses, then sleeps on an event that the last thread to get there sets (it polled with
 SwitchToThread and Sleep(1)/Sleep(0) before, which kept a core busy). The GS thread's own waits for the band threads
-are short and frequent and still poll: an event there was slower. The producer wakes a sleeping GS thread once per
+do the same (they polled with SwitchToThread/Sleep(0)): 4000 pauses, then an event set by the band thread that gets
+there. Each band thread publishes its count with a LOCK-prefixed exchange before it looks at the waiters' flags, and a
+waiter raises its flag with one before it looks at the counts, so a wake-up is never lost or late. On a shared machine,
+pairs of runs at the same time, 1000 gameplay frames from a save state, 2 band threads, the GS thread busy went down
+8-18% and the EE's wait for it 20-24% in both run orders, wall about 1% less. The producer wakes a sleeping GS thread once per
 sleep, not at every publish. The queue positions (`gs_thread.c`: the producer's, the worker's, the producer's private
 count; `gs_draw.c`: the position the band threads poll) each sit on a cache line of their own, the producer checks
 for room against its last look at the worker's position, publishes every 64 entries instead of 16, and the
