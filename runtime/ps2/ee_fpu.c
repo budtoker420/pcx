@@ -2,6 +2,7 @@
  * truncated (round toward zero) and overflow clamps to the largest value.
  * Written from ps2tek (public) and checked against the ps2autotests
  * expectations recorded on real hardware. */
+#include <intrin.h>
 #include <math.h>
 #include <string.h>
 #include "ee.h"
@@ -37,8 +38,9 @@ static int iszero(uint32_t x) { return ex(x) == 0; }
 static int g_round;   /* 1: round to nearest (division, square roots); else truncate */
 static uint32_t pack(int s, uint64_t m, int e2) {
     if (!m) return (uint32_t)s << 31;
-    int p = 63;
-    while (!((m >> p) & 1)) p--;
+    unsigned long hb;
+    _BitScanReverse64(&hb, m);   /* the position of the top set bit */
+    int p = (int)hb;
     if (g_round && p > 23) { m += 1ull << (p - 24); if ((m >> (p + 1)) & 1) p++; }
     int ef = e2 + p + 127;
     if (p > 23) m >>= p - 23; else m <<= 23 - p;

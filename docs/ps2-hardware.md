@@ -625,13 +625,13 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   pixel when something uses it; sprites build the fixed part of the fragment once and compute texture coordinates per
   column and per row; triangles step the integer edge functions and interpolate only the attributes they use;
   `log2` is skipped when Q is exactly 1.
+- **EE FPU** (`ee_fpu.c`): `pack()` finds the top bit of the mantissa with `_BitScanReverse64` instead of a bit loop,
+  as `vu.c` already did; the results are the same bit for bit.
 
-Not done and what is next: the EE interpreter is still a switch-dispatch interpreter at roughly 10 ns per instruction
-on non-loop code (an indirect jump per instruction; a decoded-instruction cache or threaded dispatch would be the next
-step, a JIT is R9+); the rasteriser still handles each fragment through the general `frag()` (a span-based path for
-textured Z-tested alpha-blended sprites, the main load of this disc, would give the next 2x there);
-`hle_tick()` (IOP thread scheduler, `iop_thread.c`) scans every thread and alarm every 32 IOP cycles and now takes
-about 10% of the run: a cached next-wake time would remove it.
+Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
+`hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
+still handles each fragment through the general `frag()` (per-setup spans and a decoded-texture cache are the next
+step there); on the main thread VIF, GIF decoding and VU1 bookkeeping are the largest exact items left.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
 
