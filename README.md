@@ -40,10 +40,10 @@ modes.
 
 ### Current roadblocks
 
-- **Speed.** Headless test runs on a quiet machine reach about 49 VBlanks per
-  second at boot and about 36 in gameplay (real speed is 60). The software GS
-  renderer takes about 12 ms per VBlank on its own threads; a Direct3D 11 GS
-  renderer is still to come. A short
+- **Speed.** Headless test runs on a quiet machine reach about 67 VBlanks per
+  second at boot and about 46 in gameplay (real speed is 60). The software GS
+  renderer takes about 5 ms per VBlank on its own threads in gameplay; a
+  Direct3D 11 GS renderer is still to come. A short
   key press is held until the game has drawn 2 new pictures, so it is not lost
   between two pad reads.
 - **Not checked in detail yet.** The picture has not been compared with a real
@@ -55,9 +55,9 @@ modes.
   reproduced yet.
 - **Heavy effect stages.** Some stages of the PAL fighting game draw hundreds
   of large blended sprites from a reduced copy of the frame every picture, and
-  run at about 5 VBlanks per second with 2 GS drawing threads (about 7.5
-  with 6) in the software GS renderer (about 1 and 2.5 before the sprite fill
-  work).
+  run at about 15 VBlanks per second on a quiet machine with the default 6 GS
+  drawing threads (about 1 to 2.5 under load before the sprite fill work); the
+  GS threads are the limit there, at about 53 ms per VBlank.
 
 ps2autotests (real-console results): 54 of 55 programs match. The other one,
 the vector unit's elementary functions, matches 222 of its 223 lines; one result
