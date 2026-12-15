@@ -21,6 +21,10 @@ boot, but games are not playable yet: the first test disc plays its 3D intro
 with sound, goes through its title screen and main menu, formats a memory card
 and creates its save file (or skips saving), plays the new-game cutscene and
 reaches gameplay with the player character walking the level, below real speed.
+A second disc, a PAL fighting game, goes through its menus and options, saves
+and loads on the memory card, and plays arcade fights stage after stage with
+music and sound effects, as well as its practice, training, story and 3D action
+modes.
 
 | Round | Part | Status |
 |---|---|---|
@@ -31,7 +35,7 @@ reaches gameplay with the player character walking the level, below real speed.
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`) at the card port's own clock (formatting takes about 3 s, the first save about 6 s), SPU2 sound chip; the test disc loads its sound bank |
 | R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player stays on the ground and the streaks across gameplay are gone |
-| R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; no game has used it yet |
+| R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; the PAL fighting game decodes its intro pictures with it |
 | R9+ | Speed (recompilers) and a Direct3D 11 GS renderer | in progress: x64 recompilers for the EE and both vector units are done (checked against the interpreters), the software GS renderer draws on several threads; the Direct3D 11 renderer is not started |
 
 ### Current roadblocks
@@ -49,7 +53,9 @@ reaches gameplay with the player character walking the level, below real speed.
   Black specks in text (a depth rounding error) are fixed; reports of
   dark dots on distant scenery and black streaks in fast camera moves are not
   reproduced yet.
-- **Untested by a game.** No game has played a video yet.
+- **Heavy effect stages.** Some stages of the PAL fighting game draw hundreds
+  of large blended sprites from a reduced copy of the frame every picture, and
+  run at only 1 to 2 VBlanks per second in the software GS renderer.
 
 ps2autotests (real-console results): 54 of 55 programs match. The other one
 differs only in the last bits of some of the vector unit's elementary
