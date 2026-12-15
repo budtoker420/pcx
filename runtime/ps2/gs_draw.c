@@ -663,7 +663,8 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    of the texels the primitive's texture coordinates can reach (tex_range), on every mip level it can use.
  *  - A primitive that reads its own frame or depth buffer as a texture, writes two layouts over one page, or whose
  *    layout is not one-to-one over the pixels it can write (a buffer wider than FBW, wrapping round the 4 MB) is drawn
- *    by the dispatching thread alone once every earlier command is done. The exception is a sprite whose texture is
+ *    whole by one band thread (every row, in order), once the commands drawn by every thread that touch its pages
+ *    are done; later commands touching those pages wait for it. The exception is a sprite whose texture is
  *    its own frame buffer and which only reads texels it has not drawn yet (sprite_reads_ahead): once every earlier
  *    command is done its texture pages are copied and the band threads draw it reading the copy.
  *  - A block that has drawn a few primitives can switch to block mode: its whole scissor rectangle and its whole
@@ -685,7 +686,7 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
  * pages its texture can read (listed once per block, see state_new) */
 typedef struct { Draw d; int zr, nT, clx; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;
-typedef struct { int type, y0, y1; uint32_t st; Vtx v[3]; } Cmd;
+typedef struct { int type, y0, y1, solo; uint32_t st; Vtx v[3]; } Cmd;   /* solo: -1, or the one thread that draws it all */
 typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy; } BandT;
 static Cmd *g_dl;
 static StateBlk *g_sb;
@@ -698,10 +699,13 @@ static struct { __declspec(align(64)) volatile uint64_t v; } g_dl_head_l;   /* a
 #define g_dl_head g_dl_head_l.v             /* commands handed to the band threads */
 static uint64_t g_dl_pend;                  /* commands written (the dispatching thread's own count, >= g_dl_head) */
 static BandT g_bt[MAXB];
-static Band g_band[MAXB], g_band_all = { 1, 0 };
+static Band g_band[MAXB], g_band_solo[MAXB], g_band_all = { 1, 0 };   /* g_band_solo: a thread drawing every row */
 static int g_bands_ready;
-/* per page: the last command that reads it as a texture / writes it, and the layout of those writes */
-static uint64_t g_lastR[512], g_lastW[512];
+/* per page: the last command that reads it as a texture / writes it, and the layout of those writes (commands drawn
+ * by every thread); the last command drawn by one thread alone that reads or writes it */
+static uint64_t g_lastR[512], g_lastW[512], g_lastS[512];
+static int g_solo_w;                        /* the thread drawing the commands drawn alone */
+static uint64_t g_solo_last;                /* the last of those commands */
 static const uint16_t *g_wloc[512];
 static uint32_t g_wkey[512];
 static uint32_t g_stamp, g_mkF[512], g_mkZ[512], g_mkT[512], g_mkX[512];
@@ -778,7 +782,8 @@ static DWORD WINAPI band_main(LPVOID arg) {
         QueryPerformanceCounter(&b0);
         while (i != h) {
             const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
-            if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v);
+            if (c->solo < 0) { if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v); }
+            else if (c->solo == w) run_prim(&g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
             me->done = ++i;
             if (g_sw_on) bw_check();        /* no fence here: a missed look is caught at the end of the batch */
         }
@@ -806,6 +811,7 @@ static void bands_start(void) {
     for (y = 0; y < 2048; y++) g_rowown[y] = (uint8_t)((y >> BAND_SH) % n);
     for (w = 0; w < n; w++) {
         g_band[w].all = 0; g_band[w].w = w;
+        g_band_solo[w].all = 1; g_band_solo[w].w = w;
         g_bt[w].wake = CreateEventA(NULL, FALSE, FALSE, NULL);
         if (!g_bt[w].wake) return;
     }
@@ -1034,6 +1040,7 @@ static int block_enter(StateBlk *b) {
     /* the block's reads so far are among these pages (C), so none of its written pages is in C either */
     for (i = 0; i < n; i++) {
         int p = g_lsT[i];
+        if (g_lastS[p] > wait) wait = g_lastS[p];   /* a command drawn alone (it may have written a page the block read before) */
         if (g_mkC[p] == g_cstamp) continue;
         g_mkC[p] = g_cstamp; b->lsT[b->nT++] = (uint16_t)p;
         if (g_lastW[p] > wait) wait = g_lastW[p];
@@ -1042,11 +1049,13 @@ static int block_enter(StateBlk *b) {
     for (i = 0; i < g_nBF; i++) {
         int p = g_lsBF[i];
         if (g_lastR[p] > wait) wait = g_lastR[p];
+        if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->fs.loc || g_wkey[p] != b->kF) && g_lastW[p] > wait) wait = g_lastW[p];
     }
     for (i = 0; i < g_nBZ; i++) {
         int p = g_lsBZ[i];
         if (g_lastR[p] > wait) wait = g_lastR[p];
+        if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
     }
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
@@ -1098,9 +1107,9 @@ static int snap_begin(int nT) {
 }
 
 /* the primitive in S.q, drawn with the current block, to the band threads as command seq */
-static void push_cmd(int type, int y0, int y1, uint64_t seq) {
+static void push_cmd(int type, int y0, int y1, uint64_t seq, int solo) {
     Cmd *c = &g_dl[g_dl_pend & (DL_SIZE - 1)];
-    c->type = type; c->y0 = y0; c->y1 = y1; c->st = g_sb_cur;
+    c->type = type; c->y0 = y0; c->y1 = y1; c->solo = solo; c->st = g_sb_cur;
     memcpy(c->v, S.q, sizeof c->v);
     g_dl_pend = seq;
     g_st_cmds++;
@@ -1125,37 +1134,61 @@ static void bands_dispatch(int type) {
         g_sb_use[g_sb_cur] = seq;
         if (d->tme && d->tx.indexed) g_clx_use[b->clx] = seq;
         if (g_trx_on && g_bhit) g_trx_wait = seq;
-        push_cmd(type, y0, y1, seq);
+        push_cmd(type, y0, y1, seq, -1);
         return;
     }
     stamp_next();
     nF = rect_pages(&d->fs, x0, y0, x1, y1, g_mkF, g_stamp, g_lsF, 0);
     if (b->zr) nZ = rect_pages(&d->zs, x0, y0, x1, y1, g_mkZ, g_stamp, g_lsZ, 0);
-    if (d->tme) {   /* its texture pages: those the block has not read yet join its list and wait for writes still running */
-        nT = tex_pages(d, type, S.q, g_mkT, g_stamp, g_lsT);
-        for (i = 0; i < nT; i++) {
-            int p = g_lsT[i];
-            if (g_mkC[p] == g_cstamp) continue;
-            g_mkC[p] = g_cstamp; b->lsT[b->nT++] = (uint16_t)p;
-            if (g_lastW[p] > wait) wait = g_lastW[p];
-            if (g_trx_on && g_mkX[p] == g_trx_stamp) g_ctrx = 1;
-        }
-    }
+    if (d->tme) nT = tex_pages(d, type, S.q, g_mkT, g_stamp, g_lsT);   /* its texture pages */
     serial = !layout_ok(&d->fs, d->fpsm, x1, y1) || (b->zr && !layout_ok(&d->zs, d->zpsm, x1, y1));
     if (b->zr && (d->zs.loc != d->fs.loc || b->kZ != b->kF))   /* two layouts over one page */
         for (i = 0; i < nZ && !serial; i++) if (g_mkF[g_lsZ[i]] == g_stamp) serial = 1;
-    if (b->nT && !serial) {                 /* writes into a texture the block reads (its own or an earlier primitive's) */
-        for (i = 0; i < nF && !self; i++) if (g_mkC[g_lsF[i]] == g_cstamp) self = 1;
-        for (i = 0; i < nZ && !self; i++) if (g_mkC[g_lsZ[i]] == g_cstamp) self = 1;
+    if (d->tme && !serial) {                /* writes into a texture the block reads (its own or an earlier primitive's) */
+        for (i = 0; i < nF && !self; i++) { int p = g_lsF[i]; if (g_mkT[p] == g_stamp || g_mkC[p] == g_cstamp) self = 1; }
+        for (i = 0; i < nZ && !self; i++) { int p = g_lsZ[i]; if (g_mkT[p] == g_stamp || g_mkC[p] == g_cstamp) self = 1; }
         /* A sprite reading its own frame buffer only ahead of where it draws reads, in drawing order, what was there
          * before it: it is drawn by the band threads from a copy of its texture pages (sprite_reads_ahead). */
         if (self && !(type == 6 && sprite_reads_ahead(d, &S.q[0], &S.q[1], x0, y0, x1, y1) && snap_begin(nT))) serial = 1;
     }
-    if (serial) {                           /* drawn here, alone, after everything before it */
-        bands_wait(g_dl_pend);
-        run_prim(&g_band_all, d, type, S.q);
+    if (serial) {
+        /* Drawn whole by one band thread (every row, in order: what one thread drawing everything does), once the
+         * commands drawn by every thread that write a page it reads or writes, or read a page it writes, are done.
+         * The commands drawn alone all go to the same thread while any of them runs, so they need not wait for each
+         * other; a later command drawn by every thread waits for them (g_lastS). */
+        int w = g_solo_w;
+        if (g_solo_last <= g_min_done) {    /* none is running: the thread furthest ahead takes them */
+            uint64_t best = 0;
+            for (i = 0; i < g_nb; i++) if (g_bt[i].done >= best) { best = g_bt[i].done; w = i; }
+        }
+        for (i = 0; i < nF; i++) { int p = g_lsF[i]; uint64_t r = last_read(p), x = last_write(p); if (r > wait) wait = r; if (x > wait) wait = x; }
+        for (i = 0; i < nZ; i++) { int p = g_lsZ[i]; uint64_t r = last_read(p), x = last_write(p); if (r > wait) wait = r; if (x > wait) wait = x; }
+        for (i = 0; i < nT; i++) { uint64_t x = last_write(g_lsT[i]); if (x > wait) wait = x; }
+        if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+        for (i = 0; i < nF; i++) g_lastS[g_lsF[i]] = seq;
+        for (i = 0; i < nZ; i++) g_lastS[g_lsZ[i]] = seq;
+        for (i = 0; i < nT; i++) g_lastS[g_lsT[i]] = seq;
+        g_solo_w = w; g_solo_last = seq;
+        g_sb_use[g_sb_cur] = seq;
+        if (d->tme && d->tx.indexed) g_clx_use[b->clx] = seq;
+        if (g_trx_on) {
+            int hit = 0;
+            for (i = 0; i < nF && !hit; i++) hit = g_mkX[g_lsF[i]] == g_trx_stamp;
+            for (i = 0; i < nZ && !hit; i++) hit = g_mkX[g_lsZ[i]] == g_trx_stamp;
+            for (i = 0; i < nT && !hit; i++) hit = g_mkX[g_lsT[i]] == g_trx_stamp;
+            if (hit) g_trx_wait = seq;
+        }
         g_st_serial++;
+        push_cmd(type, y0, y1, seq, w);
         return;
+    }
+    for (i = 0; i < nT; i++) {              /* texture pages the block has not read yet join its list and wait for writes still running */
+        int p = g_lsT[i];
+        if (g_lastS[p] > wait) wait = g_lastS[p];
+        if (g_mkC[p] == g_cstamp) continue;
+        g_mkC[p] = g_cstamp; b->lsT[b->nT++] = (uint16_t)p;
+        if (g_lastW[p] > wait) wait = g_lastW[p];
+        if (g_trx_on && g_mkX[p] == g_trx_stamp) g_ctrx = 1;
     }
     if (self) {                             /* everything before it is done and its texture is copied: a block of its own */
         state_new();
@@ -1170,11 +1203,13 @@ static void bands_dispatch(int type) {
     for (i = 0; i < nF; i++) {
         int p = g_lsF[i];
         if (g_lastR[p] > wait) wait = g_lastR[p];
+        if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->fs.loc || g_wkey[p] != b->kF) && g_lastW[p] > wait) wait = g_lastW[p];
     }
     for (i = 0; i < nZ; i++) {
         int p = g_lsZ[i];
         if (g_lastR[p] > wait) wait = g_lastR[p];
+        if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
     }
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
@@ -1189,7 +1224,7 @@ static void bands_dispatch(int type) {
         for (i = 0; i < nZ && !hit; i++) hit = g_mkX[g_lsZ[i]] == g_trx_stamp;
         if (hit) g_trx_wait = seq;
     }
-    push_cmd(type, y0, y1, seq);
+    push_cmd(type, y0, y1, seq, -1);
 }
 
 static void do_draw(int type) {
@@ -1209,7 +1244,11 @@ static void bands_mem_read(int psm, uint32_t bp, int bw, int x0, int y0, int x1,
     gs_surf(&s, psm, bp, bw);
     stamp_next();
     n = rect_pages(&s, x0, y0, x1, y1, g_mkT, g_stamp, g_lsT, 0);
-    for (i = 0; i < n; i++) if (last_write(g_lsT[i]) > wait) wait = last_write(g_lsT[i]);
+    for (i = 0; i < n; i++) {
+        int p = g_lsT[i];
+        if (last_write(p) > wait) wait = last_write(p);
+        if (g_lastS[p] > wait) wait = g_lastS[p];
+    }
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
 }
 
@@ -1233,6 +1272,7 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
         g_mkX[p] = g_trx_stamp;
         if (last_write(p) > wait) wait = last_write(p);
         if (r > wait) wait = r;
+        if (g_lastS[p] > wait) wait = g_lastS[p];
     }
     if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
     if (!g_dirty) {                         /* the current block's texture (and in block mode its written pages) against the new transfer */

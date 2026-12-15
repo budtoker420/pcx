@@ -671,7 +671,7 @@ That holds as long as no thread touches memory another thread writes at the same
 | Page written with a second layout (a buffer reused in another format, Z over a frame buffer) | waits for the earlier writes |
 | Texture page with writes still running | waits for them; pages are bounded by the primitive's own texture coordinates (a convex combination of the vertex values, every reachable mip level, the wrap modes) |
 | Write to a page a running primitive reads as a texture | waits for those reads |
-| Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn alone on the GS thread after a full wait |
+| Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn whole by one band thread (every row, in order, as one thread drawing everything) once the commands drawn by every thread that touch its pages are done; while any such primitive runs the next ones go to the same thread, so they do not wait for each other; a later command touching their pages waits for them |
 | Sprite whose texture is its own frame buffer (same layout, one mip level, no depth write) and every texel it reads inside itself lies below its pixel's row, or on it and not to the left | after a full wait its texture pages are copied; the band threads draw it reading the copy (in drawing order each read sees the old value anyway) |
 | Block mode: from a set-up block's fifth primitive, when its whole scissor rectangle (frame and depth pages) and whole texture (every level and wrap range) pass the checks above as one primitive | checked and waited for once; its later primitives skip the per-page work, the pages count as written by the block's last command |
 | CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; expanded CLUTs live in 64 copies so running primitives keep theirs |
@@ -681,7 +681,7 @@ That holds as long as no thread touches memory another thread writes at the same
 | Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
 
 `PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, primitives, waits, primitives
-drawn alone and sprites drawn from a copy.
+drawn by one thread alone and sprites drawn from a copy.
 
 Measured on the test disc's 3600-frame boot (`--fast`, one machine, other work running, so +-10%): GS thread busy
 56 -> 25 ms per VBlank, the EE waiting for it 26 -> 2 ms, 17.6 -> 22 pictures/s, 155 -> 130 s wall. 2, 4 and 8
