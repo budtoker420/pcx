@@ -624,7 +624,9 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   16-bit IMAGE data a whole pixel at a time; a fragment only reads the old frame buffer
   pixel when something uses it; sprites build the fixed part of the fragment once and compute texture coordinates per
   column and per row; triangles step the integer edge functions and interpolate only the attributes they use;
-  `log2` is skipped when Q is exactly 1.
+  `log2` is skipped when Q is exactly 1; the surface reads and writes, the texel fetch and the frame-buffer decode/encode
+  are forced inline into the fragment path (they were calls), and a bilinear sample wraps its two columns and two rows
+  once instead of once per texel.
 - **EE FPU** (`ee_fpu.c`): `pack()` finds the top bit of the mantissa with `_BitScanReverse64` instead of a bit loop,
   as `vu.c` already did; the results are the same bit for bit.
 

@@ -171,7 +171,7 @@ static void tex_setup(Tex *t, int c) {
     }
 }
 
-static inline int wrap_coord(int i, int size, int mode, int mn, int mx) {
+static __forceinline int wrap_coord(int i, int size, int mode, int mn, int mx) {
     switch (mode) {
     case 0: return i & (size - 1);
     case 1: return i < 0 ? 0 : (i >= size ? size - 1 : i);
@@ -201,18 +201,19 @@ static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw) {
 }
 
 /* one texel of a mip level as RGBA (what the old texel() gave in o[0..3]) */
-static inline uint32_t texel_px(const Tex *t, int lvl, int iu, int iv) {
-    uint32_t raw;
-    iu = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu);
-    iv = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv);
-    raw = surf_rd_in(t->mem, &t->ms[lvl], t->psm, iu, iv);
+/* a texel at coordinates already wrapped */
+static __forceinline uint32_t texel_at(const Tex *t, int lvl, int iu, int iv) {
+    uint32_t raw = surf_rd_in(t->mem, &t->ms[lvl], t->psm, iu, iv);
     if (t->indexed) return t->clutx[(int)(raw + (uint32_t)t->csaoff) & 511];
     return expand_px(t, t->psm, raw);
+}
+static __forceinline uint32_t texel_px(const Tex *t, int lvl, int iu, int iv) {
+    return texel_at(t, lvl, wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu), wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv));
 }
 
 static inline void unpack_px(uint32_t p, int o[4]) { o[0] = p & 255; o[1] = (p >> 8) & 255; o[2] = (p >> 16) & 255; o[3] = (int)(p >> 24); }
 
-static void sample_level(const Tex *t, int lvl, double u, double v, int bilinear, int o[4]) {
+static __forceinline void sample_level(const Tex *t, int lvl, double u, double v, int bilinear, int o[4]) {
     if (lvl) { double sc = 1.0 / (double)(1 << lvl); u *= sc; v *= sc; }   /* level 0: sc is 1.0, multiplying changes nothing */
     if (!bilinear) {
         unpack_px(texel_px(t, lvl, ifloor(u), ifloor(v)), o);
@@ -221,8 +222,11 @@ static void sample_level(const Tex *t, int lvl, double u, double v, int bilinear
         int iu = ifloor(fu), iv = ifloor(fv);
         int wu = (int)((fu - iu) * 16.0), wv = (int)((fv - iv) * 16.0), c;
         int a[4], b[4], cc[4], d[4];
-        unpack_px(texel_px(t, lvl, iu, iv), a); unpack_px(texel_px(t, lvl, iu + 1, iv), b);
-        unpack_px(texel_px(t, lvl, iu, iv + 1), cc); unpack_px(texel_px(t, lvl, iu + 1, iv + 1), d);
+        /* each of the two columns and two rows is wrapped once for the four texels (the same coordinates) */
+        int u0 = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu), u1 = wrap_coord(iu + 1, t->w[lvl], t->wms, t->minu, t->maxu);
+        int v0 = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv), v1 = wrap_coord(iv + 1, t->h[lvl], t->wmt, t->minv, t->maxv);
+        unpack_px(texel_at(t, lvl, u0, v0), a); unpack_px(texel_at(t, lvl, u1, v0), b);
+        unpack_px(texel_at(t, lvl, u0, v1), cc); unpack_px(texel_at(t, lvl, u1, v1), d);
         for (c = 0; c < 4; c++)
             o[c] = (a[c] * (16 - wu) * (16 - wv) + b[c] * wu * (16 - wv) + cc[c] * (16 - wu) * wv + d[c] * wu * wv) >> 8;
     }
@@ -302,7 +306,7 @@ static void draw_setup(Draw *d) {
 }
 
 /* ---- the pixel pipeline ---- */
-static void fb_decode(int psm, uint32_t raw, int o[4]) {
+static __forceinline void fb_decode(int psm, uint32_t raw, int o[4]) {
     switch (psm) {
     case GS_PSMCT24: case GS_PSMZ24:
         o[0] = raw & 255; o[1] = (raw >> 8) & 255; o[2] = (raw >> 16) & 255; o[3] = 0x80; break;
@@ -313,7 +317,7 @@ static void fb_decode(int psm, uint32_t raw, int o[4]) {
         o[0] = raw & 255; o[1] = (raw >> 8) & 255; o[2] = (raw >> 16) & 255; o[3] = raw >> 24; break;
     }
 }
-static uint32_t fb_encode(int psm, uint32_t m) {       /* m = ABGR8888 */
+static __forceinline uint32_t fb_encode(int psm, uint32_t m) {       /* m = ABGR8888 */
     switch (psm) {
     case GS_PSMCT24: case GS_PSMZ24: return m & 0xFFFFFF;
     case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
