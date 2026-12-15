@@ -17,10 +17,10 @@
  * has set up (gs_bands_flush) before it says how far it has got.
  *
  * The queue holds one producer (the main thread) and one consumer (the worker). The producer publishes its write
- * position every 16 entries and at every sync; the worker publishes how far it has got every 256 entries and when
+ * position every 64 entries and at every sync; the worker publishes how far it has got every 256 entries and when
  * it runs dry. x64 keeps stores in order, and /volatile:ms (the MSVC default) gives volatile accesses acquire and
  * release meaning, so volatile positions are enough; the one place that needs a full barrier is the sleep
- * hand-shake below. */
+ * hand-shake below (a LOCK-prefixed exchange: the same barrier as MFENCE, and cheaper). */
 #include <stdlib.h>
 #include <windows.h>
 #include <intrin.h>
@@ -30,9 +30,15 @@
 #define QSIZE (1u << 18)                          /* entries (16 bytes each) */
 typedef struct { uint64_t v; uint32_t reg, pad; } Ent;
 static Ent g_q[QSIZE];
-static volatile uint64_t g_head;                  /* published by the producer */
-static volatile uint64_t g_tail;                  /* published by the worker: entries before this are applied */
-static uint64_t g_pend;                           /* the producer's own write position (>= g_head) */
+/* each position on a cache line of its own (a 64-byte struct): the side that writes one does not take the other
+ * side's line away */
+typedef struct { __declspec(align(64)) volatile uint64_t v; } Line;
+static Line g_head_l, g_tail_l;
+#define g_head g_head_l.v                         /* published by the producer */
+#define g_tail g_tail_l.v                         /* published by the worker: entries before this are applied */
+static struct { __declspec(align(64)) uint64_t pend, tail_seen; } g_prod;
+#define g_pend g_prod.pend                        /* the producer's own write position (>= g_head) */
+#define g_tail_seen g_prod.tail_seen              /* the producer's last look at g_tail (<= g_tail): the room check reads it */
 static volatile LONG g_asleep;                    /* the worker is waiting on g_wake */
 static HANDLE g_wake;
 static volatile LONG g_mwait;                     /* the main thread is waiting on g_done for g_tail to reach g_mwant */
@@ -44,8 +50,7 @@ static int g_mode;                                /* 0 not started, 1 threaded, 
 
 /* the worker says how far it has got, and wakes the main thread if it is waiting for that */
 static void tail_out(uint64_t t) {
-    g_tail = t;
-    _mm_mfence();                                 /* g_tail is out before we look at g_mwait (see wait_for) */
+    InterlockedExchange64((volatile LONG64 *)&g_tail, (LONG64)t);   /* a full barrier: g_tail is out before we look at g_mwait (see wait_for) */
     if (g_mwait && t >= g_mwant && InterlockedExchange(&g_mwait, 0)) SetEvent(g_done);
 }
 
@@ -81,8 +86,7 @@ static DWORD WINAPI worker(LPVOID arg) {
 }
 
 static void publish(void) {
-    g_head = g_pend;
-    _mm_mfence();                                 /* the position is out before we look at g_asleep (see the worker) */
+    InterlockedExchange64((volatile LONG64 *)&g_head, (LONG64)g_pend);   /* a full barrier: the position is out before we look at g_asleep (see the worker) */
     if (g_asleep && InterlockedExchange(&g_asleep, 0)) SetEvent(g_wake);   /* once per sleep, not at every publish */
 }
 
@@ -132,14 +136,15 @@ void gs_thread_times(double *busy_ms, double *wait_ms) {
 
 static void push(int reg, uint64_t v) {
     Ent *e;
-    if (g_pend - g_tail >= QSIZE) {               /* full: let the worker catch up */
+    if (g_pend - g_tail_seen >= QSIZE && g_pend - (g_tail_seen = g_tail) >= QSIZE) {   /* full: let the worker catch up */
         publish();
         wait_for(g_pend - QSIZE + 1);
+        g_tail_seen = g_tail;
     }
     e = &g_q[g_pend & (QSIZE - 1)];
     e->v = v; e->reg = (uint32_t)reg;
     g_pend++;
-    if (!(g_pend & 15)) publish();
+    if (!(g_pend & 63)) publish();
 }
 
 void gs_write_reg(int reg, uint64_t v) {

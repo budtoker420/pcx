@@ -675,7 +675,10 @@ The EE waits for the GS thread and the band threads only at a sync (PCRTC read-o
 save states): it spins 4000 pauses, then sleeps on an event that the last thread to get there sets (it polled with
 SwitchToThread and Sleep(1)/Sleep(0) before, which kept a core busy). The GS thread's own waits for the band threads
 are short and frequent and still poll: an event there was slower. The producer wakes a sleeping GS thread once per
-sleep, not at every publish.
+sleep, not at every publish. The queue positions (`gs_thread.c`: the producer's, the worker's, the producer's private
+count; `gs_draw.c`: the position the band threads poll) each sit on a cache line of their own, the producer checks
+for room against its last look at the worker's position, publishes every 64 entries instead of 16, and the
+publish/sleep hand-shake uses a LOCK-prefixed exchange (the same full barrier as MFENCE, and cheaper).
 
 Set-up and page tracking (later): a set-up block is built only when a register it reads changes; a block's pages are
 checked once from its fifth primitive (block mode); sprites reading ahead in their own frame buffer draw from a copy.

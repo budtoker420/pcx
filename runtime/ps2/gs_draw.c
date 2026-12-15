@@ -690,7 +690,8 @@ static uint32_t g_sb_cur;
 static uint32_t g_mkC[512], g_cstamp;       /* the current block's texture pages */
 static uint64_t g_cseq;                     /* the last command of the current block (its texture reads are not in g_lastR yet) */
 static int g_ctrx;                          /* the current block's texture overlaps the open host-to-local transfer */
-static volatile uint64_t g_dl_head;         /* commands handed to the band threads */
+static struct { __declspec(align(64)) volatile uint64_t v; } g_dl_head_l;   /* a cache line of its own: the band threads poll it */
+#define g_dl_head g_dl_head_l.v             /* commands handed to the band threads */
 static uint64_t g_dl_pend;                  /* commands written (the dispatching thread's own count, >= g_dl_head) */
 static BandT g_bt[MAXB];
 static Band g_band[MAXB], g_band_all = { 1, 0 };
@@ -727,8 +728,7 @@ static void bw_check(void) {                /* a band thread, after it moved on:
 
 static void bands_publish(void) {
     int w;
-    g_dl_head = g_dl_pend;
-    _mm_mfence();                           /* the position is out before we look at the sleep flags (see band_main) */
+    InterlockedExchange64((volatile LONG64 *)&g_dl_head, (LONG64)g_dl_pend);   /* a full barrier: the position is out before we look at the sleep flags (see band_main) */
     for (w = 0; w < g_nb; w++) if (g_bt[w].asleep) SetEvent(g_bt[w].wake);
 }
 
