@@ -752,6 +752,8 @@ of their time in them. All exact, each step the same arithmetic:
 | The blend's common selections ((Cs-Cd)*C+Cd, Cs*C+Cd, (0-Cs)*C+Cd) are written out, C once per pixel | the same sums |
 | With a CT32 frame buffer and no fog, the texture function, blend and write run on the four channels at once (16-bit SSE2 lanes); (Cs-Cd)*C+Cd compiled as such | modulate T*C is at most 65025 (exact unsigned), >>7 at most 508, the minimum with 255 is clamp255; the blend's (A-B)*C is mulhi:mullo and its >>7 fits 16 bits; the saturating pack is clamp255, &255 keeps the low byte |
 | The alpha test, AFAIL, PABE and ZMSK decisions come from a 256-entry table per set-up, indexed by the fragment's alpha | they depend only on that alpha and the set-up |
+| In that path each row's line of the frame and depth layout tables and its first page are worked out once; per pixel only the column's part | the same sum modulo 2^32 before the 0x3FFF mask; the entry's nibble bit is 0 in every frame and depth layout |
+| The column and row bilinear weights are multiplied together before the texels arrive; with modulate and TCC the alpha (and blend factor C = As) is read from the modulated alpha lane | (a*w)*v = a*(w*v), every value below 2^16; lane 3 is the same min(t*A>>7, 255) |
 
 Pairs run at the same time from a save state in the attract demo's steam stage (both start orders), 60 frames: 2 band
 threads, 1.19 -> 4.50 VBlanks/s, GS thread busy 826 -> 201 ms per VBlank; 6 band threads, 2.66 -> 7.47 VBlanks/s

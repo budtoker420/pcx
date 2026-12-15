@@ -297,12 +297,28 @@ typedef struct {
     int lvl, bil;
     const uint32_t *tc;             /* the decoded box, or NULL */
     __m128i col;                    /* the sprite's colour: R, G, B, A in the low four 16-bit lanes (for frag's spm 3) */
+    const uint16_t *fl, *zl;        /* for spm 3 and 4, the current row: its line of the frame and depth layout tables */
+    uint32_t fpg, zpg;              /* and the block number of its first page (row_off) */
 } SprTex;
+
+/* surf_off_sh for a pixel of a row whose line of the layout table (l) and first page's block number (pg: the base plus
+ * the row's pages above it times 32) are worked out already, for formats with 64-pixel-wide pages and no nibble bit
+ * (every frame and depth format): the page part of the sum is split into the row's and the column's, the same total
+ * modulo 2^32 before the mask, and bit 8 of the entry (the PSMT4 nibble) is 0, so its term is 0. */
+static __forceinline uint32_t row_off(const uint16_t *l, uint32_t pg, int x) {
+    uint32_t e = l[x & 63];
+    return (((pg + (uint32_t)(x >> 6) * 32 + (e >> 9)) & 0x3FFF) << 8) | (e & 255);
+}
+/* the row's part of it (s->loc not NULL) */
+static __forceinline void row_base(const Surf *s, int y, const uint16_t **l, uint32_t *pg) {
+    *l = s->loc + ((y & ((1 << s->ph_sh) - 1)) << s->pw_sh);
+    *pg = s->bp + (uint32_t)((y >> s->ph_sh) * s->ppr) * 32;
+}
 
 /* The texel a sprite fragment reads, as sample_level gives it, as RGBA: mode 1 from local memory, mode 2 from the
  * decoded box. The weights are 0-15 (draw_sprite checks), so the bilinear sum is bilerp's, with the column's and the
- * row's factors multiplied in one after the other: a*(16-wu) is at most 4080 and a*(16-wu)*(16-wv) at most 65280, so
- * every product and partial sum is exact in unsigned 16-bit lanes, and the sum is the same. */
+ * row's factors multiplied together first (at most 256, and ready before the texels are): a*(16-wu)*(16-wv) is at most
+ * 65280, so every product and partial sum is exact in unsigned 16-bit lanes, and the sum is the same. */
 static __forceinline __m128i spr_sample_v(const Tex *t, const SprTex *sp, int mode, int k) {
 #define SPR_TX(U, V) (mode == 2 ? sp->tc[(V) + (U)] : texel_at(t, sp->lvl, (U), (V)))
     __m128i z = _mm_setzero_si128();
@@ -311,7 +327,7 @@ static __forceinline __m128i spr_sample_v(const Tex *t, const SprTex *sp, int mo
         __m128i w = sp->wq[k], s;
         __m128i ab = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v0)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v0))), z);
         __m128i cd = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v1)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v1))), z);
-        s = _mm_add_epi16(_mm_mullo_epi16(_mm_mullo_epi16(ab, w), sp->wv0), _mm_mullo_epi16(_mm_mullo_epi16(cd, w), sp->wv1));
+        s = _mm_add_epi16(_mm_mullo_epi16(ab, _mm_mullo_epi16(w, sp->wv0)), _mm_mullo_epi16(cd, _mm_mullo_epi16(w, sp->wv1)));
         return _mm_srli_epi16(_mm_add_epi16(s, _mm_srli_si128(s, 8)), 8);
     }
 #undef SPR_TX
@@ -501,8 +517,11 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
     if (d->scanmsk == 2 && !(y & 1)) return;
     if (d->scanmsk == 3 && (y & 1)) return;
     /* the pixel's place in the frame buffer, for the read and the write, and in the depth buffer */
-    fo = FK ? surf_off_sh(&d->fs, x, y, 6, FK == 3 ? 6 : 5) : surf_off0(&d->fs, x, y);
-    zo = ZK == 1 ? 0 : ZK ? surf_off_sh(&d->zs, x, y, 6, ZK == 4 ? 6 : 5) : (d->zacc ? surf_off0(&d->zs, x, y) : 0);
+    if (spm >= 3) { fo = row_off(sp->fl, sp->fpg, x); zo = ZK >= 2 ? row_off(sp->zl, sp->zpg, x) : 0; }   /* (FK 1; ZK 0 is not used) */
+    else {
+        fo = FK ? surf_off_sh(&d->fs, x, y, 6, FK == 3 ? 6 : 5) : surf_off0(&d->fs, x, y);
+        zo = ZK == 1 ? 0 : ZK ? surf_off_sh(&d->zs, x, y, 6, ZK == 4 ? 6 : 5) : (d->zacc ? surf_off0(&d->zs, x, y) : 0);
+    }
     /* The destination alpha and depth tests go first, also with an alpha test (the hardware runs them after it): they
      * only read, and a fragment either of them drops is dropped whatever the alpha test gives, so the order changes
      * nothing but the work spent on hidden fragments (no texture work). The old pixel is read when the destination
@@ -526,7 +545,8 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
         switch (tx->tfx) {
         case 0:
             cs = _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(T, sp->col), 7), m255);
-            if (tx->tcc) { av = (t3 * a) >> 7; if (av > 255) av = 255; } else av = a;   /* (clamp255: it is not negative) */
+            /* with TCC the alpha is lane 3 of cs: the same min(t3 * A >> 7, 255), the colour's lane 3 being A */
+            av = tx->tcc ? _mm_extract_epi16(cs, 3) : a;
             break;
         case 1:
             cs = T;
@@ -545,13 +565,15 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
             if (acd & AC_BLEND) {
                 __m128i cd = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)oldraw), z0), A, B, D, df, cc, rs;
                 int C = d->ac == 0 ? av : (d->ac == 1 ? (int)(oldraw >> 24) : d->afix);
+                /* C is av (AC 0) with modulate and TCC: lane 3 of cs, spread to lanes 0-3 (only lanes 0-2 are used) */
+                cc = (d->ac == 0 && tx->tfx == 0 && tx->tcc) ? _mm_shufflelo_epi16(cs, 0xFF) : _mm_set1_epi16((short)C);
                 if (spm == 4) { A = cs; B = cd; D = cd; }   /* d->bsel 0 * 9 + 1 * 3 + 1: (Cs - Cd) * C + Cd */
                 else {
                     A = d->aa == 0 ? cs : (d->aa == 1 ? cd : z0);
                     B = d->ab == 0 ? cs : (d->ab == 1 ? cd : z0);
                     D = d->ad == 0 ? cs : (d->ad == 1 ? cd : z0);
                 }
-                df = _mm_sub_epi16(A, B); cc = _mm_set1_epi16((short)C);
+                df = _mm_sub_epi16(A, B);
                 rs = _mm_add_epi16(_mm_or_si128(_mm_srli_epi16(_mm_mullo_epi16(df, cc), 7), _mm_slli_epi16(_mm_mulhi_epi16(df, cc), 9)), D);
                 cs = d->clamp ? rs : _mm_and_si128(rs, m255);
             }
@@ -950,7 +972,12 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
 #define SPR_ZK(SPM, FK) switch (zk) { case 1: SPR_ROW(SPM, FK, 1); case 2: SPR_ROW(SPM, FK, 2); case 3: SPR_ROW(SPM, FK, 3); case 4: SPR_ROW(SPM, FK, 4); default: SPR_ROW(SPM, FK, 0); } break
                     switch (fk) {
                     case 1:
-                        if (d->vec) { if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_ZK(4, 1); } SPR_ZK(3, 1); }
+                        if (d->vec && zk) {
+                            row_base(&d->fs, py, &sp.fl, &sp.fpg);
+                            if (zk >= 2) row_base(&d->zs, py, &sp.zl, &sp.zpg);
+                            if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_ZK(4, 1); }
+                            SPR_ZK(3, 1);
+                        }
                         SPR_ZK(2, 1);
                     case 2: SPR_ZK(2, 2);
                     case 3: SPR_ZK(2, 3);
