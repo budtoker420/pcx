@@ -103,18 +103,20 @@ typedef struct {
     int indexed, csaoff;            /* a CLUT texture; the CLUT offset added to a 4-bit index */
     int w[7], h[7];                 /* size of each mip level */
     Surf ms[7];                     /* where each level is */
-    const uint32_t *clutx;          /* the CLUT as RGBA words (g_clutx) */
+    const uint32_t *clutx;          /* the CLUT entries this texture's indices reach, as RGBA words (g_clx): entry csaoff + i at i */
     const uint8_t *mem;             /* where the texels are read: local memory, or a copy of it (bands_dispatch) */
 } Tex;
 
 static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw);
 
-/* The CLUT with the stored entries already turned into RGBA (expand_px below), so a CLUT texel is one lookup.
- * It depends on the CLUT contents, its pixel format and TEXA; it is rebuilt when any of them changed. With band
+/* The CLUT entries a texture's indices reach (256 from 0 for an 8-bit index, 16 from the CSA offset for a 4-bit one)
+ * with the stored entries already turned into RGBA (expand_px below), so a CLUT texel is one lookup. They depend on
+ * the CLUT contents, its pixel format, TEXA and that range; they are rebuilt when any of them changed. With band
  * threads each rebuild goes into the next of several copies (commands still being drawn keep pointing at theirs);
- * a copy is reused once the last command that used it is done. */
-#define CLX_N 64
-static uint32_t g_clx[CLX_N][512];
+ * a copy is reused once the last command that used it is done. A copy is only made with a new set-up block, so with
+ * more copies than set-up blocks (SB_N) the set-up block ring has always waited for that already. */
+#define CLX_N 2048
+static uint32_t g_clx[CLX_N][256];
 static uint64_t g_clx_use[CLX_N];  /* the last command that reads each copy */
 static int g_clx_cur;
 static uint32_t g_clutx_gen;
@@ -156,14 +158,16 @@ static void tex_setup(Tex *t, int c) {
             gs_surf(&t->ms[i], t->psm, t->mbp[i], t->mbw[i]);
         }
         if (t->indexed) {
-            uint64_t key = (uint64_t)(t->cpsm == 1 ? 1 : is32 ? 0 : 2) | ((uint64_t)t->ta0 << 2) | ((uint64_t)t->ta1 << 10) | ((uint64_t)t->aem << 18) | (1ull << 19);
+            int is8 = t->psm == GS_PSMT8 || t->psm == GS_PSMT8H, lo = is8 ? 0 : t->csaoff, n = is8 ? 256 : 16;
+            uint64_t key = (uint64_t)(t->cpsm == 1 ? 1 : is32 ? 0 : 2) | ((uint64_t)t->ta0 << 2) | ((uint64_t)t->ta1 << 10) | ((uint64_t)t->aem << 18) | (1ull << 19) |
+                           ((uint64_t)lo << 20) | ((uint64_t)is8 << 29);
             if (g_clutx_gen != g_clut_gen || g_clutx_key != key) {
                 int fam = is32 ? (t->cpsm == 1 ? GS_PSMCT24 : GS_PSMCT32) : GS_PSMCT16;
                 if (g_nb) {
                     g_clx_cur = (g_clx_cur + 1) & (CLX_N - 1);
                     if (g_clx_use[g_clx_cur] > g_min_done) bands_wait(g_clx_use[g_clx_cur]);
                 }
-                for (i = 0; i < 512; i++) g_clx[g_clx_cur][i] = expand_px(t, fam, g_clut[i]);
+                for (i = 0; i < n; i++) g_clx[g_clx_cur][i] = expand_px(t, fam, g_clut[lo + i]);
                 g_clutx_gen = g_clut_gen; g_clutx_key = key;
             }
             t->clutx = g_clx[g_clx_cur];
@@ -204,7 +208,7 @@ static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw) {
 /* a texel at coordinates already wrapped */
 static __forceinline uint32_t texel_at(const Tex *t, int lvl, int iu, int iv) {
     uint32_t raw = surf_rd_in(t->mem, &t->ms[lvl], t->psm, iu, iv);
-    if (t->indexed) return t->clutx[(int)(raw + (uint32_t)t->csaoff) & 511];
+    if (t->indexed) return t->clutx[raw];   /* (raw + csaoff) & 511 of the whole CLUT: raw is below 16 or 256, csaoff at most 496 */
     return expand_px(t, t->psm, raw);
 }
 static __forceinline uint32_t texel_px(const Tex *t, int lvl, int iu, int iv) {
@@ -694,7 +698,7 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 #define MAXB 16
 #define BAND_SPIN 2000              /* pause loops before a band thread sleeps: 300 measured slower (wake-ups), 20000 the same as 2000 */
 #define DL_SIZE 8192u               /* commands in the ring */
-#define SB_N 256u                   /* set-up blocks in their ring */
+#define SB_N 1024u                  /* set-up blocks in their ring (fewer than CLX_N) */
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
  * pages its texture can read (listed once per block, see state_new) */
 typedef struct { Draw d; int zr, nT, clx; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;
