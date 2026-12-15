@@ -78,6 +78,7 @@ int ee_kernel_tick(void);                       /* called between slices */
 void ee_kernel_dmac_irq(void);                  /* the DMAC raised its interrupt: run DMAC handlers for D_STAT bits that are set and unmasked */
 int ee_kernel_dmac_handled(uint32_t pend);      /* a handler is registered for one of these D_STAT bits */
 void ee_kernel_intc_irq(int cause);             /* an INTC source (timers: 9-12) fired: run its INTC handlers */
+void ee_kernel_irq_poll(void);                  /* deliver interrupts that waited while COP0 Status masked them */
 
 /* ee_dmac.c */
 int dmac_cpcond(void);                          /* COP0 condition for BC0F/BC0T */
