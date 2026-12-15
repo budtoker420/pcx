@@ -397,17 +397,26 @@ static uint32_t f_sin(uint32_t x) {
     for (int k = 1; k < 4; k++) { p = emul(p, x2); r = eadd(r, emul(p, S[k])); }
     return r;
 }
-/* EATAN and EEXP: the hardware evaluates fitted polynomials whose last bits differ from libm's; the edge cases
- * seen on hardware are copied */
+/* EEXP is 1 / (1 + E1 x + ... + E6 x^6)^4, no range reduction (the recorded rows show the form: a huge input of
+ * either sign gives 0), the polynomial summed in that order from the 1, each power the one before times x, then
+ * squared twice and divided into 1 (here the unit's quotient fits as floor((1 + 2^-25) / b)). Each row fixes the
+ * polynomial's value to the last bit, but seven points do not fix six coefficients: these are one of the many sets
+ * that give all 16 rows (fitted; E1 and E2 are the same in almost every set, E5 and E6 are open to about 0.1%). */
+static uint32_t f_exp(uint32_t x) {
+    static const uint32_t E[6] = {0x3E7FFF8Eu, 0x3D000868u, 0x3B29D8C0u, 0x3933815Cu, 0x36B9FD11u, 0x35368EDFu};
+    uint32_t p = x, r = eadd(ONE, emul(p, E[0]));
+    for (int k = 1; k < 6; k++) { p = emul(p, x); r = eadd(r, emul(p, E[k])); }
+    r = emul(r, r); r = emul(r, r);
+    return iszero(r) ? FMAX : e_rcp(0, mant(r), ex(r) - 150, 25);
+}
+
+/* EATAN: the hardware evaluates a fitted polynomial whose last bits differ from libm's; the edge cases seen on
+ * hardware are copied */
 static uint32_t f_atan(uint32_t x) {
     if (iszero(x)) return 0x33E60000u;
     if (x == 0xBF800000u) return 0xFFC90FD7u;
     if (ex(x) >= 127 + 24) return 0x3FC90FD9u;
     return fromd(atan(fval(x)));
-}
-static uint32_t f_exp(uint32_t x) {
-    double e = exp(-fval(x));
-    return e >= 3.4028236692093846e38 ? 0 : fromd(e);
 }
 
 /* the checker (vu_jit.c) records the kicks of a block; in its reference run they are not sent */

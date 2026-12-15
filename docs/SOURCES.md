@@ -147,6 +147,7 @@ tables published in psx-spx; they are not code:
   <https://github.com/F0bes/vuESIN>) lists ESIN results recorded on a console
   from -5 to 4.5, which settled between coefficient sets the rows left open.
   The rules for the divide and root unit are fitted to the same rows.
+  EEXP's coefficients are fitted to its rows.
   No manufacturer document and no emulator code was used; what is fitted or
   assumed is marked in docs/ps2-hardware.md.
 - No Sony BIOS, SDK, documentation or leaked material, and no code from
