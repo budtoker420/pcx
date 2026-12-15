@@ -216,8 +216,8 @@ static int lo_touches_vf(uint32_t lo) {
     default: return 1;
     }
 }
-/* does the lower instruction's C routine use the host's floating point (the EFU's libm functions) or leave the
- * VU (XGKICK): it runs with the host's MXCSR */
+/* does the lower instruction's C routine leave the VU (XGKICK): it runs with the host's MXCSR. The EFU's sine, arc
+ * tangents and exponential are listed from when they used libm; they are integer code now, and listing them is harmless */
 static int lo_hostfp(uint32_t lo) {
     if (!(lo & 0x80000000u) || (lo & 0x3C) != 0x3C) return 0;
     switch (lkey(lo)) {
