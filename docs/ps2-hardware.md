@@ -112,7 +112,7 @@ not included in this repository).
 | REGLIST, IMAGE (to HWREG, two words per quadword) | implemented | an odd REGLIST count drops the last doubleword |
 | PATH3: DMA channel 2 and the GIF FIFO (0x10006000) into a queue; M3R mask, VIF1 mask hook (`gif_set_vif_path3_mask`), IMT | implemented | a mask only acts between packets (and in IMAGE data with IMT); this is an approximation |
 | GIF_CTRL (reset, temporary stop), GIF_MODE, GIF_STAT (masks, IMT, stop, PATH3 queued, output busy / active path, direction, FIFO count), GIF_TAG0-3, GIF_CNT | implemented | GIF_P3CNT/P3TAG read 0 (PATH3 is never interrupted mid-packet) |
-| PATH1 (`gif_path1_kick`, VU1 XGKICK) and PATH2 (`gif_path2_write`, VIF1 DIRECT/DIRECTHL); path arbitration; GIF_STAT P1Q/P2Q/P3Q and APATH | implemented | R4. Each path has a queue; at a packet boundary PATH1 wins over PATH2 over PATH3, and a path keeps the GIF to its packet's EOP. With IMT a PATH3 IMAGE transfer pauses at a quadword boundary for PATH1/PATH2 data. XGKICK copies the packet out of VU1 memory at once (wrapping at 16 KB, cut off after 2048 quadwords without an EOP); the real transfer is gradual. PATH2 holds the VIF back when 64 quadwords are queued. Not hardware-checked: no recorded test uses PATH1/PATH2 |
+| PATH1 (`gif_path1_kick`, VU1 XGKICK) and PATH2 (`gif_path2_write`, VIF1 DIRECT/DIRECTHL); path arbitration; GIF_STAT P1Q/P2Q/P3Q and APATH | implemented | R4. Each path has a queue; at a packet boundary PATH1 wins over PATH2 over PATH3, and a path keeps the GIF to its packet's EOP. With IMT a PATH3 IMAGE transfer pauses at a quadword boundary for PATH1/PATH2 data. XGKICK takes the packet out of VU1 memory at once (wrapping at 16 KB, cut off after 2048 quadwords without an EOP; decoded in place when the PATH1 queue is empty, what is left is copied); the real transfer is gradual. PATH2 holds the VIF back when 64 quadwords are queued. Not hardware-checked: no recorded test uses PATH1/PATH2 |
 | Privileged registers: PMODE, SMODE1/2, SRFSH, SYNCH1/2, SYNCV, DISPFB1/2, DISPLAY1/2, EXTBUF/EXTDATA/EXTWRITE, BGCOLOR, SIGLBLID, BUSDIR | implemented | read back what was written; only the PCRTC uses the display ones |
 | CSR: SIGNAL/FINISH/VSINT flags (write 1 to clear), FIELD, FIFO (empty), revision 0x1B / ID 0x55, RESET; IMR (bits 8-14, 0x7F00 at reset) | implemented | revision/ID values are from memory of public emulator notes and not verified; HSINT, EDWINT, NFIELD never set |
 | SIGNAL (SIGID under IDMSK, sets CSR.SIGNAL; a second SIGNAL stalls the GIF until CSR.SIGNAL is cleared), FINISH, LABEL (LBLID under IDMSK) | implemented | checked against the recorded gs/signal and gs/label results |
@@ -646,11 +646,18 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   600 000 blocks compiled in 1500 frames and the 128 MB code buffer filled and restarted every 500 frames; now under
   65 000 and no restart, about 0.8% less main-thread CPU time. Which blocks are kept changes only what is compiled
   again, never what runs.
+- **GIF decoding** (`gif.c`): a tag's data is decoded as a run of quadwords with the tag's state in locals (the PACKED
+  layouts inlined), not one pass of the decoder loop per quadword with a `gs_priv_stalled()` call each; inside a
+  tag only a SIGNAL write can change what that loop checked, so a PACKED run hands back after an A+D write to
+  0x60-0x6F. Data arriving at an empty path queue (XGKICK from VU1 memory, DMA channel 2, VIF1 DIRECT) is decoded
+  where it is and only what is left is queued; XGKICK no longer copies through a buffer. Same writes in the same order.
+  The GIF went from about 6.1% to 3.2% of the main thread's samples in gameplay, about 2.5% less main-thread CPU time.
 
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
 still handles each fragment through the general `frag()` (per-setup spans and a decoded-texture cache are the next
-step there); on the main thread GIF decoding and VU1 bookkeeping are the largest exact items left.
+step there); on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
+the largest exact items left.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
 

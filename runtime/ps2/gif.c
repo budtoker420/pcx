@@ -80,7 +80,7 @@ static void reg_write(int reg, uint64_t v) {
 }
 
 /* PACKED: one quadword for register descriptor d */
-static void packed_qw(int d, uint64_t lo, uint64_t hi) {
+static __forceinline void packed_qw(int d, uint64_t lo, uint64_t hi) {
     switch (d) {
     case 0x0: reg_write(0x00, lo & 0x7FF); break;                                          /* PRIM */
     case 0x1:                                                                              /* RGBAQ, Q from the last ST */
@@ -110,7 +110,7 @@ static void packed_qw(int d, uint64_t lo, uint64_t hi) {
 }
 
 /* REGLIST: one doubleword; the end of the data ends the packet */
-static void reglist_dw(uint64_t v) {
+static __forceinline void reglist_dw(uint64_t v) {
     int d = (int)(P.tag_hi >> (4 * P.idx) & 0xF);
     if (d != 0xE && d != 0xF && d != 0xB) reg_write(d, v);
     if (++P.idx >= P.nreg) P.idx = 0;
@@ -142,6 +142,46 @@ static int pick(void) {
     return 0;
 }
 
+/* The tag's data in queue q, as far as it goes, with the tag's state in locals: one call for a run of quadwords
+ * instead of a pass of process()'s loop each. Same writes in the same order: between two quadwords of a tag's data,
+ * process() only looks at what these writes cannot change (the masks, the other queues, GIF_CTRL), except blocked(),
+ * which only a write to SIGNAL (A+D to 0x60, see gs_priv_event) can turn on. PACKED therefore hands back after an A+D
+ * write to 0x60-0x6F and process() looks again; IMAGE (HWREG) and REGLIST (registers 0x00-0x0F) never write there. */
+static void packed_run(Q *q) {
+    const uint64_t *qw = q->d + q->head * 2;
+    uint64_t th = P.tag_hi;
+    uint32_t nreg = (uint32_t)P.nreg, idx = (uint32_t)P.idx, loops = P.loops;
+    size_t left = (size_t)(loops - 1) * nreg + (nreg - idx), n = q->n < left ? q->n : left, i = 0;
+    while (i < n) {
+        uint64_t lo = qw[0], hi = qw[1];
+        int d = (int)(th >> (4 * idx) & 0xF);
+        qw += 2; i++;
+        if (++idx >= nreg) { idx = 0; loops--; }
+        packed_qw(d, lo, hi);
+        if (d == 0xE && (hi & 0xF0) == 0x60) break;            /* SIGNAL may have stalled the GS */
+    }
+    q->head += i; q->n -= i;
+    P.idx = (int)idx; P.loops = loops;
+    if (!loops) { P.act = 0; P.at_eop = P.eop; }
+}
+
+static void image_run(Q *q) {
+    const uint64_t *qw = q->d + q->head * 2;
+    size_t n = q->n < P.loops ? q->n : P.loops;
+    for (size_t i = 0; i < n; i++, qw += 2) { gs_write_hwreg(qw[0]); gs_write_hwreg(qw[1]); }
+    q->head += n; q->n -= n;
+    if ((P.loops -= (uint32_t)n) == 0) { P.act = 0; P.at_eop = P.eop; }
+}
+
+static void reglist_run(Q *q) {
+    while (q->n && P.act) {
+        const uint64_t *qw = q->d + q->head * 2;
+        q->head++; q->n--;
+        reglist_dw(qw[0]);
+        if (P.act) reglist_dw(qw[1]);                           /* else the odd doubleword out is dropped */
+    }
+}
+
 static void process(void) {
     if (g_in_proc) return;
     g_in_proc = 1;
@@ -161,26 +201,15 @@ static void process(void) {
         Q *q = &g_qs[g_cur - 1];
         if (!q->n) break;
         if (P.act && g_cur == 3 && P.flg == FLG_IMAGE && (g_mode & 4) && path3_masked()) break;
-        const uint64_t *qw = q->d + q->head * 2;
-        uint64_t lo = qw[0], hi = qw[1];
-        q->head++; q->n--;
-        if (!P.act) { start_tag(lo, hi); continue; }
-        if (P.flg == FLG_PACKED) {
-            packed_qw((int)(P.tag_hi >> (4 * P.idx) & 0xF), lo, hi);
-            if (++P.idx >= P.nreg) {
-                P.idx = 0;
-                if (--P.loops == 0) { P.act = 0; P.at_eop = P.eop; }
-            }
-        } else if (P.flg == FLG_IMAGE) {
-            gs_write_hwreg(lo); gs_write_hwreg(hi);
-            if (--P.loops == 0) { P.act = 0; P.at_eop = P.eop; }
-        } else {
-            reglist_dw(lo);
-            if (P.act) {                                       /* else the odd doubleword out is dropped */
-                if (blocked()) { P.have_hi = 1; P.hi = hi; }
-                else reglist_dw(hi);
-            }
+        if (!P.act) {
+            const uint64_t *qw = q->d + q->head * 2;
+            q->head++; q->n--;
+            start_tag(qw[0], qw[1]);
+            continue;
         }
+        if (P.flg == FLG_PACKED) packed_run(q);
+        else if (P.flg == FLG_IMAGE) image_run(q);
+        else reglist_run(q);
     }
     for (int i = 0; i < 3; i++) if (!g_qs[i].n) g_qs[i].head = 0;
     g_in_proc = 0;
@@ -213,38 +242,52 @@ int gif_path3_ready(void) {
     return g_qs[2].n < 4096;
 }
 
+/* n quadwords arrive for queue q, then the decoder runs. When nothing is queued there, they are decoded where they
+ * are (only the GS writes happen meanwhile, which do not touch the source) and only what the decoder leaves is
+ * copied in: the same queue contents and the same writes as copying them all in first. */
+static void feed(Q *q, const uint64_t *qw, size_t n) {
+    if (!n) return;
+    if (q->n || g_in_proc) { qpush(q, qw, (int)n); process(); return; }
+    Q keep = *q;
+    q->d = (uint64_t *)qw; q->head = 0; q->n = n; q->cap = 0;
+    process();
+    size_t at = q->head, left = q->n;
+    *q = keep; q->head = q->n = 0;
+    qpush(q, qw + at * 2, (int)left);
+}
+
 void gif_path3_write(const uint64_t *qw, int n) {
     if (n <= 0) return;
-    qpush(&g_qs[2], qw, n);
-    process();
+    feed(&g_qs[2], qw, (size_t)n);
 }
 
 /* ---- PATH2 (VIF1 DIRECT/DIRECTHL): the VIF holds its data back while the queue is full */
 int gif_path2_ready(void) { return g_qs[1].n < 64; }
 void gif_path2_write(const uint64_t *qw, int n) {
-    qpush(&g_qs[1], qw, n);
-    process();
+    if (n <= 0) { process(); return; }
+    feed(&g_qs[1], qw, (size_t)n);
 }
 
 /* ---- PATH1 (VU1 XGKICK): the packets from VU1 data memory at addr (wrapping at 16 KB), up to and including the one with EOP */
 void gif_path1_kick(uint32_t addr) {
     const uint8_t *mem = vu_data_mem(1);
-    uint32_t qi = (addr >> 4) & 0x3FF, total = 0;
-    uint64_t buf[2 * 64];
-    int nb = 0, more = 1;
+    uint32_t q0 = (addr >> 4) & 0x3FF, qi = q0, total = 0;
+    int more = 1;
     while (more && total < 0x800) {                            /* a kick without an EOP is cut off after two memory sizes */
         uint64_t tag; memcpy(&tag, mem + qi * 16, 8);
         uint32_t nloop = (uint32_t)(tag & 0x7FFF), nreg = (uint32_t)(tag >> 60 & 0xF), flg = (uint32_t)(tag >> 58 & 3);
         if (!nreg) nreg = 16;
         uint32_t n = 1 + (flg == FLG_PACKED ? nloop * nreg : flg == FLG_REGLIST ? (nloop * nreg + 1) / 2 : nloop);
         if (tag >> 15 & 1) more = 0;
-        for (uint32_t i = 0; i < n && total < 0x800; i++, total++) {
-            memcpy(buf + nb * 2, mem + ((qi + i) & 0x3FF) * 16, 16);
-            if (++nb == 64) { qpush(&g_qs[0], buf, nb); nb = 0; }
-        }
+        total += n < 0x800 - total ? n : 0x800 - total;
         qi = (qi + n) & 0x3FF;
     }
-    qpush(&g_qs[0], buf, nb);
+    if (q0 + total <= 0x400) { feed(&g_qs[0], (const uint64_t *)(mem + q0 * 16), total); return; }
+    for (uint32_t at = q0, left = total; left; ) {              /* the packets wrap round the end of the memory */
+        uint32_t k = 0x400 - at < left ? 0x400 - at : left;
+        qpush(&g_qs[0], (const uint64_t *)(mem + at * 16), (int)k);
+        at = (at + k) & 0x3FF; left -= k;
+    }
     process();
 }
 
