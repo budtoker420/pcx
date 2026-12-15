@@ -660,14 +660,6 @@ int ee_syscall(void) {
         ret(0);
         return 1;
     }
-    case 0x4C: {   /* GetRomName(buffer): the ROM version string, as in rom0:ROMVER */
-        uint32_t sz;
-        const uint8_t *v = ps2_rom0_file("ROMVER", &sz);
-        if (!v || !ee_ptr(a0, 16)) { ret(-1); return 1; }
-        for (uint32_t i = 0; i < sz; i++) ee_wr(a0 + i, 1, v[i]);
-        ret(0);
-        return 1;
-    }
     case 0x18: case 0x1E: {   /* SetAlarm / iSetAlarm(ticks, handler, common) */
         int id = -1;
         for (int i = 1; i < MAX_ALARMS; i++) if (!g_alarm[i].used) { id = i; break; }
@@ -682,11 +674,13 @@ int ee_syscall(void) {
         ret((int)a0);
         return 1;
     }
-    case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0x60: case 0x61: case 0x62: case 0x63:
-        /* PutTLBEntry, iPutTLBEntry, SetTLBEntry, iSetTLBEntry, GetTLBEntry, iGetTLBEntry, ProbeTLBEntry, iProbeTLBEntry
-         * (and RFU060 on kernels that call it that): the TLB is not modelled, addresses map straight through */
+    case 0x55: case 0x56: case 0x57: case 0x58:
+        /* PutTLBEntry, SetTLBEntry, GetTLBEntry, ProbeTLBEntry (the i-forms are the negative numbers): the TLB is not
+         * modelled, addresses map straight through */
         ret(0);
         return 1;
+    case 0x60: case 0x61: case 0x62: ret(0); return 1;   /* KSeg0, EnableCache, DisableCache: no caches are modelled */
+    case 0x63: case 0x67: ret(g_ee.cop0[a0 & 31]); return 1;   /* GetCop0 / iGetCop0(register number) */
     case 0x7B: LOG("ee: ExecOSD: the program asked for the console's browser; ending"); ee_kernel_exit(0); return 1;
     case 0x7C: {   /* Deci2Call(function, parameter): no DECI2 host; Open fails, KPuts (0x10) prints, the rest does nothing */
         if (a0 == 1) ret(-1);

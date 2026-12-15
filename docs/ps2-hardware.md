@@ -156,9 +156,12 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 | SBUS handlers, VTLB/V-common handlers (0x0A-0x0F) | missing | accepted and ignored (logged once) |
 | SetSyscall | implemented | a number set to guest code runs that code (kernel-style call: only v0 comes back, COP0 changes stay); how commercial start-up code patches the kernel (0x5A copies code into kernel RAM, 0x5B looks up handlers there) |
 | ExecPS2, LoadExecPS2 | implemented | LoadExecPS2 reads `cdrom0:` files from the disc; the kernel forgets threads, semaphores, handlers, alarms and SetSyscall patches, then starts the new program on a fresh main thread with the given arguments |
-| GetOsdConfigParam, SetOsdConfigParam, GetRomName (0x4B, 0x4A, 0x4C) | implemented | the OSD word is a retail North American console's default (English, version 1); the ROM name is `rom0:ROMVER` |
+| GetOsdConfigParam, SetOsdConfigParam (0x4B, 0x4A) | implemented | the OSD word is a retail North American console's default (English, version 1) |
+| GetGsHParam, GetGsVParam, SetGsHParam, SetGsVParam (0x4C-0x4F) | missing | logged once, return 0; nothing is written to the caller's words |
 | Deci2Call (0x7C) | stub | Open fails (no DECI2 host, programs then skip their DECI2 output), KPuts prints to the console, the rest returns 0 |
-| TLB calls (PutTLBEntry, SetTLBEntry, GetTLBEntry, ProbeTLBEntry and the i-forms, RFU060: 0x5C-0x63), PSMode, ExecOSD | stubs | the TLB is not modelled (addresses map straight through); ExecOSD ends the run |
+| TLB calls (PutTLBEntry, SetTLBEntry, GetTLBEntry, ProbeTLBEntry and the i-forms: 0x55-0x58), KSeg0, EnableCache, DisableCache (0x60-0x62), PSMode, ExecOSD | stubs | return 0: the TLB and the caches are not modelled (addresses map straight through); ExecOSD ends the run |
+| GetCop0, iGetCop0 (0x63, -0x67) | implemented | the COP0 register with the given number |
+| Enable/DisableIntcHandler, Enable/DisableDmacHandler and the i-forms (0x5C-0x5F) | missing | logged once, return 0 |
 | SetGsCrt, GsGetIMR/GsPutIMR | implemented | SetGsCrt sets SMODE2 (interlace, frame read), PMODE.CRTMD and the video mode; GsPutIMR returns the old IMR |
 | SetVSyncFlag | implemented | at each VBLANK start the flag word is set to 1 and the second word gets the GS field bit |
 | GS interrupt (INTC cause 0) | implemented | raised when a CSR flag is set and unmasked in IMR; its handlers run at the next VBLANK edge, not instantly |
