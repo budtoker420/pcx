@@ -461,6 +461,20 @@ static uint32_t load_elf_to_ee(const char *path) {
     free(d);
     return entry;
 }
+/* The version tag is the 4 digits after "PsIIloadfile" in the LOADFILE module of the booted image (an SDK 2.2.1 image says
+ * "2210", an SDK 2.4.3 image "2430"; each SDK's EE library accepts only its own). No image, or no tag in it: "2210". */
+static uint32_t lf_version_tag(void) {
+    static const char key[] = "PsIIloadfile";
+    const uint32_t klen = sizeof key - 1;
+    uint32_t sz; const uint8_t *d = rom_file_lookup("LOADFILE", &sz);
+    for (uint32_t i = 0; d && i + klen + 4 <= sz; i++) {
+        if (memcmp(d + i, key, klen)) continue;
+        const uint8_t *t = d + i + klen;
+        if (t[0] >= '0' && t[0] <= '9' && t[1] >= '0' && t[1] <= '9' && t[2] >= '0' && t[2] <= '9' && t[3] >= '0' && t[3] <= '9')
+            return (uint32_t)t[0] | (uint32_t)t[1] << 8 | (uint32_t)t[2] << 16 | (uint32_t)t[3] << 24;
+    }
+    return 0x30313232u;   /* "2210" */
+}
 static uint32_t h_loadfile(void) {
     uint32_t fno = ARG(0), buf = ARG(1);
     char path[260];
@@ -496,7 +510,7 @@ static uint32_t h_loadfile(void) {
     case 7: WR32(g_lf.res, (uint32_t)mod_stop_unload((int)RD32(buf))); break;
     case 8: WR32(g_lf.res, (uint32_t)mod_stop_unload((int)RD32(buf))); break;
     case 9: iop_cstr(buf + 8, path, sizeof path); WR32(g_lf.res, (uint32_t)mod_find(path)); break;
-    case 255: WR32(g_lf.res, 0x30313232u); break;   /* initialisation: the reply is the version tag "2210" (the image's own LOADFILE answers so; the EE library refuses to load modules from any other) */
+    case 255: WR32(g_lf.res, lf_version_tag()); break;   /* initialisation: the reply is the LOADFILE version tag; the EE library refuses to load modules from any other */
     default: LOG("iop: LOADFILE function %u is not implemented", fno); break;
     }
     return g_lf.res;

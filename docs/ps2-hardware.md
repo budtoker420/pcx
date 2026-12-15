@@ -313,8 +313,10 @@ image's kernel modules (THREADMAN, MODLOAD, LOADFILE, ROMDRV) are ignored
 because their real versions need the ROM's private kernel structures. Library
 functions that are imported but not implemented are logged once and return 0.
 
-LOADFILE function 255 (init) answers the 4-byte tag "2210", which the EE-side
-library compares before it loads any module. SPU2: each core's STATX (0x344,
+LOADFILE function 255 (init) answers the 4-byte version tag, which the EE-side
+library compares before it loads any module: the 4 digits after "PsIIloadfile"
+in the booted image's own LOADFILE ("2210" for an SDK 2.2.1 image, "2430" for
+2.4.3; each SDK's library accepts only its own), "2210" without an image. SPU2: each core's STATX (0x344,
 0x744) always reads 0x80 (ready, not busy), other registers are storage, so the
 sound library's reset polling ends at once.
 
