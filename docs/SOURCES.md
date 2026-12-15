@@ -138,6 +138,16 @@ tables published in psx-spx; they are not code:
   NUM for a count of 0. No emulator code was used.
   The test programs in `tools/ps2test/` are original code (MIT), built with
   the ps2dev toolchain (ps2sdk, AFL 2.0); the built ELFs are not committed.
+- **VU elementary functions** (the EFU, runtime/ps2/vu.c): ps2tek gives only
+  the latencies. The arithmetic is read from the results ps2autotests recorded
+  on a console (vu/lower/efu, with cpu/ee_fpu/muldiv for the multiplier's
+  fault): candidate models were run against the rows by search programs, and
+  what fits is used. ESIN's form, sum order, guard bit and coefficients come out
+  of that search; the vuESIN test program (F0bes,
+  <https://github.com/F0bes/vuESIN>) lists ESIN results recorded on a console
+  from -5 to 4.5, which settled between coefficient sets the rows left open.
+  No manufacturer document and no emulator code was used; what is fitted or
+  assumed is marked in docs/ps2-hardware.md.
 - No Sony BIOS, SDK, documentation or leaked material, and no code from
   PCSX2 or any other emulator, was used.
 

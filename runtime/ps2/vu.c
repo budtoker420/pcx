@@ -49,7 +49,7 @@ static inline uint32_t vpack(int s, uint64_t m, int e2) {   /* value = m * 2^e2,
     if (ef <= 0) { g_un = 1; return (uint32_t)s << 31; }
     return ((uint32_t)s << 31) | ((uint32_t)ef << 23) | (uint32_t)(m & 0x7FFFFF);
 }
-static uint32_t fadd(uint32_t a, uint32_t b) {
+static __forceinline uint32_t fadd_g(uint32_t a, uint32_t b, int g) {   /* the smaller addend keeps g guard bits */
     int sa = sgn(a), sb = sgn(b);
     if (iszero(a) && iszero(b)) return (uint32_t)(sa & sb) << 31;
     if (iszero(b)) return a;
@@ -62,13 +62,14 @@ static uint32_t fadd(uint32_t a, uint32_t b) {
         u = sa; sa = sb; sb = u;
     }
     int d = ea - eb;
-    uint64_t m1 = ma << 2, m2 = mb << 2;   /* two guard bits: a smaller operand 5 or more steps down vanishes */
+    uint64_t m1 = ma << g, m2 = mb << g;
     if (d >= 64) m2 = 0; else if (d) m2 >>= d;
     uint64_t m;
     if (sa == sb) m = m1 + m2;
     else { m = m1 - m2; if (!m) return 0; }
-    return vpack(sa, m, ea - 150 - 2);
+    return vpack(sa, m, ea - 150 - g);
 }
+static uint32_t fadd(uint32_t a, uint32_t b) { return fadd_g(a, b, 2); }   /* two guard bits: a smaller operand 5 or more steps down vanishes */
 static uint32_t fsub(uint32_t a, uint32_t b) { return fadd(a, b ^ 0x80000000u); }
 static uint32_t fmul(uint32_t a, uint32_t b) {
     int s = sgn(a) ^ sgn(b);
@@ -303,6 +304,26 @@ static uint32_t rnext(uint32_t r) { return ((r << 1) & 0x7FFFFF) | (((r >> 22) ^
 
 static void efu_set(Vu *u, uint32_t v, int lat) { u->p_new = v; u->p_rdy = u->cyc + lat; u->p_busy = 1; }
 static uint32_t f_abs(uint32_t x) { return x & 0x7FFFFFFFu; }
+
+/* ---- the EFU's own arithmetic, as the recorded results show it (ps2autotests vu/lower/efu, and for ESIN the public
+ * vuESIN samples). Its adder keeps ONE guard bit for the smaller addend. Its multiplier is a Booth multiplier that
+ * leaves out the +1 of the negative digits of its second operand's low digits, the fault the EE's FPU shows in
+ * 1.0 * 0x3FFFFFFF = 0x3FFFFFFE (cpu/ee_fpu/muldiv): the product comes out a few units low, which costs a unit of
+ * the result when the exact product ends in zeros, as a coefficient times a power of two does. ESIN's rows need the
+ * low four digits to be left out and allow up to nine: four is used (assumed). */
+#define EFU_MUL_DIGITS 4
+static uint32_t eadd(uint32_t a, uint32_t b) { return fadd_g(a, b, 1); }
+static __forceinline uint64_t emul_m(uint64_t ma, uint64_t mb) {   /* the 48-bit product of two mantissas, as the EFU gets it */
+    uint64_t t = mb << 1, e = 0;
+    for (int i = 0; i < EFU_MUL_DIGITS; i++) { unsigned d = (unsigned)(t >> (2 * i)) & 7; if (d >= 4 && d != 7) e += 1ull << (2 * i); }
+    return ma * mb - e;
+}
+static uint32_t emul(uint32_t a, uint32_t b) {
+    int s = sgn(a) ^ sgn(b);
+    if (iszero(a) || iszero(b)) return (uint32_t)s << 31;
+    return vpack(s, emul_m(mant(a), mant(b)), ex(a) + ex(b) - 300);
+}
+
 static uint32_t f_sumsq(const uint32_t *v, int n) {
     uint32_t s = 0;
     for (int i = 0; i < n; i++) { g_ov = g_un = 0; s = i ? fadd(s, fmul(v[i], v[i])) : fmul(v[i], v[i]); }
@@ -311,8 +332,20 @@ static uint32_t f_sumsq(const uint32_t *v, int n) {
 static uint32_t f_rcp(uint32_t x) { return iszero(x) ? ((uint32_t)sgn(x) << 31) | FMAX : ee_f_div(ONE, x); }
 static uint32_t f_rsq(uint32_t x) { x = f_abs(x); return iszero(x) ? FMAX : ee_f_div(ONE, ee_f_sqrt(x)); }
 
-/* EATAN and EEXP (ESIN is the plain sine): the hardware evaluates fitted polynomials whose last bits
- * differ from libm's; the edge cases seen on hardware are copied */
+/* ESIN is x + S2 x^3 + S3 x^5 + S4 x^7 + S5 x^9 with no range reduction, summed in that order, each power the one
+ * before times x^2. The recorded rows show the form (3pi/2 gives -0.60; a huge x gives a finite result because the
+ * powers clamp while the sum does not overflow). A search over single-precision coefficient sets, sum orders, guard-bit
+ * counts and multiplication orders leaves these coefficients, with the last unit of S5 and the order of one power
+ * product open (S5 = 0x362E9C13 with x^5 = x^4 * x fits the same rows). All 16 rows and the 19 public hardware
+ * samples from -5 to 4.5 (the vuESIN test program) match. */
+static uint32_t f_sin(uint32_t x) {
+    static const uint32_t S[4] = {0xBE2AAAA4u, 0x3C08873Eu, 0xB94FB21Fu, 0x362E9C14u};
+    uint32_t x2 = emul(x, x), p = emul(x2, x), r = eadd(x, emul(p, S[0]));
+    for (int k = 1; k < 4; k++) { p = emul(p, x2); r = eadd(r, emul(p, S[k])); }
+    return r;
+}
+/* EATAN and EEXP: the hardware evaluates fitted polynomials whose last bits differ from libm's; the edge cases
+ * seen on hardware are copied */
 static uint32_t f_atan(uint32_t x) {
     if (iszero(x)) return 0x33E60000u;
     if (x == 0xBF800000u) return 0xFFC90FD7u;
@@ -433,12 +466,12 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
             efu_set(u, d == 0 ? ((uint32_t)sgn(y) << 31) | 0x7FC90FD7u : fromd(atan(n / d) + 0.78539816339744830962), 54); break; }
         case 29 << 2 | 2: {                                                                       /* ESUM */
             const uint32_t *w = u->vf[fs]; g_ov = g_un = 0;
-            efu_set(u, fadd(fadd(fadd(w[0], w[1]), w[2]), w[3]), 12); break; }
+            efu_set(u, eadd(eadd(eadd(w[0], w[1]), w[2]), w[3]), 12); break; }
         case 30 << 2 | 0: { uint32_t b = u->vf[fs][fsf]; efu_set(u, iszero(b) ? 0 : ee_f_sqrt(f_abs(b)), 12); break; }   /* ESQRT */
         case 30 << 2 | 1: efu_set(u, f_rsq(u->vf[fs][fsf]), 18); break;                           /* ERSQRT */
         case 30 << 2 | 2: efu_set(u, f_rcp(u->vf[fs][fsf]), 12); break;                           /* ERCPR */
         case 30 << 2 | 3: break;                                                                  /* WAITP */
-        case 31 << 2 | 0: efu_set(u, fromd(sin(fval(u->vf[fs][fsf]))), 29); break;                /* ESIN */
+        case 31 << 2 | 0: efu_set(u, f_sin(u->vf[fs][fsf]), 29); break;                           /* ESIN */
         case 31 << 2 | 1: efu_set(u, f_atan(u->vf[fs][fsf]), 54); break;               /* EATAN */
         case 31 << 2 | 2: efu_set(u, f_exp(u->vf[fs][fsf]), 44); break;               /* EEXP */
         default: break;
