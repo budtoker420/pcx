@@ -9,6 +9,7 @@
  * the others move what they can per step; the bus is not timed); timer
  * gating (mode bits 0-2) is ignored; the pixel-clock and HBLANK timer sources
  * run at fixed NTSC rates. */
+#include <intrin.h>
 #include "iop.h"
 #include "ps2_state.h"
 
@@ -16,6 +17,7 @@ static uint32_t g_istat, g_imask, g_ictrl;
 static uint32_t g_dpcr, g_dicr, g_dpcr2, g_dicr2, g_dmaen;
 typedef struct IDma { uint32_t madr, bcr, chcr, tadr; int active; uint32_t left; } IDma;
 static IDma g_dma[14];
+static uint32_t g_dma_on;   /* bit ch: g_dma[ch].active (not stored in save states: rebuilt from g_dma when one loads) */
 static int g_dma_irq_prev;
 
 typedef struct ITimer { uint32_t count, mode, target; uint64_t frac; int wide, fired; } ITimer;
@@ -32,7 +34,7 @@ void iop_vblank(int start) { iop_intc_raise(start ? 0 : 11); hle_vblank(start); 
 void iop_dev_reset(void) {
     g_istat = g_imask = 0; g_ictrl = 1;
     g_dpcr = 0x07654321u; g_dpcr2 = 0x07654321u; g_dicr = g_dicr2 = 0; g_dmaen = 1; g_dma_irq_prev = 0;
-    memset(g_dma, 0, sizeof g_dma);
+    memset(g_dma, 0, sizeof g_dma); g_dma_on = 0;
     memset(g_tm, 0, sizeof g_tm);
     for (int i = 3; i < 6; i++) g_tm[i].wide = 1;
     for (int i = 0; i < 6; i++) g_tm[i].mode = 0x400;
@@ -60,7 +62,7 @@ void iop_dma_irq(int ch);
 static void dma_done(int ch) {
     IDma *d = &g_dma[ch];
     d->chcr &= ~((1u << 24) | (1u << 28));
-    d->active = 0;
+    d->active = 0; g_dma_on &= ~(1u << ch);
     if (ch < 7) g_dicr |= 1u << (24 + ch); else g_dicr2 |= 1u << (24 + dicr2_idx(ch));
     dma_update_irq();
 }
@@ -72,7 +74,7 @@ void iop_dma_irq(int ch) {
 
 static void dma_start(int ch) {
     IDma *d = &g_dma[ch];
-    d->active = 1;
+    d->active = 1; g_dma_on |= 1u << ch;
     d->left = (d->bcr & 0xFFFF) * (d->bcr >> 16 ? d->bcr >> 16 : 1) * 4;   /* bytes (slice mode: block size x count words) */
     if (ch == 6) {   /* OTC: a reverse-linked list ending at MADR */
         uint32_t n = d->bcr & 0xFFFF ? d->bcr & 0xFFFF : 0x10000, a = d->madr & 0x1FFFFC;
@@ -81,10 +83,15 @@ static void dma_start(int ch) {
     }
 }
 
+/* the active channels in order 0-13, as a scan of every channel's flag would find them: the mask is read again after
+ * each channel, so a higher channel that one of them starts still runs in the same step */
 static void dma_step(void) {
-    for (int ch = 0; ch < 14; ch++) {
+    int ch = 0;
+    for (uint32_t m = g_dma_on; m; m = g_dma_on & (~1u << ch)) {
+        unsigned long b;
+        _BitScanForward(&b, m);
+        ch = (int)b;
         IDma *d = &g_dma[ch];
-        if (!d->active) continue;
         if (ch == 2 || ch == 9 || ch == 10) {
             uint32_t regs[4] = { d->madr, d->bcr, d->chcr, d->tadr };
             int fin = sif_dma_run(ch, regs);
@@ -143,7 +150,7 @@ static void dma_wr(uint32_t a, uint32_t v) {
     case 2:
         d->chcr = v;
         if ((ch == 11 || ch == 12) && (v & (1u << 24))) sio2_dma_setup(ch, d->bcr);
-        if (v & (1u << 24)) dma_start(ch); else d->active = 0;
+        if (v & (1u << 24)) dma_start(ch); else { d->active = 0; g_dma_on &= ~(1u << ch); }
         break;
     case 3: d->tadr = v & 0xFFFFFFu; break;
     }
@@ -177,17 +184,25 @@ static void tm_advance(int i, uint64_t ticks) {
     }
     t->count = (uint32_t)cnt;
 }
+/* the clock sources: ticks = (frac + cycles x mul) / div, the remainder kept in frac. The two odd rates divide by a
+ * constant; the others (the IOP clock divided by 1, 8, 16 or 256) shift. Run every 32 IOP cycles, so no 64-bit divide. */
 static void tm_run(int cycles) {
+    static const uint8_t pre_shift[4] = { 0, 3, 4, 8 };
     for (int i = 0; i < 6; i++) {
         ITimer *t = &g_tm[i];
-        uint64_t mul = 1, div = 1;
-        if (i == 0 && (t->mode & 0x100)) { mul = 3662; div = 10000; }            /* pixel clock, about 13.5 MHz */
-        else if (i == 1 && (t->mode & 0x100)) { mul = 1; div = 2343; }          /* horizontal blank */
-        else if (i == 2 && (t->mode & 0x200)) div = 8;
-        else if (i >= 3) { static const uint64_t pre[4] = { 1, 8, 16, 256 }; div = pre[(t->mode >> 13) & 3]; }
-        uint64_t total = t->frac + (uint64_t)cycles * mul;
-        t->frac = total % div;
-        if (total / div) tm_advance(i, total / div);
+        uint64_t ticks;
+        if (i == 0 && (t->mode & 0x100)) {                                     /* pixel clock, about 13.5 MHz */
+            uint64_t total = t->frac + (uint64_t)cycles * 3662;
+            t->frac = total % 10000; ticks = total / 10000;
+        } else if (i == 1 && (t->mode & 0x100)) {                              /* horizontal blank */
+            uint64_t total = t->frac + (uint64_t)cycles;
+            t->frac = total % 2343; ticks = total / 2343;
+        } else {
+            int sh = i < 2 ? 0 : i == 2 ? ((t->mode & 0x200) ? 3 : 0) : pre_shift[(t->mode >> 13) & 3];
+            uint64_t total = t->frac + (uint64_t)cycles;
+            t->frac = total & ((1ull << sh) - 1); ticks = total >> sh;
+        }
+        if (ticks) tm_advance(i, ticks);
     }
 }
 
@@ -277,4 +292,5 @@ void iop_dev_run(int cycles) {
 void iop_mem_state(StIO *s) {
     ST(s, g_istat); ST(s, g_imask); ST(s, g_ictrl); ST(s, g_dpcr); ST(s, g_dicr); ST(s, g_dpcr2); ST(s, g_dicr2); ST(s, g_dmaen);
     ST(s, g_dma); ST(s, g_dma_irq_prev); ST(s, g_tm); ST(s, g_dev9); ST(s, g_io); ST(s, g_warned_pa); ST(s, g_warned_n);
+    if (st_loading(s)) { g_dma_on = 0; for (int ch = 0; ch < 14; ch++) if (g_dma[ch].active) g_dma_on |= 1u << ch; }
 }

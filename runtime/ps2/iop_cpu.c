@@ -104,7 +104,7 @@ static void do_cop0(uint32_t w) {
     } else take_exception(10, 0);
 }
 
-void iop_step(void) {
+static __forceinline void step(void) {
     uint32_t cur = g_iop.pc, w = iop_fetch(cur);
     uint32_t lr = g_iop.ld_reg, lv = g_iop.ld_val;
     g_iop.ld_reg = 0;
@@ -231,6 +231,19 @@ void iop_step(void) {
     if (lr && !g_ctx_changed) R[lr] = lv;
     g_ctx_changed = 0;
     R[0] = 0;
+}
+void iop_step(void) { step(); }
+
+/* the run loop's slice: up to n instructions while the CPU is not idle, then up to 4 more while a branch's delay slot
+ * is pending (so nothing else touches the context between a branch and its slot). One loop with the step inlined:
+ * the run loop called iop_step once per instruction. */
+void iop_steps(int n) {
+    for (int i = 0, extra = 0; !g_iop.idle; ) {
+        if (i < n) i++;
+        else if (extra < 4 && g_iop.npc != g_iop.pc + 4) extra++;
+        else break;
+        step();
+    }
 }
 
 /* run guest code to its return; interrupts stay off meanwhile (handlers cannot block) */

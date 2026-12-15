@@ -629,6 +629,13 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   once instead of once per texel.
 - **EE FPU** (`ee_fpu.c`): `pack()` finds the top bit of the mantissa with `_BitScanReverse64` instead of a bit loop,
   as `vu.c` already did; the results are the same bit for bit.
+- **IOP run loop** (`iop.c`, `iop_cpu.c`, `iop_mem.c`, `iop_thread.c`): every 32 IOP cycles the loop runs the devices,
+  the root counters and the scheduler tick. The counters' IOP-clock sources (divided by 1, 8, 16 or 256) shift instead
+  of a 64-bit divide per counter (the pixel clock and HBLANK divide by constants); the DMA step visits only the active
+  channels, in the same order, from a mask kept with the channels' flags (not in save states: rebuilt from the flags
+  when one loads); the scheduler tick's "nothing due yet" test is inline in the loop; and a slice's instructions run in
+  one loop with the interpreter step inlined (a call per instruction before). The IOP went from about 7.3% to 5.4% of
+  the main thread's samples in gameplay, about 2% less main-thread CPU time.
 
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser

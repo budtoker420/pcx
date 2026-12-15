@@ -24,6 +24,7 @@ extern IopCpu g_iop;
 /* iop_cpu.c */
 void iop_cpu_reset(void);
 void iop_step(void);                            /* one instruction */
+void iop_steps(int n);                          /* n instructions (fewer if it idles), then a pending delay slot */
 uint32_t iop_rd(uint32_t va, int size);         /* 1, 2, 4 */
 void iop_wr(uint32_t va, int size, uint32_t v);
 uint32_t iop_fetch(uint32_t va);
@@ -71,7 +72,13 @@ typedef uint32_t (*HleFn)(void);                /* arguments in g_iop.r[4..7] an
 #define HLE_NORET 0x7FFFFFF1u                   /* the handler set pc itself (blocked, switched, called) */
 void hle_reset(void);                           /* the console's state after start-up */
 void hle_run_boot(void);
-void hle_tick(void);                            /* threads, alarms, delays: called by the run loop after devices ran */
+/* threads, alarms, delays: called by the run loop after devices ran (every 32 IOP cycles). Nothing to do until a
+ * reschedule is wanted or the clock reaches the earliest delay or alarm (iop_thread.c keeps both); the test is here so
+ * the run loop does not call out for it. */
+extern int g_thr_want;
+extern uint64_t g_thr_next_due;
+void hle_tick_scan(void);
+static __forceinline void hle_tick(void) { if (!g_thr_want && g_thr_next_due && g_iop.cycles < g_thr_next_due) return; hle_tick_scan(); }
 int hle_trap(uint32_t code);                    /* a BREAK with code >= IOP_BREAK_HLE; 1 = handled */
 void hle_irq(void);                             /* an unmasked INTC source is pending and the CPU can take it */
 void hle_exception(int code, uint32_t badva);   /* a CPU exception that is not an interrupt */

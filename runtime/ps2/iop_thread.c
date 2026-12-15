@@ -29,13 +29,14 @@ typedef struct Thr {
 static Thr g_t[MAXT];
 static int g_cur;
 static uint64_t g_seq;
-static int g_disp_off, g_want;
+static int g_disp_off;
+int g_thr_want;   /* a reschedule is due (iop.h: hle_tick looks at it) */
 static uint32_t g_exit_stub;
 
 uint32_t thr_exit_stub(void) { return g_exit_stub; }
 int thr_current(void) { return g_cur; }
 int thr_state(int tid) { return tid > 0 && tid < MAXT && g_t[tid].used ? g_t[tid].state : 0; }
-void thr_want_resched(void) { g_want = 1; }
+void thr_want_resched(void) { g_thr_want = 1; }
 
 static void ctx_save(Thr *t) {
     if (g_iop.ld_reg) { g_iop.r[g_iop.ld_reg] = g_iop.ld_val; g_iop.ld_reg = 0; }   /* a load still in its delay slot completes before the thread is cut off */
@@ -67,7 +68,7 @@ static void switch_to(int next) {
 }
 void thr_resched(void) {
     if (g_cur && !(g_iop.sr & 1)) return;   /* interrupts off: the dispatch waits until they are back on (CpuEnableIntr and CpuResumeIntr call this again) */
-    g_want = 0;
+    g_thr_want = 0;
     if (g_disp_off) return;
     int best = pick();
     if (!best) return;
@@ -77,7 +78,7 @@ void thr_resched(void) {
 
 void thr_reset(void) {
     memset(g_t, 0, sizeof g_t);
-    g_cur = 0; g_seq = 0; g_disp_off = 0; g_want = 0; g_iop.idle = 1;
+    g_cur = 0; g_seq = 0; g_disp_off = 0; g_thr_want = 0; g_iop.idle = 1;
 }
 
 int thr_wait_cur(int wtype, int wid) {
@@ -95,7 +96,7 @@ void thr_release(int tid, uint32_t result) {
     t->wtype = 0;
     if (t->state == TS_WAITSUSP) t->state = TS_SUSPEND;
     else { t->state = TS_READY; t->seq = ++g_seq; }
-    g_want = 1;
+    g_thr_want = 1;
 }
 
 int thr_create(uint32_t entry, int prio, uint32_t ssize, uint32_t attr, const char *name) {
@@ -125,7 +126,7 @@ int thr_start(int tid, uint32_t a0, uint32_t a1) {
     t->r[25] = t->r[9] = t->entry;
     t->pc = t->entry; t->npc = t->entry + 4; t->ie = 1; t->prio = t->iprio; t->wakeups = 0;
     t->state = TS_READY; t->seq = ++g_seq;
-    g_want = 1;
+    g_thr_want = 1;
     return 0;
 }
 
@@ -152,7 +153,7 @@ static uint32_t h_DeleteThread(void) {
     sys_free(g_t[t].stack); g_t[t].used = 0;
     return 0;
 }
-static uint32_t h_StartThread(void) { int r = thr_start((int)ARG(0), ARG(1), 0); if (r == 0) { g_want = 1; } return (uint32_t)r; }
+static uint32_t h_StartThread(void) { int r = thr_start((int)ARG(0), ARG(1), 0); if (r == 0) { g_thr_want = 1; } return (uint32_t)r; }
 static uint32_t h_StartThreadArgs(void) { int r = thr_start((int)ARG(0), ARG(1), ARG(2)); return (uint32_t)r; }
 static uint32_t h_ExitThread(void) {
     int tid = g_cur;
@@ -179,20 +180,20 @@ static uint32_t h_TerminateThread(void) {
     return 0;
 }
 static uint32_t h_DisableDispatch(void) { g_disp_off = 1; return 0; }
-static uint32_t h_EnableDispatch(void) { g_disp_off = 0; g_want = 1; return 0; }
+static uint32_t h_EnableDispatch(void) { g_disp_off = 0; g_thr_want = 1; return 0; }
 static uint32_t h_ChangePrio(void) {
     int t = TID(ARG(0)); int p = (int)ARG(1);
     if (!VALID(t)) return (uint32_t)KE_UNKNOWN_THID;
     if (p < 1 || p > 126) return (uint32_t)KE_ILLEGAL_PRIORITY;
     if (g_t[t].state == TS_DORMANT) return (uint32_t)KE_DORMANT;
-    g_t[t].prio = (uint32_t)p; g_want = 1;
+    g_t[t].prio = (uint32_t)p; g_thr_want = 1;
     return 0;
 }
 static uint32_t h_RotateReadyQueue(void) {
     uint32_t p = ARG(0); if (!p) p = g_t[g_cur].prio;
     int first = 0;
     for (int i = 1; i < MAXT; i++) if (g_t[i].used && (g_t[i].state == TS_READY || i == g_cur) && g_t[i].prio == p && (!first || g_t[i].seq < g_t[first].seq)) first = i;
-    if (first) { g_t[first].seq = ++g_seq; g_want = 1; }
+    if (first) { g_t[first].seq = ++g_seq; g_thr_want = 1; }
     return 0;
 }
 static uint32_t h_ReleaseWait(void) {
@@ -247,15 +248,15 @@ static uint32_t h_ResumeThread(void) {
     int t = (int)ARG(0);
     if (!VALID(t)) return (uint32_t)KE_UNKNOWN_THID;
     if (!(g_t[t].state & TS_SUSPEND)) return (uint32_t)KE_NOT_SUSPEND;
-    if (g_t[t].state == TS_SUSPEND) { g_t[t].state = TS_READY; g_t[t].seq = ++g_seq; g_want = 1; }
+    if (g_t[t].state == TS_SUSPEND) { g_t[t].state = TS_READY; g_t[t].seq = ++g_seq; g_thr_want = 1; }
     else g_t[t].state = TS_WAIT;
     return 0;
 }
-static uint64_t g_next_due;   /* see hle_tick */
+uint64_t g_thr_next_due;   /* see hle_tick_scan */
 static uint32_t h_DelayThread(void) {
     if (!g_cur) return (uint32_t)KE_CAN_NOT_WAIT;
     g_t[g_cur].wake_at = g_iop.cycles + (uint64_t)((double)ARG(0) * USEC_TICKS);
-    g_next_due = 0;
+    g_thr_next_due = 0;
     return (uint32_t)thr_wait_cur(TSW_DELAY, 0);
 }
 static uint32_t h_GetSystemTime(void) { uint32_t o = ARG(0); WR32(o, (uint32_t)g_iop.cycles); WR32(o + 4, (uint32_t)(g_iop.cycles >> 32)); return 0; }
@@ -274,7 +275,7 @@ static Alarm g_al[32];
 static uint32_t h_SetAlarm(void) {
     uint32_t c = ARG(0);
     for (int i = 0; i < 32; i++) if (!g_al[i].on) {
-        g_next_due = 0; g_al[i].on = 1; g_al[i].when = g_iop.cycles + RD32(c); g_al[i].fn = ARG(1); g_al[i].arg = ARG(2);
+        g_thr_next_due = 0; g_al[i].on = 1; g_al[i].when = g_iop.cycles + RD32(c); g_al[i].fn = ARG(1); g_al[i].arg = ARG(2);
         return 0;
     }
     return (uint32_t)KE_NO_MEMORY;
@@ -526,7 +527,7 @@ void thr_register_libs(void) {
     hle_lib("thevent", 0x101, g_thevent);
     hle_lib("thmsgbx", 0x101, g_thmbx);
     hle_lib("thfpool", 0x101, g_thfpl);
-    memset(g_sem, 0, sizeof g_sem); memset(g_evf, 0, sizeof g_evf); memset(g_mbx, 0, sizeof g_mbx); memset(g_fpl, 0, sizeof g_fpl); memset(g_al, 0, sizeof g_al); g_next_due = 0;
+    memset(g_sem, 0, sizeof g_sem); memset(g_evf, 0, sizeof g_evf); memset(g_mbx, 0, sizeof g_mbx); memset(g_fpl, 0, sizeof g_fpl); memset(g_al, 0, sizeof g_al); g_thr_next_due = 0;
 }
 
 void thr_set_gp(int tid, uint32_t gp) { if (VALID(tid)) g_t[tid].gp = gp; }
@@ -552,7 +553,7 @@ void thr_kill_current(void) {
     iop_ctx_changed();
 }
 void thr_delete(int tid) { if (VALID(tid)) { sys_free(g_t[tid].stack); g_t[tid].used = 0; } }
-void thr_post(void) { if (g_want && !iop_in_nested()) thr_resched(); }
+void thr_post(void) { if (g_thr_want && !iop_in_nested()) thr_resched(); }
 int hle_runnable(void) { return g_cur != 0 || pick() != 0; }
 
 /* the earliest cycle at which a delayed thread or an alarm is due (0: not known). Anything that starts a delay or an alarm
@@ -564,18 +565,17 @@ static uint64_t earliest_due(void) {
     for (int i = 0; i < 32; i++) if (g_al[i].on && g_al[i].when < n) n = g_al[i].when;
     return n;
 }
-void hle_tick(void) {
-    if (!g_want && g_next_due && g_iop.cycles < g_next_due) return;
+void hle_tick_scan(void) {
     for (int i = 1; i < MAXT; i++)
         if (g_t[i].used && (g_t[i].state & TS_WAIT) && g_t[i].wtype == TSW_DELAY && g_t[i].wake_at <= g_iop.cycles) thr_release(i, 0);
     for (int i = 0; i < 32; i++)
         if (g_al[i].on && g_al[i].when <= g_iop.cycles) {
             uint32_t next = iop_call_guest(g_al[i].fn, g_al[i].arg, 0, 0, 0);
             if (next) g_al[i].when += next; else g_al[i].on = 0;
-            g_want = 1;
+            g_thr_want = 1;
         }
-    if (g_want) thr_resched();
-    g_next_due = earliest_due();
+    if (g_thr_want) thr_resched();
+    g_thr_next_due = earliest_due();
 }
 
 /* save states: THREADMAN. A thread's exit hook (a module's start thread) is stored through hle_exit_hook_enc. */
@@ -594,6 +594,6 @@ void iop_thread_state(StIO *s) {
         if (st_loading(s)) hle_exit_hook_dec(hook, &t->on_exit, &t->ud);
         else { t->on_exit = fn; t->ud = ud; }
     }
-    ST(s, g_cur); ST(s, g_seq); ST(s, g_disp_off); ST(s, g_want); ST(s, g_exit_stub); ST(s, g_next_due);
+    ST(s, g_cur); ST(s, g_seq); ST(s, g_disp_off); ST(s, g_thr_want); ST(s, g_exit_stub); ST(s, g_thr_next_due);
     ST(s, g_al); ST(s, g_sem); ST(s, g_evf); ST(s, g_mbx); ST(s, g_fpl); ST(s, g_vb_phase);
 }
