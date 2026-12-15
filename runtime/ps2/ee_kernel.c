@@ -133,6 +133,23 @@ static int any_handler_enabled(void) {
 
 static int g_in_cb;   /* running a guest callback on behalf of "hardware": no thread switch until it returns */
 
+/* ---- interrupt masking. The CPU takes an interrupt only while COP0 Status has IE and EIE set (EI and DI set and clear
+ * EIE) and EXL and ERL are clear (MIPS III manual, ps2tek "EE COP0"); a handler or SetSyscall routine that is running
+ * stands for the kernel's own code, which runs with EXL set, so nothing nests into it. A masked interrupt waits: INTC
+ * causes in g_irq_wait until ee_kernel_irq_poll (called every sub-step) finds them unmasked, the DMAC by its level
+ * (dmac_run asks again). Both are levels (ps2tek INTC and DMAC: INT0 while I_STAT & I_MASK, INT1 while D_STAT status &
+ * mask), so one that comes up while handlers run is taken as soon as the kernel returns to an unmasked thread, before it
+ * runs another instruction (irq_return). With no thread to run the kernel idles with interrupts on (assumed: its idle
+ * loop must take them), whatever the last thread's EIE was. g_irq_wait is in save states. */
+static uint32_t g_irq_wait;
+static void irq_return(void);
+static int irq_masked(void) {
+    uint32_t sr = g_ee.cop0[C0_STATUS];
+    if (g_in_cb) return 1;
+    if (g_ee.idle) return 0;
+    return (sr & 0x10001u) != 0x10001u || (sr & 6u) != 0;
+}
+
 static void resched(void) {
     if (g_in_cb) return;
     if (g_dispatch_off && g_th[g_cur].used && g_th[g_cur].status == TS_RUN) return;
@@ -244,11 +261,10 @@ void ee_kernel_run(int cycles) {
         Alarm *a = &g_alarm[i];
         if (!a->used) continue;
         a->left -= cycles;
-        if (a->left > 0) continue;
+        if (a->left > 0 || irq_masked()) continue;
         a->used = 0;
         ee_call_guest(a->func, (uint32_t)i, a->ticks, a->common);
-        g_in_cb = 0;
-        resched();
+        irq_return();
     }
 }
 
@@ -259,7 +275,7 @@ static void kernel_exec(uint32_t entry, uint32_t gp) {
     memset(g_ih, 0, sizeof g_ih); memset(g_ih_n, 0, sizeof g_ih_n); g_ih_enabled = 0;
     memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
     memset(g_alarm, 0, sizeof g_alarm); memset(g_usys, 0, sizeof g_usys);
-    g_dispatch_off = 0; g_in_cb = 0; g_cur = 1; g_seq = 0; g_vsync_f1 = g_vsync_f2 = 0;
+    g_dispatch_off = 0; g_in_cb = 0; g_irq_wait = 0; g_cur = 1; g_seq = 0; g_vsync_f1 = g_vsync_f2 = 0;
     g_th[1].used = 1; g_th[1].status = TS_RUN; g_th[1].prio = g_th[1].init_prio = 0;
     g_heap_end = 0; g_stack_base = 0x01F00000u;
     memset(g_ee.r, 0, sizeof g_ee.r);
@@ -295,20 +311,23 @@ static void intc_dispatch(int cause) {
 }
 
 /* one video frame has passed: VBLANK start and end interrupts */
-void ee_kernel_vblank(void) {
-    if (g_ended) return;
-    ee_intc_raise((1u << 2) | (1u << 3));
+static void vblank_irq(void) {
     if (g_vsync_f1) ee_wr(g_vsync_f1, 4, 1);
     if (g_vsync_f2) ee_wr(g_vsync_f2, 8, gs_priv_rd(0x12001000u) & 0x2000);
     intc_dispatch(2);
     intc_dispatch(3);
-    g_in_cb = 0;
-    resched();
+    irq_return();
+}
+void ee_kernel_vblank(void) {
+    if (g_ended) return;
+    ee_intc_raise((1u << 2) | (1u << 3));
+    if (irq_masked()) { g_irq_wait |= (1u << 2) | (1u << 3); return; }
+    vblank_irq();
 }
 
 /* the DMAC interrupt: each channel with D_STAT status and mask set runs its handlers, then the status bit is cleared */
 void ee_kernel_dmac_irq(void) {
-    if (g_ended || !((ee_io_rd(0x1000F010, 4) >> 1) & 1)) return;
+    if (g_ended || !((ee_io_rd(0x1000F010, 4) >> 1) & 1) || irq_masked()) return;
     uint32_t v = ee_io_rd(0x1000E010, 4), pend = v & (v >> 16) & 0xE3FFu;
     int ran = 0;
     for (int c = 0; c < 16; c++) {
@@ -324,8 +343,7 @@ void ee_kernel_dmac_irq(void) {
         ran = 1;
     }
     if (ran) { v = ee_io_rd(0x1000E010, 4); if (!(v & (v >> 16) & 0xE3FFu)) ee_io_wr(0x1000F000, 4, 1u << 1); }
-    g_in_cb = 0;
-    resched();
+    irq_return();
 }
 
 int ee_kernel_dmac_handled(uint32_t pend) {
@@ -344,18 +362,61 @@ static void alarm_irq(void) {
     ee_call_guest(g_usys[0x12C], 12, 0, 0);
     g_in_t3--;
     ee_io_wr(0x1000F000, 4, 1u << 12);
-    g_in_cb = 0;
-    resched();
+    irq_return();
 }
 
 /* an INTC source other than VBLANK (the timers) fired */
 void ee_kernel_intc_irq(int cause) {
-    if (!g_ended && cause == 12 && g_usys[0x12C]) { alarm_irq(); return; }
-    if (g_ended || cause < 0 || cause > 15 || !g_ih_n[cause] || !((g_ih_enabled >> cause) & 1)) return;
+    if (g_ended || cause < 0 || cause > 15) return;
+    int t3 = cause == 12 && g_usys[0x12C];
+    if (!t3 && (!g_ih_n[cause] || !((g_ih_enabled >> cause) & 1))) return;
+    if (irq_masked()) { g_irq_wait |= 1u << cause; return; }
+    if (t3) { alarm_irq(); return; }
     intc_dispatch(cause);
     ee_io_wr(0x1000F000, 4, 1u << cause);
+    irq_return();
+}
+
+/* the DMAC line is up for a channel that has a handler (INTC 1 unmasked, D_STAT status & mask) */
+static int dmac_line(void) {
+    uint32_t v = ee_io_rd(0x1000E010, 4);
+    return ((ee_io_rd(0x1000F010, 4) >> 1) & 1) && ee_kernel_dmac_handled(v & (v >> 16) & 0xE3FFu);
+}
+
+/* interrupts that waited while masked, in cause order (assumed: the order the kernel serves them in is not documented);
+ * with dmac, the DMAC line too, in its place as cause 1 */
+static void deliver_waiting(int dmac) {
+    uint32_t w = g_irq_wait;
+    g_irq_wait = 0;
+    for (int c = 0; c < 16; c++) {
+        if (c == 1 && dmac && dmac_line()) { ee_kernel_dmac_irq(); continue; }
+        if (!((w >> c) & 1) || c == 3) continue;
+        if (c == 2) vblank_irq();
+        else ee_kernel_intc_irq(c);
+    }
+}
+void ee_kernel_irq_poll(void) {
+    if (!g_irq_wait || g_ended || irq_masked()) return;
+    deliver_waiting(0);
+}
+
+/* The end of the kernel's interrupt code: back to the thread (an ERET). An interrupt that came up while the handlers ran
+ * (EXL set), such as a DMA a handler started that is already over, keeps its line up and is taken at once if the thread
+ * takes interrupts, before it runs another instruction. Waiting for the next sub-step instead let the PAL disc's thread
+ * reach a DI section that clears the VIF1 and GIF D_STAT bits before it starts its next batch: the last VIF1 interrupt
+ * of the batch was cleared unserved, the batch was never marked done and the attract demo stayed black. */
+static int g_irq_ret;   /* irq_return is delivering: a return nested in it leaves the rest to it */
+static void irq_return(void) {
     g_in_cb = 0;
     resched();
+    if (g_irq_ret) return;
+    g_irq_ret = 1;
+    for (int pass = 0; pass < 16 && !g_ended && !irq_masked(); pass++) {
+        gs_priv_irq();
+        if (!g_irq_wait && !dmac_line()) break;
+        deliver_waiting(1);
+    }
+    g_irq_ret = 0;
 }
 
 int ee_kernel_signal_sema(int id) {
@@ -769,7 +830,7 @@ void ee_kernel_init(void) {
     memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
     memset(g_alarm, 0, sizeof g_alarm); memset(g_usys, 0, sizeof g_usys);
     g_vsync_f1 = g_vsync_f2 = 0; g_argc = 0; g_osd = 0x00012000u;
-    g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0;
+    g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0; g_irq_wait = 0;
     g_heap_end = 0; g_stack_base = 0x01F00000u;
     /* ExitThread stub that thread entry functions return into: li v1,35; syscall */
     ee_wr(STUB_ADDR, 4, 0x24030023u);
@@ -789,4 +850,8 @@ void ee_kernel_state(StIO *s) {
     ST(s, g_args); ST(s, g_argc); ST(s, g_usys); ST(s, g_osd); ST(s, g_vsync_f1); ST(s, g_vsync_f2);
     ST(s, g_ih); ST(s, g_ih_n); ST(s, g_ih_enabled); ST(s, g_ih_next_id); ST(s, g_dh); ST(s, g_dh_n);
     ST(s, g_in_cb); ST(s, g_alarm);
+    /* interrupts waiting for the thread to unmask them (a frame ends inside a DI section): last, so a state saved
+     * before they were kept, which ends here, still loads, with none waiting */
+    if (st_loading(s) && s->pos + sizeof g_irq_wait > s->end) g_irq_wait = 0;
+    else ST(s, g_irq_wait);
 }
