@@ -132,9 +132,14 @@ static int idec_unit(int *cost) {
         if (g_ipu_starved) return 0;
     }
     int inc, t;
-    while ((inc = ipu_vlc_mbai()) == 34) {}
-    if (g_ipu_starved) return 0;
-    if (!inc) { g_ipu_err = 1; return 1; }
+    /* The first macroblock has no address increment: the stream starts at its macroblock type, the later ones at their
+     * increment (the PAL fighting game's intra movies; read with an increment first, their pictures misparse in the first
+     * macroblock, which only sometimes falls back into step) */
+    if (!g.first) {
+        while ((inc = ipu_vlc_mbai()) == 34) {}
+        if (g_ipu_starved) return 0;
+        if (!inc) { g_ipu_err = 1; return 1; }
+    }
     t = ipu_vlc_mbtype(1);
     if (g_ipu_starved) return 0;
     if (t < 0 || !(t & MBT_INTRA)) { g_ipu_err = 1; return 1; }
