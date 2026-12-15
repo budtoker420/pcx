@@ -55,7 +55,7 @@ modes.
   reproduced yet.
 - **Heavy effect stages.** Some stages of the PAL fighting game draw hundreds
   of large blended sprites from a reduced copy of the frame every picture, and
-  run at about 4.5 VBlanks per second with 2 GS drawing threads (about 7.5
+  run at about 5 VBlanks per second with 2 GS drawing threads (about 7.5
   with 6) in the software GS renderer (about 1 and 2.5 before the sprite fill
   work).
 

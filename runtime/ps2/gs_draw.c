@@ -706,13 +706,17 @@ typedef struct {
 static uint8_t g_rowown[2048];   /* the thread that draws each row (rows past 2047 are outside every scissor) */
 static inline int band_row(const Band *bd, int y) { return bd->all || g_rowown[y] == bd->w; }
 
-static void emit_px(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
+/* FK, ZK: frag's format classes (constants at the call, 0 for any) */
+static __forceinline void emit_pxk(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud, int FK, int ZK) {
     int r, g, b, a;
     double z = A->z;
     uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
     if (gouraud) { r = clamp255((int)A->r); g = clamp255((int)A->g); b = clamp255((int)A->b); a = clamp255((int)A->a); }
     else { r = flat->r; g = flat->g; b = flat->b; a = flat->a; }
-    frag(d, x, y, zi, r, g, b, a, clamp255((int)A->f), A->s, A->t, A->q, A->u, A->v, NULL, 0, 0, 0, 0, 0);
+    frag(d, x, y, zi, r, g, b, a, clamp255((int)A->f), A->s, A->t, A->q, A->u, A->v, NULL, 0, 0, FK, ZK, 0);
+}
+static void emit_px(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
+    emit_pxk(d, x, y, A, flat, gouraud, 0, 0);
 }
 
 /* a point or a line pixel: only when its row is this thread's (a row outside 0-2047 is outside every scissor) */
@@ -759,7 +763,7 @@ static void draw_line(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b)
     }
 }
 
-static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
+static __forceinline void draw_tri_k(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c, int FK, int ZK) {
     const Vtx *v0 = a, *v1 = b, *v2 = c, *tmp;
     int64_t area = (int64_t)(v1->x - v0->x) * (v2->y - v0->y) - (int64_t)(v1->y - v0->y) * (v2->x - v0->x);
     int minx, maxx, miny, maxy, px, py, tl[3];
@@ -842,10 +846,19 @@ static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, 
                 if (need_tex) { A.s = I3(s); A.t = I3(t); A.q = I3(q); A.u = I3(u) / 16.0; A.v = I3(v) / 16.0; }
                 else A.s = A.t = A.q = A.u = A.v = 0.0;
 #undef I3
-                emit_px(d, px, py, &A, c, d->iip);
+                emit_pxk(d, px, py, &A, c, d->iip, FK, ZK);
             }
         }
     }
+}
+/* frag compiled for the frame and depth format classes (fk_of, zk_of), as for sprites */
+static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, const Vtx *c) {
+#define TRI_ZK(FK) switch (zk_of(d)) { \
+    case 1: draw_tri_k(bd, d, a, b, c, FK, 1); break; case 2: draw_tri_k(bd, d, a, b, c, FK, 2); break; \
+    case 3: draw_tri_k(bd, d, a, b, c, FK, 3); break; case 4: draw_tri_k(bd, d, a, b, c, FK, 4); break; \
+    default: draw_tri_k(bd, d, a, b, c, FK, 0); break; } break
+    switch (fk_of(d->fpsm)) { case 1: TRI_ZK(1); case 2: TRI_ZK(2); case 3: TRI_ZK(3); default: TRI_ZK(0); }
+#undef TRI_ZK
 }
 
 /* how far pixel p (its centre, at the integer coordinate) is from vertex coordinate a towards b, as a sprite

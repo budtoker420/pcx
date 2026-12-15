@@ -660,7 +660,7 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
 handles each fragment through `frag()`; textured sprites have per-column lookups, a decoded box and a build per format
-(see "Sprite fill" below), triangles do not yet; on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
+(see "Sprite fill" below), triangles a build per format; on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
 the largest exact items left.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
@@ -753,14 +753,16 @@ of their time in them. All exact, each step the same arithmetic:
 | With a CT32 frame buffer and no fog, the texture function, blend and write run on the four channels at once (16-bit SSE2 lanes); (Cs-Cd)*C+Cd compiled as such | modulate T*C is at most 65025 (exact unsigned), >>7 at most 508, the minimum with 255 is clamp255; the blend's (A-B)*C is mulhi:mullo and its >>7 fits 16 bits; the saturating pack is clamp255, &255 keeps the low byte |
 | The alpha test, AFAIL, PABE and ZMSK decisions come from a 256-entry table per set-up, indexed by the fragment's alpha | they depend only on that alpha and the set-up |
 | In that path each row's line of the frame and depth layout tables and its first page are worked out once; per pixel only the column's part | the same sum modulo 2^32 before the 0x3FFF mask; the entry's nibble bit is 0 in every frame and depth layout |
+| Triangles also get `frag` compiled per frame and depth format class | as for sprites |
 | The column and row bilinear weights are multiplied together before the texels arrive; with modulate and TCC the alpha (and blend factor C = As) is read from the modulated alpha lane | (a*w)*v = a*(w*v), every value below 2^16; lane 3 is the same min(t*A>>7, 255) |
 
-Pairs run at the same time from a save state in the attract demo's steam stage (both start orders), 60 frames: 2 band
-threads, 1.19 -> 4.50 VBlanks/s, GS thread busy 826 -> 201 ms per VBlank; 6 band threads, 2.66 -> 7.47 VBlanks/s
-(351 -> 111 ms). Of that the vector lanes gave about 40% and the alpha table about 9% over the per-column work. The
-NTSC test disc's gameplay (1500 frames from a save state): 29.5 -> 32.8 VBlanks/s with 2 band threads, the EE's wait
-for the GS 7.0 -> 2.8 ms per VBlank, 32.8 -> 33.8 with 6; boot (4200 frames) 57.9 -> 65.9 and 52.3 -> 53.5; main
-thread CPU the same. Shots and end states (GS memory included) byte-identical at 2 and 6 band threads.
+Pairs run at the same time from a save state in the attract demo's steam stage (both start orders), 60 frames, 2 band
+threads: about 1.2 -> 5.3 VBlanks/s, GS thread busy about 800 -> 166 ms per VBlank (6 band threads about 2.5 -> 7.5).
+Over the per-column work the vector lanes gave about 40%, the alpha table 9%, the row bases and the shorter chain 14%,
+the triangle builds 4.5%. The NTSC test disc's gameplay (1500 frames from a save state): 29.7 -> 33.1 VBlanks/s with
+2 band threads, the EE's wait for the GS 7.2 -> 2.3 ms per VBlank, band threads busy 1446 -> 1138 ms per status line;
+boot (4200 frames) 47.2 -> 53.3; main thread CPU the same. Shots and end states (GS memory included) byte-identical at
+2 and 6 band threads. A software prefetch of the frame and depth lines ahead gave nothing (not memory-bound).
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 
