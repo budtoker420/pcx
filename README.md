@@ -140,8 +140,10 @@ better without it):
 build.bat
 ```
 
-builds `build\pcx.exe` (game profiles are compiled in; compiler output
-goes to `obj\`). No disc is needed to build. The Direct3D shaders
+builds `build\pcx.exe` and `build\pcx.map` (game profiles are compiled in;
+compiler output goes to `obj\`). No disc is needed to build. A `pcx.exe`
+that is still running is renamed to `pcx.exe.old` so the new exe and its map
+are always written together. The Direct3D shaders
 (`runtime\gpu_d3d11.hlsl`) are precompiled with `fxc` from the Windows SDK
 when it is installed; otherwise the program compiles them when it starts.
 
@@ -212,7 +214,8 @@ Games run without one. Profiles are not kept in git: write your own in
   memory card) and saves screenshots; with translated code it compares
   translated against interpreted runs byte for byte.
 - `PSX_PROFILE=1` samples where the time goes; summarise with
-  `python tools\profile.py <folder of the run>\<serial> --map build\pcx.map`.
+  `python tools\profile.py <folder of the run>\<serial> --map build\pcx.map`
+  (it stops if the map is not from the exe that ran: both carry its link stamp).
   Time outside the exe (system DLLs, the graphics driver, waiting) is listed by
   module and by the function in the exe that called out.
 - `pcx.exe <program.exe>` runs a homebrew or test program (a bare PS-X EXE)
@@ -260,7 +263,8 @@ Games run without one. Profiles are not kept in git: write your own in
 - `--fast --frames N` runs without a window and exits after N frames;
   `--shot N` saves a screenshot every N frames; `--scale N` sets the internal
   resolution. Native crashes are logged with offsets that resolve against
-  `build\pcx.map`.
+  `build\pcx.map` (the log names the exe's stamp, which the matching map shows
+  as `Timestamp is`).
 - Direct3D switches: `PSX_D3D_DEBUG=1` (debug layer in any build),
   `PSX_FORCE_DEVICE_LOST=frame` (pretend the device was lost at that frame,
   to test recovery; `frame,nodevice` also pretends no new device can be

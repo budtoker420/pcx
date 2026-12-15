@@ -653,6 +653,12 @@ void host_audio_push(const int16_t *s, int frames) {
 /* Native crashes (e.g. stack overflow in generated code): log where, then
  * exit. Offsets are relative to the exe; resolve them with the .map file the
  * build writes next to it. */
+/* the exe's link stamp (PE TimeDateStamp: with /Brepro a hash of the image); the .map of the same link says it on its
+ * "Timestamp is" line, so a map from another build can be told apart */
+static uint32_t exe_stamp(void) {
+    uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    return ((IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew))->FileHeader.TimeDateStamp;
+}
 /* PSX_PROFILE=1: sampling profiler. A thread samples the main thread's
  * instruction pointer every millisecond; at exit the histogram goes to
  * profile.txt ("exe-offset count" per 16-byte bucket, "code count" or "code:name count" for generated code), resolved by
@@ -732,6 +738,7 @@ static void prof_write(void) {
     Sleep(5);
     FILE *f = fopen(host_data_path("profile.txt"), "w");
     if (!f) return;
+    fprintf(f, "exe %08x\n", exe_stamp());   /* tools/profile.py checks it against the map's */
     for (size_t i = 0; i < g_prof_n; i++)
         if (g_prof[i]) fprintf(f, "%llX %u\n", (unsigned long long)(i << 4), g_prof[i]);
     for (int c = 0; c < g_prof_ncode; c++)   /* generated code (host_prof_code): "code n", or "code:name n" */
@@ -770,8 +777,8 @@ static void prof_start(void) {
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
     uintptr_t at = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
-    log_msg("NATIVE CRASH: code %08lX at exe+%llX", ep->ExceptionRecord->ExceptionCode,
-            (unsigned long long)(at - base));
+    log_msg("NATIVE CRASH: code %08lX at exe+%llX (exe stamp %08x: the .map with \"Timestamp is %08x\")", ep->ExceptionRecord->ExceptionCode,
+            (unsigned long long)(at - base), exe_stamp(), exe_stamp());
     {   /* call chain (unwound frames), innermost first */
         ULONG_PTR lo, hi;
         GetCurrentThreadStackLimits(&lo, &hi);

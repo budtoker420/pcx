@@ -36,7 +36,12 @@ def main():
     if not mp:
         raise SystemExit('no .map file; pass --map build/ID/ID.map')
     syms = []
+    map_stamp = None
     for ln in open(mp, errors='replace'):
+        if map_stamp is None:
+            m = re.match(r'\s*Timestamp is ([0-9a-f]+)', ln)
+            if m:
+                map_stamp = m.group(1)
         m = re.match(r'\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s', ln)
         if m:
             syms.append((int(m.group(2), 16) - 0x140000000, m.group(1)))
@@ -52,6 +57,12 @@ def main():
         return syms[i][1] if i >= 0 else '?'
 
     for ln in open(os.path.join(a.dir, 'profile.txt')):
+        if ln.startswith('exe '):   # the exe's link stamp: the map must come from the same link
+            stamp = ln.split()[1]
+            if map_stamp and int(stamp, 16) != int(map_stamp, 16):
+                raise SystemExit(f'{mp} is from another build (map stamp {map_stamp}, the profiled exe {stamp}): '
+                                 'use the .map written with that exe')
+            continue
         if ln.startswith('mod:'):
             name, n = ln[4:].rsplit(None, 1)
             per_mod[name] += int(n)

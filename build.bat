@@ -7,7 +7,9 @@ rem   build.bat            build the exe (game profiles are compiled in)
 rem   build.bat debug      same, with debug symbols (obj\pcx.pdb) and the
 rem                        Direct3D debug layer turned on at start-up
 rem
-rem Set PSX_EXE=path to build a test exe elsewhere (e.g. while the game runs).
+rem Set PSX_EXE=path to build a test exe elsewhere. The exe and its .map are
+rem always written together; a pcx.exe that is still running is renamed to
+rem pcx.exe.old first (deleted by the next build once it has closed).
 rem Needs: Visual Studio Build Tools (Desktop development with C++).
 setlocal enableextensions
 cd /d "%~dp0"
@@ -68,6 +70,16 @@ where fxc >nul 2>nul && (
 
 cl /nologo /c /Brepro /O2 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c runtime\ps2\*.c obj\profiles.c || goto :err
 if not defined PSX_EXE set "PSX_EXE=build\pcx.exe"
+rem a running exe cannot be overwritten (link stops with LNK1104 and writes
+rem neither file) but it can be renamed. Without this a build while the game
+rem ran meant building elsewhere and copying the exe over, which left the old
+rem .map next to the new exe: profiles and crash offsets then named the wrong
+rem functions.
+if exist "%PSX_EXE%.old" del /q "%PSX_EXE%.old" 2>nul
+if exist "%PSX_EXE%" (
+  del /q "%PSX_EXE%" 2>nul
+  if exist "%PSX_EXE%" move /y "%PSX_EXE%" "%PSX_EXE%.old" >nul && echo note: %PSX_EXE% is running: it was renamed to %PSX_EXE%.old
+)
 rem the exe's file properties (version from runtimeersion.h)
 rc /nologo /Iruntime /fo obj\pcx.res runtime\pcx.rc || goto :err
 link /nologo /Brepro %DBG_LINK% /NOIMPLIB /NOEXP /OUT:"%PSX_EXE%" /MAP:"%PSX_EXE:.exe=.map%" /SUBSYSTEM:WINDOWS /STACK:67108864 "obj\*.obj" obj\pcx.res user32.lib gdi32.lib winmm.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib bcrypt.lib || goto :err
