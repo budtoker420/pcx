@@ -237,7 +237,7 @@ uint32_t iop_io_rd(uint32_t pa, int size) {
             }
             return 0;
         }
-        if ((a >= 0x1080 && a < 0x1100) || (a >= 0x1500 && a < 0x1580)) return dma_rd(a);
+        if ((a >= 0x1080 && a < 0x1100) || (a >= 0x1500 && a < 0x1580)) return dma_rd(a & ~3u) >> (8 * (a & 3));   /* any width reads its bytes of the word */
         warn_reg("read", pa, 0);
         return g_io[(a & 0xFFF) >> 2];
     }
@@ -272,7 +272,18 @@ void iop_io_wr(uint32_t pa, int size, uint32_t v) {
             }
             return;
         }
-        if ((a >= 0x1080 && a < 0x1100) || (a >= 0x1500 && a < 0x1580)) { dma_wr(a, v); return; }
+        if ((a >= 0x1080 && a < 0x1100) || (a >= 0x1500 && a < 0x1580)) {
+            /* psx-spx (I/O access widths): an 8- or 16-bit write to a channel's BCR changes only its own bytes (the sound
+             * library writes the block size and the block count as two halfwords); the other DMA registers take it as a
+             * 32-bit write of the value shifted to the address */
+            uint32_t w = a & ~3u, sh = 8 * (a & 3);
+            if (size < 4 && (w & 0xC) == 4 && ((w >= 0x1080 && w < 0x10F0) || (w >= 0x1500 && w < 0x1570))) {
+                uint32_t m = (size == 1 ? 0xFFu : 0xFFFFu) << sh;
+                v = (dma_rd(w) & ~m) | ((v << sh) & m);
+            } else v <<= sh;
+            dma_wr(w, v);
+            return;
+        }
         warn_reg("write", pa, v);
         g_io[(a & 0xFFF) >> 2] = v;
         return;
