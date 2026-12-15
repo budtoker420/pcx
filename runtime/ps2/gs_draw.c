@@ -107,7 +107,7 @@ typedef struct {
     const uint8_t *mem;             /* where the texels are read: local memory, or a copy of it (bands_dispatch) */
 } Tex;
 
-static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw);
+static __forceinline uint32_t expand_px(const Tex *t, int fam, uint32_t raw);
 
 /* The CLUT entries a texture's indices reach (256 from 0 for an 8-bit index, 16 from the CSA offset for a 4-bit one)
  * with the stored entries already turned into RGBA (expand_px below), so a CLUT texel is one lookup. They depend on
@@ -192,7 +192,7 @@ static inline int ifloor(double x) {
 }
 
 /* stored colour -> RGBA (R in the low byte) with the TEXA alpha rules */
-static inline uint32_t expand_px(const Tex *t, int fam, uint32_t raw) {
+static __forceinline uint32_t expand_px(const Tex *t, int fam, uint32_t raw) {
     switch (fam) {
     case GS_PSMCT24: case GS_PSMZ24:
         return (raw & 0xFFFFFF) | ((uint32_t)((t->aem && (raw & 0xFFFFFF) == 0) ? 0 : t->ta0) << 24);
@@ -344,14 +344,11 @@ static __forceinline int frag_tests(const Draw *d, int x, int y, uint32_t *z, in
         if (bit != d->datm) return 0;
     }
     *z &= d->zmask;
-    if (d->zte) {
-        uint32_t zold = surf_rd(&d->zs, d->zpsm, x, y) & d->zmask;
-        switch (d->ztst) {
-        case 0: return 0;
-        case 1: break;
-        case 2: if (*z < zold) return 0; break;
-        default: if (*z <= zold) return 0; break;
-        }
+    if (d->zte && d->ztst != 1) {           /* ALWAYS passes without looking at the old depth */
+        uint32_t zold;
+        if (d->ztst == 0) return 0;
+        zold = surf_rd(&d->zs, d->zpsm, x, y) & d->zmask;
+        if (d->ztst == 2 ? *z < zold : *z <= zold) return 0;
     }
     return 1;
 }
