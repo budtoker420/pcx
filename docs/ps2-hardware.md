@@ -750,12 +750,15 @@ of their time in them. All exact, each step the same arithmetic:
 | `frag` compiled per frame format class (CT32/Z32, CT24/Z24, CT16/CT16S) and depth class (none, Z32, Z24, Z16/Z16S) for sprites from a decoded box | the formats of a class take the same path in every step and have the same page shape; only the layout table differs, read from the surface |
 | The destination alpha and depth tests run before the texture also with an alpha test; each pixel's frame and depth offsets are worked out once for the read and the write | the tests only read, and a fragment they drop is dropped whatever the alpha test gives |
 | The blend's common selections ((Cs-Cd)*C+Cd, Cs*C+Cd, (0-Cs)*C+Cd) are written out, C once per pixel | the same sums |
+| With a CT32 frame buffer and no fog, the texture function, blend and write run on the four channels at once (16-bit SSE2 lanes); (Cs-Cd)*C+Cd compiled as such | modulate T*C is at most 65025 (exact unsigned), >>7 at most 508, the minimum with 255 is clamp255; the blend's (A-B)*C is mulhi:mullo and its >>7 fits 16 bits; the saturating pack is clamp255, &255 keeps the low byte |
+| The alpha test, AFAIL, PABE and ZMSK decisions come from a 256-entry table per set-up, indexed by the fragment's alpha | they depend only on that alpha and the set-up |
 
-Pairs run at the same time from a save state in the attract demo's steam stage (both start orders): 2 band threads,
-0.99 -> 2.49 VBlanks/s over 60 frames, GS thread busy 996 -> 372 ms per VBlank; 6 band threads, 2.2 -> 4.8 VBlanks/s.
-The NTSC test disc's gameplay (1500 frames from a save state, 2 band threads): 29.5 -> 32.2 VBlanks/s, the EE's wait for
-the GS 6.4 -> 2.7 ms per VBlank; boot (4200 frames) 44.6 -> 49.8 VBlanks/s. Shots and end states byte-identical at 2
-and 6 band threads.
+Pairs run at the same time from a save state in the attract demo's steam stage (both start orders), 60 frames: 2 band
+threads, 1.19 -> 4.50 VBlanks/s, GS thread busy 826 -> 201 ms per VBlank; 6 band threads, 2.66 -> 7.47 VBlanks/s
+(351 -> 111 ms). Of that the vector lanes gave about 40% and the alpha table about 9% over the per-column work. The
+NTSC test disc's gameplay (1500 frames from a save state): 29.5 -> 32.8 VBlanks/s with 2 band threads, the EE's wait
+for the GS 7.0 -> 2.8 ms per VBlank, 32.8 -> 33.8 with 6; boot (4200 frames) 57.9 -> 65.9 and 52.3 -> 53.5; main
+thread CPU the same. Shots and end states (GS memory included) byte-identical at 2 and 6 band threads.
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 

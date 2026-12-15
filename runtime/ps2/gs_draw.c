@@ -296,24 +296,30 @@ typedef struct {
     __m128i wv0, wv1;               /* the current row: 16 - wv and wv in every lane */
     int lvl, bil;
     const uint32_t *tc;             /* the decoded box, or NULL */
+    __m128i col;                    /* the sprite's colour: R, G, B, A in the low four 16-bit lanes (for frag's spm 3) */
 } SprTex;
 
 /* The texel a sprite fragment reads, as sample_level gives it, as RGBA: mode 1 from local memory, mode 2 from the
  * decoded box. The weights are 0-15 (draw_sprite checks), so the bilinear sum is bilerp's, with the column's and the
  * row's factors multiplied in one after the other: a*(16-wu) is at most 4080 and a*(16-wu)*(16-wv) at most 65280, so
  * every product and partial sum is exact in unsigned 16-bit lanes, and the sum is the same. */
-static __forceinline uint32_t spr_sample(const Tex *t, const SprTex *sp, int mode, int k) {
+static __forceinline __m128i spr_sample_v(const Tex *t, const SprTex *sp, int mode, int k) {
 #define SPR_TX(U, V) (mode == 2 ? sp->tc[(V) + (U)] : texel_at(t, sp->lvl, (U), (V)))
-    if (!sp->bil) return SPR_TX(sp->u0[k], sp->v0);
+    __m128i z = _mm_setzero_si128();
+    if (!sp->bil) return _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v0)), z);
     {
-        __m128i z = _mm_setzero_si128(), w = sp->wq[k], s;
+        __m128i w = sp->wq[k], s;
         __m128i ab = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v0)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v0))), z);
         __m128i cd = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)SPR_TX(sp->u0[k], sp->v1)), _mm_cvtsi32_si128((int)SPR_TX(sp->u1[k], sp->v1))), z);
         s = _mm_add_epi16(_mm_mullo_epi16(_mm_mullo_epi16(ab, w), sp->wv0), _mm_mullo_epi16(_mm_mullo_epi16(cd, w), sp->wv1));
-        s = _mm_srli_epi16(_mm_add_epi16(s, _mm_srli_si128(s, 8)), 8);
-        return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(s, s));
+        return _mm_srli_epi16(_mm_add_epi16(s, _mm_srli_si128(s, 8)), 8);
     }
 #undef SPR_TX
+}
+/* the same texel packed (spr_sample_v gives it in the low four 16-bit lanes, each 0-255) */
+static __forceinline uint32_t spr_sample(const Tex *t, const SprTex *sp, int mode, int k) {
+    __m128i s = spr_sample_v(t, sp, mode, k);
+    return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(s, s));
 }
 
 /* ---- per-primitive state ---- */
@@ -325,10 +331,21 @@ typedef struct {
     int fogr, fogg, fogb;
     int zacc, wold;                 /* the depth buffer is read or written; frag reads the old frame pixel */
     int bsel;                       /* the blend's A, B and D selections as A * 9 + B * 3 + D (3, "0", counted as 2) */
+    int vec, fbaor;                 /* frag's colour steps can run in vector lanes (spm 3 and 4); 0x80 with FBA */
+    uint8_t acode[256];             /* with vec: what a fragment of each alpha writes (AC_ bits, acode_build) */
     int dm[16];
     Surf fs, zs;                    /* the frame buffer and the depth buffer */
     Tex tx;
 } Draw;
+
+/* acode: the alpha test fails and drops the fragment, or writes no frame pixel, or only its RGB, or no depth (also
+ * with ZMSK); the fragment is blended (ABE, and PABE lets it) */
+#define AC_DROP 1
+#define AC_NOFB 2
+#define AC_RGB 4
+#define AC_NOZ 8
+#define AC_BLEND 16
+static void acode_build(Draw *d);
 
 static void draw_setup(Draw *d) {
     uint64_t at = (S.prmodecont & 1) ? S.prim : S.prmode;
@@ -361,6 +378,9 @@ static void draw_setup(Draw *d) {
     d->zacc = (d->zte && d->ztst >= 2) || !d->zmsk;
     d->wold = d->date || d->abe || d->fbmsk || (d->ate && d->afail == 3);
     if (d->tme) tex_setup(&d->tx, c);
+    d->fbaor = d->fba ? 0x80 : 0;
+    d->vec = d->tme && !d->fge && (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32);
+    if (d->vec) acode_build(d);
 }
 
 /* ---- the pixel pipeline ---- */
@@ -434,9 +454,43 @@ static __forceinline int frag_tests(const Draw *d, int fpsm, int zpsm, int ZK, u
     return 1;
 }
 
+/* the alpha test's comparison (TEST.ATST) */
+static __forceinline int ate_pass(const Draw *d, int av) {
+    switch (d->atst) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return av < d->aref;
+    case 3: return av <= d->aref;
+    case 4: return av == d->aref;
+    case 5: return av >= d->aref;
+    case 6: return av > d->aref;
+    default: return av != d->aref;
+    }
+}
+
+/* frag's alpha decisions for each fragment alpha, as frag takes them (ate_pass, AFAIL, PABE, ZMSK) */
+static void acode_build(Draw *d) {
+    int av;
+    for (av = 0; av < 256; av++) {
+        int c = 0;
+        if (d->ate && !ate_pass(d, av)) {
+            switch (d->afail) {
+            case 0: c = AC_DROP; break;
+            case 1: c = AC_NOZ; break;
+            case 2: c = AC_NOFB; break;
+            default: c = AC_NOZ | AC_RGB; break;
+            }
+        }
+        if (d->abe && !(d->pabe && !(av & 0x80))) c |= AC_BLEND;
+        if (d->zmsk) c |= AC_NOZ;
+        d->acode[av] = (uint8_t)c;
+    }
+}
+
 /* spm: 0 the texture is sampled from s, t, q, u, v; 1 or 2 from a sprite's per-column and per-row lookups (sp, column
- * k), mode 1 reading local memory and mode 2 the decoded box (spr_sample). FK, ZK: the format classes (fk_of, zk_of) or
- * 0. nosc: x and y are known to be inside the scissor. All constants at the call. */
+ * k), mode 1 reading local memory and mode 2 the decoded box (spr_sample); 3 as 2, with the colour steps in vector
+ * lanes (d->vec: a CT32 frame buffer, FK 1, and no fog); 4 as 3 for the blend (Cs - Cd) * C + Cd. FK, ZK: the format classes (fk_of, zk_of) or 0. nosc: x and y
+ * are known to be inside the scissor. All constants at the call. */
 static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, int g, int b, int a, int f,
                  double s, double t, double q, double u, double v, const SprTex *sp, int spm, int k, int FK, int ZK, int nosc) {
     int cv[3], av, c, pass_fb = 1, pass_z = 1, rgbonly = 0;
@@ -455,6 +509,59 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
      * alpha test, blending, the frame mask or an RGB-only write (a failed alpha test with AFAIL 3) can use it;
      * otherwise dest[] is unused. */
     if (!frag_tests(d, fpsm, zpsm, ZK, fo, zo, &z, d->wold, &oldraw, dest)) return;
+    if (spm >= 3) {
+        /* A CT32 frame buffer and no fog (d->vec, draw_sprite checks): the colour steps below on the four channels at
+         * once, in 16-bit lanes, with the alpha worked out on its own as below. Each lane gives the scalar value:
+         *  - modulate: T * C is at most 255 * 255 = 65025, exact unsigned; >> 7 is at most 508, and the minimum with
+         *    255 is clamp255 of a value that cannot be negative; highlight adds A (at most 763) first;
+         *  - blend: A - B is -255 to 255 and C 0 to 255, so the 32-bit product is mulhi:mullo and its >> 7 (arithmetic,
+         *    as the scalar int) fits in 16 bits: (lo >> 7 logical) | (hi << 9) is exactly that value; adding D keeps
+         *    it in -508..763; the saturating pack is clamp255 and & 255 keeps the same low 8 bits;
+         *  - the old pixel's channels are its bytes (fb_decode of CT32), dest[3] its top byte;
+         *  - the alpha test with its AFAIL, PABE and ZMSK give what is written from the fragment's alpha alone: that is
+         *    d->acode[av] (draw_setup), the same decisions taken once per alpha value. */
+        const Tex *tx = &d->tx;
+        __m128i z0 = _mm_setzero_si128(), m255 = _mm_set1_epi16(255), T = spr_sample_v(tx, sp, 2, k), cs;
+        int t3 = _mm_extract_epi16(T, 3), acd;
+        switch (tx->tfx) {
+        case 0:
+            cs = _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(T, sp->col), 7), m255);
+            if (tx->tcc) { av = (t3 * a) >> 7; if (av > 255) av = 255; } else av = a;   /* (clamp255: it is not negative) */
+            break;
+        case 1:
+            cs = T;
+            av = tx->tcc ? t3 : a;
+            break;
+        default:
+            cs = _mm_min_epi16(_mm_add_epi16(_mm_srli_epi16(_mm_mullo_epi16(T, sp->col), 7), _mm_set1_epi16((short)a)), m255);
+            if (tx->tfx == 2) av = tx->tcc ? clamp255(t3 + a) : a;
+            else av = tx->tcc ? t3 : a;
+            break;
+        }
+        acd = d->acode[av];
+        if (acd & AC_DROP) return;
+        if (!(acd & AC_NOFB)) {
+            uint32_t m, mask = d->fbmsk | ((acd & AC_RGB) ? 0xFF000000u : 0u);
+            if (acd & AC_BLEND) {
+                __m128i cd = _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)oldraw), z0), A, B, D, df, cc, rs;
+                int C = d->ac == 0 ? av : (d->ac == 1 ? (int)(oldraw >> 24) : d->afix);
+                if (spm == 4) { A = cs; B = cd; D = cd; }   /* d->bsel 0 * 9 + 1 * 3 + 1: (Cs - Cd) * C + Cd */
+                else {
+                    A = d->aa == 0 ? cs : (d->aa == 1 ? cd : z0);
+                    B = d->ab == 0 ? cs : (d->ab == 1 ? cd : z0);
+                    D = d->ad == 0 ? cs : (d->ad == 1 ? cd : z0);
+                }
+                df = _mm_sub_epi16(A, B); cc = _mm_set1_epi16((short)C);
+                rs = _mm_add_epi16(_mm_or_si128(_mm_srli_epi16(_mm_mullo_epi16(df, cc), 7), _mm_slli_epi16(_mm_mulhi_epi16(df, cc), 9)), D);
+                cs = d->clamp ? rs : _mm_and_si128(rs, m255);
+            }
+            m = ((uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(cs, cs)) & 0xFFFFFFu) | ((uint32_t)(av | d->fbaor) << 24);
+            m = (m & ~mask) | (oldraw & mask);
+            surf_wr_at(&d->fs, fpsm, fo, m);
+        }
+        if (ZK != 1 && !(acd & AC_NOZ)) surf_wr_at(&d->zs, zpsm, zo, z);
+        return;
+    }
     cv[0] = r; cv[1] = g; cv[2] = b; av = a;
     if (d->tme) {
         int ct[4];
@@ -511,18 +618,7 @@ textured:
         cv[2] = (f * cv[2] + (256 - f) * d->fogb) >> 8;
     }
     if (d->ate) {
-        int ok;
-        switch (d->atst) {
-        case 0: ok = 0; break;
-        case 1: ok = 1; break;
-        case 2: ok = av < d->aref; break;
-        case 3: ok = av <= d->aref; break;
-        case 4: ok = av == d->aref; break;
-        case 5: ok = av >= d->aref; break;
-        case 6: ok = av > d->aref; break;
-        default: ok = av != d->aref; break;
-        }
-        if (!ok) {
+        if (!ate_pass(d, av)) {
             switch (d->afail) {
             case 0: return;
             case 1: pass_z = 0; break;
@@ -837,6 +933,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                     }
                 }
                 sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
+                sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
                 fk = fk_of(d->fpsm); zk = zk_of(d);
                 for (py = y0; py <= y1; py++) {
                     int j = py - y0;
@@ -847,10 +944,18 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                         for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, 1, px - x0, 0, 0, 1);
                         continue;
                     }
-                    /* from the decoded box: frag compiled for the frame and depth formats */
-#define SPR_ROW(FK, ZK) for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, 2, px - x0, FK, ZK, 1); break
-#define SPR_ZK(FK) switch (zk) { case 1: SPR_ROW(FK, 1); case 2: SPR_ROW(FK, 2); case 3: SPR_ROW(FK, 3); case 4: SPR_ROW(FK, 4); default: SPR_ROW(FK, 0); } break
-                    switch (fk) { case 1: SPR_ZK(1); case 2: SPR_ZK(2); case 3: SPR_ZK(3); default: SPR_ZK(0); }
+                    /* from the decoded box: frag compiled for the frame and depth formats (and with the colour steps in
+                     * vector lanes for a CT32 frame buffer without fog) */
+#define SPR_ROW(SPM, FK, ZK) for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, SPM, px - x0, FK, ZK, 1); break
+#define SPR_ZK(SPM, FK) switch (zk) { case 1: SPR_ROW(SPM, FK, 1); case 2: SPR_ROW(SPM, FK, 2); case 3: SPR_ROW(SPM, FK, 3); case 4: SPR_ROW(SPM, FK, 4); default: SPR_ROW(SPM, FK, 0); } break
+                    switch (fk) {
+                    case 1:
+                        if (d->vec) { if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_ZK(4, 1); } SPR_ZK(3, 1); }
+                        SPR_ZK(2, 1);
+                    case 2: SPR_ZK(2, 2);
+                    case 3: SPR_ZK(2, 3);
+                    default: SPR_ZK(2, 0);
+                    }
 #undef SPR_ZK
 #undef SPR_ROW
                 }
