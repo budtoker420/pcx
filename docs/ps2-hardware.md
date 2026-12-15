@@ -670,7 +670,11 @@ path). Every band thread reads every primitive in order and draws only the rows 
 belongs to thread `s mod N`), so each pixel is drawn by one thread in the original order. Nothing about the console
 changes; the output is byte for byte the same for any thread count.
 
-That holds as long as no thread touches memory another thread writes at the same time. Tracked per 8 KB page:
+That holds as long as no thread touches memory another thread writes at the same time. Tracked per 8 KB page. A wait
+between primitives ("waits for" below) is carried by the later command and made by the band threads: none draws it, or
+anything after it, before every thread has finished the earlier writes or reads. The GS thread goes on setting up the
+next primitives meanwhile. Only the GS thread's own memory work (CLUT loads, IMAGE, copies, re-used CLUT copies and
+set-up blocks, a full ring) makes it wait itself.
 
 | Case | Handling |
 | --- | --- |
@@ -680,15 +684,22 @@ That holds as long as no thread touches memory another thread writes at the same
 | Write to a page a running primitive reads as a texture | waits for those reads |
 | Primitive reads its own target, writes two layouts over one page, or its layout is not one-to-one (wider than FBW, wraps round the 4 MB) | drawn whole by one band thread (every row, in order, as one thread drawing everything) once the commands drawn by every thread that touch its pages are done; while any such primitive runs the next ones go to the same thread, so they do not wait for each other; a later command touching their pages waits for them |
 | Sprite whose texture is its own frame buffer (same layout, one mip level, no depth write) and every texel it reads inside itself lies below its pixel's row, or on it and not to the left | after a full wait its texture pages are copied; the band threads draw it reading the copy (in drawing order each read sees the old value anyway) |
-| Block mode: from a set-up block's fifth primitive, when its whole scissor rectangle (frame and depth pages) and whole texture (every level and wrap range) pass the checks above as one primitive | checked and waited for once; its later primitives skip the per-page work, the pages count as written by the block's last command |
+| Block mode: from a set-up block's fifth primitive, when its whole scissor rectangle (frame and depth pages) and whole texture (every level and wrap range) pass the checks above as one primitive | checked and waited for once (by its first command in block mode); its later primitives skip the per-page work, the pages count as written by the block's last command |
 | CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; expanded CLUTs live in 64 copies so running primitives keep theirs |
 | Host-to-local IMAGE | TRXDIR waits for drawing on the destination pages; a later IMAGE word waits for a primitive queued in between that touches them |
 | Local-to-local copy | waits for all drawing |
 | PCRTC read-out, local-to-host, `gs_sync` | wait for all drawing |
 | Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
 
-`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time, the GS thread's time waiting for
-them, primitives, waits, primitives drawn by one thread alone and sprites drawn from a copy.
+`PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time and how much of it they spent
+waiting for each other, the GS thread's time waiting for them, primitives, the GS thread's waits, commands carrying a
+wait, primitives drawn by one thread alone and sprites drawn from a copy.
+
+The waits between primitives moved from the GS thread to the band threads: in gameplay about 20 a VBlank had the GS
+thread drain up to 2000 queued commands (a sprite reading the target the previous primitive drew, a depth page last
+written with another width), 15 ms per VBlank at 2 band threads with nothing else running. Pairs run at the same time
+(same load), 1000 gameplay frames from a save state, 2 band threads: GS thread busy 49-51 -> 41-44 ms per VBlank, the EE
+waiting for it 23-24 -> 21 ms, wall 2-4% less; the band threads wait for each other about 5 ms per VBlank each.
 
 Measured on the test disc's 3600-frame boot (`--fast`, one machine, other work running, so +-10%): GS thread busy
 56 -> 25 ms per VBlank, the EE waiting for it 26 -> 2 ms, 17.6 -> 22 pictures/s, 155 -> 130 s wall. 2, 4 and 8

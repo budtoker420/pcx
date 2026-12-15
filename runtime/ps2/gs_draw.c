@@ -668,6 +668,10 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *  - A texel can be read by any thread, so a texture page must not have writes still running (the command waits for
  *    them), and a later write to a page that a running command reads as a texture waits for it. The pages are those
  *    of the texels the primitive's texture coordinates can reach (tex_range), on every mip level it can use.
+ *  - Such a wait between commands is made by the band threads, not the dispatching thread: a command carries the
+ *    command every thread must have finished before a thread draws it (Cmd.after), and a thread draws nothing until it
+ *    has met the largest such mark of every command so far, drawn by it or not (so a later command needs no mark of its
+ *    own for what an earlier one waited for). The dispatching thread goes on setting up the next primitives meanwhile.
  *  - A primitive that reads its own frame or depth buffer as a texture, writes two layouts over one page, or whose
  *    layout is not one-to-one over the pixels it can write (a buffer wider than FBW, wrapping round the 4 MB) is drawn
  *    whole by one band thread (every row, in order), once the commands drawn by every thread that touch its pages
@@ -675,7 +679,8 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    its own frame buffer and which only reads texels it has not drawn yet (sprite_reads_ahead): once every earlier
  *    command is done its texture pages are copied and the band threads draw it reading the copy.
  *  - A block that has drawn a few primitives can switch to block mode: its whole scissor rectangle and its whole
- *    texture are checked and waited for once, and its later primitives skip the per-page work (block_enter).
+ *    texture are checked once (its first command in block mode carries the wait), and its later primitives skip the
+ *    per-page work (block_enter).
  *  - The dispatching thread's own memory work waits for the commands it overlaps: CLUT loads (the pages they read),
  *    host-to-local transfers (the pages they write, also between two IMAGE words when a command touching them was
  *    queued in between), local-to-local copies (everything). Reads from outside (PCRTC, local-to-host, gs_sync) wait
@@ -693,8 +698,11 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
  * pages its texture can read (listed once per block, see state_new) */
 typedef struct { Draw d; int zr, nT, clx; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;
-typedef struct { int type, y0, y1, solo; uint32_t st; Vtx v[3]; } Cmd;   /* solo: -1, or the one thread that draws it all */
-typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy; } BandT;
+/* solo: -1, or the one thread that draws it all; after: every thread must have finished this many commands before a
+ * thread draws it (or any later command) */
+typedef struct { int type, y0, y1, solo; uint32_t st; uint64_t after; Vtx v[3]; } Cmd;
+/* want, dep: the count this thread waits for the others to reach (band_dep_wait) and the event it sleeps on meanwhile */
+typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy, depq; volatile uint64_t want; HANDLE dep; } BandT;
 static Cmd *g_dl;
 static StateBlk *g_sb;
 static uint64_t g_sb_use[SB_N];             /* the last command that uses each block */
@@ -705,6 +713,7 @@ static int g_ctrx;                          /* the current block's texture overl
 static struct { __declspec(align(64)) volatile uint64_t v; } g_dl_head_l;   /* a cache line of its own: the band threads poll it */
 #define g_dl_head g_dl_head_l.v             /* commands handed to the band threads */
 static uint64_t g_dl_pend;                  /* commands written (the dispatching thread's own count, >= g_dl_head) */
+static uint64_t g_after;                    /* the next command's Cmd.after (the waits worked out for it so far) */
 static BandT g_bt[MAXB];
 static Band g_band[MAXB], g_band_solo[MAXB], g_band_all = { 1, 0 };   /* g_band_solo: a thread drawing every row */
 static int g_bands_ready;
@@ -721,7 +730,7 @@ static uint32_t g_trx_stamp;
 static int g_trx_on;                        /* a host-to-local transfer is open; its pages are marked in g_mkX */
 static int g_trx_all;                       /* an open transfer whose pages are not marked (after a state load): wait for all */
 static uint64_t g_trx_wait;                 /* its next IMAGE word waits for this command */
-static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains, g_st_snap;   /* statistics (PCX_GS_STATS) */
+static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains, g_st_snap, g_st_deps;   /* statistics (PCX_GS_STATS) */
 
 static uint64_t bands_min_done(void) {
     uint64_t m = ~0ull;
@@ -735,20 +744,50 @@ static uint64_t bands_min_done(void) {
  * Sleep(0), which kept a core busy that the band threads need on a loaded machine. Each band thread publishes its count
  * with a full barrier (a LOCK-prefixed exchange) before it looks at the flags, and a waiter raises its flag with one
  * before it looks at the counts, so one of the two always sees the other: no wake-up is lost or late. */
-static struct { __declspec(align(64)) volatile LONG sw_on, dw_on; volatile uint64_t sw_want, dw_want; } g_wk;   /* read by every band thread after every command: a line of its own */
+static struct { __declspec(align(64)) volatile LONG sw_on, dw_on, bw_on; volatile uint64_t sw_want, dw_want; } g_wk;   /* read by every band thread after every command: a line of its own */
 #define g_sw_on g_wk.sw_on
 #define g_sw_want g_wk.sw_want
 #define g_dw_on g_wk.dw_on
 #define g_dw_want g_wk.dw_want
+#define g_bw_on g_wk.bw_on                  /* a bit per band thread waiting for the others (band_dep_wait) */
 static HANDLE g_sw_ev, g_dw_ev;
 static volatile LONGLONG g_dw_q;            /* QPC ticks the dispatching thread spent in bands_wait (stats only) */
 
 static void bw_check(void) {                /* a band thread, after it moved on: wake a waiting thread if this is it */
     uint64_t m;
-    if (!(g_sw_on | g_dw_on)) return;
+    LONG on;
+    if (!(g_sw_on | g_dw_on | g_bw_on)) return;
     m = bands_min_done();
     if (g_sw_on && m >= g_sw_want && InterlockedExchange(&g_sw_on, 0)) SetEvent(g_sw_ev);
     if (g_dw_on && m >= g_dw_want && InterlockedExchange(&g_dw_on, 0)) SetEvent(g_dw_ev);
+    for (on = g_bw_on; on; on &= on - 1) {
+        unsigned long w;
+        _BitScanForward(&w, (unsigned long)on);
+        if (m >= g_bt[w].want && (InterlockedAnd(&g_bw_on, ~(1L << w)) & (1L << w))) SetEvent(g_bt[w].dep);
+    }
+}
+
+/* A band thread is about to draw a command that needs every thread to have finished `want` commands (want is less
+ * than the command's own number, so the thread furthest behind always has work it may draw: no thread waits for
+ * ever). Spins a little, then sleeps until the thread that gets there wakes it, as bands_wait does. Returns the least
+ * count it saw. */
+static uint64_t band_dep_wait(int w, uint64_t want) {
+    BandT *me = &g_bt[w];
+    unsigned spins = 0;
+    uint64_t m;
+    LARGE_INTEGER w0, w1;
+    if ((m = bands_min_done()) >= want) return m;
+    QueryPerformanceCounter(&w0);
+    while ((m = bands_min_done()) < want) {
+        if (++spins < 4000) { _mm_pause(); continue; }
+        me->want = want;
+        InterlockedOr(&g_bw_on, 1L << w);   /* a full barrier: a band thread sees the flag or we see its count */
+        if ((m = bands_min_done()) < want) WaitForSingleObject(me->dep, 2);
+        InterlockedAnd(&g_bw_on, ~(1L << w));
+    }
+    QueryPerformanceCounter(&w1);
+    me->depq += w1.QuadPart - w0.QuadPart;
+    return m;
 }
 
 static void bands_publish(void) {
@@ -787,7 +826,7 @@ static DWORD WINAPI band_main(LPVOID arg) {
     int w = (int)(intptr_t)arg;
     BandT *me = &g_bt[w];
     Band *bd = &g_band[w];
-    uint64_t i = 0;
+    uint64_t i = 0, need = 0, seen = 0;    /* the largest Cmd.after so far; the least count seen to be past it */
     for (;;) {
         uint64_t h = g_dl_head;
         LARGE_INTEGER b0, b1;
@@ -805,10 +844,13 @@ static DWORD WINAPI band_main(LPVOID arg) {
         QueryPerformanceCounter(&b0);
         while (i != h) {
             const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
-            if (c->solo < 0) { if (band_hits(w, c->y0, c->y1)) run_prim(bd, &g_sb[c->st].d, c->type, c->v); }
-            else if (c->solo == w) run_prim(&g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
+            if (c->after > need) need = c->after;
+            if (c->solo < 0 ? band_hits(w, c->y0, c->y1) : c->solo == w) {
+                if (need > seen) seen = band_dep_wait(w, need);
+                run_prim(c->solo < 0 ? bd : &g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
+            }
             InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)++i);   /* a full barrier: our count is out before we look at the flags */
-            if (g_sw_on | g_dw_on) bw_check();
+            if (g_sw_on | g_dw_on | g_bw_on) bw_check();
         }
         QueryPerformanceCounter(&b1);
         me->busy += b1.QuadPart - b0.QuadPart;
@@ -838,7 +880,8 @@ static void bands_start(void) {
         g_band[w].all = 0; g_band[w].w = w;
         g_band_solo[w].all = 1; g_band_solo[w].w = w;
         g_bt[w].wake = CreateEventA(NULL, FALSE, FALSE, NULL);
-        if (!g_bt[w].wake) return;
+        g_bt[w].dep = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (!g_bt[w].wake || !g_bt[w].dep) return;
     }
     for (w = 0; w < n; w++)
         if (!CreateThread(NULL, 0, band_main, (LPVOID)(intptr_t)w, 0, NULL)) return;   /* the ones started never get work */
@@ -1083,7 +1126,7 @@ static int block_enter(StateBlk *b) {
         if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
     }
-    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+    if (wait > g_min_done && wait > g_after) { g_after = wait; g_st_deps++; }   /* carried by the block's next command */
     for (i = 0; i < g_nBF; i++) { int p = g_lsBF[i]; g_wloc[p] = d->fs.loc; g_wkey[p] = b->kF; }
     for (i = 0; i < g_nBZ; i++) { int p = g_lsBZ[i]; g_wloc[p] = d->zs.loc; g_wkey[p] = b->kZ; }
     g_bhit = g_ctrx;
@@ -1135,6 +1178,7 @@ static int snap_begin(int nT) {
 static void push_cmd(int type, int y0, int y1, uint64_t seq, int solo) {
     Cmd *c = &g_dl[g_dl_pend & (DL_SIZE - 1)];
     c->type = type; c->y0 = y0; c->y1 = y1; c->solo = solo; c->st = g_sb_cur;
+    c->after = g_after; g_after = 0;
     memcpy(c->v, S.q, sizeof c->v);
     g_dl_pend = seq;
     g_st_cmds++;
@@ -1189,7 +1233,7 @@ static void bands_dispatch(int type) {
         for (i = 0; i < nF; i++) { int p = g_lsF[i]; uint64_t r = last_read(p), x = last_write(p); if (r > wait) wait = r; if (x > wait) wait = x; }
         for (i = 0; i < nZ; i++) { int p = g_lsZ[i]; uint64_t r = last_read(p), x = last_write(p); if (r > wait) wait = r; if (x > wait) wait = x; }
         for (i = 0; i < nT; i++) { uint64_t x = last_write(g_lsT[i]); if (x > wait) wait = x; }
-        if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+        if (wait > g_min_done && wait > g_after) { g_after = wait; g_st_deps++; }
         for (i = 0; i < nF; i++) g_lastS[g_lsF[i]] = seq;
         for (i = 0; i < nZ; i++) g_lastS[g_lsZ[i]] = seq;
         for (i = 0; i < nT; i++) g_lastS[g_lsT[i]] = seq;
@@ -1237,7 +1281,7 @@ static void bands_dispatch(int type) {
         if (g_lastS[p] > wait) wait = g_lastS[p];
         if ((g_wloc[p] != d->zs.loc || g_wkey[p] != b->kZ) && g_lastW[p] > wait) wait = g_lastW[p];
     }
-    if (wait > g_min_done) { bands_wait(wait); g_st_waits++; }
+    if (wait > g_min_done && wait > g_after) { g_after = wait; g_st_deps++; }
     for (i = 0; i < nF; i++) { int p = g_lsF[i]; g_lastW[p] = seq; g_wloc[p] = d->fs.loc; g_wkey[p] = b->kF; }
     for (i = 0; i < nZ; i++) { int p = g_lsZ[i]; g_lastW[p] = seq; g_wloc[p] = d->zs.loc; g_wkey[p] = b->kZ; }
     if (nT) g_cseq = seq;
@@ -1346,19 +1390,21 @@ long long gs_bands_sync(void) {
     return w1.QuadPart - w0.QuadPart;
 }
 
-/* statistics since the last call: band threads' busy time (summed), the dispatching thread's time waiting for them,
- * commands, waits, primitives drawn by one thread alone, sprites drawn from a copy */
-void gs_bands_stats(int *threads, double *busy_ms, double *wait_ms, long long *cmds, long long *waits, long long *serial, long long *snap) {
+/* statistics since the last call: band threads' busy time (summed) and their time waiting for each other (in the busy
+ * time), the dispatching thread's time waiting for them, commands, the dispatching thread's waits, commands that carry
+ * a wait for the band threads, primitives drawn by one thread alone, sprites drawn from a copy */
+void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_ms, long long *cmds, long long *waits, long long *deps, long long *serial, long long *snap) {
     LARGE_INTEGER f;
-    LONGLONG b = 0;
+    LONGLONG b = 0, dq = 0;
     int w;
     QueryPerformanceFrequency(&f);
-    for (w = 0; w < g_nb; w++) { b += g_bt[w].busy; g_bt[w].busy = 0; }
+    for (w = 0; w < g_nb; w++) { b += g_bt[w].busy; g_bt[w].busy = 0; dq += g_bt[w].depq; g_bt[w].depq = 0; }
     *threads = g_nb ? g_nb : 1;
     *busy_ms = (double)b * 1000.0 / (double)f.QuadPart;
+    *dep_ms = (double)dq * 1000.0 / (double)f.QuadPart;
     *wait_ms = (double)g_dw_q * 1000.0 / (double)f.QuadPart; g_dw_q = 0;
-    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *serial = g_st_serial; *snap = g_st_snap;
-    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = 0;
+    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *deps = g_st_deps; *serial = g_st_serial; *snap = g_st_snap;
+    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = g_st_deps = 0;
 }
 
 static inline float bits_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
