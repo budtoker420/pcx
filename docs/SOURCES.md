@@ -199,6 +199,15 @@ psx-spx.
   against recorded hardware output. No emulator source (GPL or otherwise)
   was read or copied.
 - **ps2sdk / gsKit headers** (ps2dev): register numbers and PSM values only.
+- **themaister, "PlayStation 2 GS emulation - the final frontier of Vulkan
+  compute emulation"** (2024,
+  <https://themaister.net/blog/2024/07/03/playstation-2-gs-emulation-the-final-frontier-of-vulkan-compute-emulation/>):
+  pixel centres on integer coordinates, top-left triangle rule, texel centres
+  at +0.5, points snap to the nearest pixel. Facts only, no code.
+- **jbit.net, "Pixel-Perfect Sprites on the PS2"**
+  (<https://jbit.net/Pixel_Perfect_Sprites_on_the_PS2/>): pixel centre at .0,
+  texel centre at .5, sprites leave out the right column and bottom row
+  (measured coverage of 31x31 and 32x32 sprites).
 
 ### PS2 disc image, CDVD drive and boot (`ps2_disc.c`, `cdvd.c`, `ps2_core.c`, `ee_kernel.c`)
 

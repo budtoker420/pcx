@@ -43,7 +43,10 @@ reaches gameplay with the player character walking the level, below real speed.
   key press is held until the game has drawn 2 new pictures, so it is not lost
   between two pad reads.
 - **Not checked in detail yet.** The picture has not been compared with a real
-  console. Black specks in text (a depth rounding error) are fixed; reports of
+  console. The GS samples each pixel at its integer centre, as the console
+  does: this removed a teal line along the bottom of the picture and dark
+  seams every 64 pixels in a PAL disc's menus, and sharpened text drawn 1:1.
+  Black specks in text (a depth rounding error) are fixed; reports of
   dark dots on distant scenery and black streaks in fast camera moves are not
   reproduced yet.
 - **Untested by a game.** No game has played a video yet.

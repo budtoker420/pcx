@@ -479,10 +479,14 @@ static void emit(const Band *bd, const Draw *d, int x, int y, const Attr *A, con
     (A).q = (P0)->q + ((P1)->q - (P0)->q) * (T0); (A).u = ((P0)->u + ((P1)->u - (P0)->u) * (T0)) / 16.0; \
     (A).v = ((P0)->v + ((P1)->v - (P0)->v) * (T0)) / 16.0; } while (0)
 
+/* Pixel centres are at integer coordinates (pixel p covers p - 0.5 up to p + 0.5): themaister's 2024 GS write-up
+ * ("pixel center is on integer coordinate, just like D3D9") and jbit.net's sprite measurements. */
 static void draw_point(const Band *bd, const Draw *d, const Vtx *v) {
     Attr A;
     ATTR_LERP(A, v, v, 0.0);
-    emit(bd, d, v->x >> 4, v->y >> 4, &A, v, 0);
+    /* the nearest pixel (themaister 2024: points snap to the nearest pixel); a coordinate halfway goes to the
+     * right/lower pixel, as the top-left rule splits it (assumed, the write-up calls the rounding unclear) */
+    emit(bd, d, (v->x + 8) >> 4, (v->y + 8) >> 4, &A, v, 0);
 }
 
 static void draw_line(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
@@ -490,18 +494,18 @@ static void draw_line(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b)
     double dx = x1 - x0, dy = y1 - y0;
     int major_x = fabs(dx) >= fabs(dy), first, last, p;
     double lo = major_x ? fmin(x0, x1) : fmin(y0, y1), hi = major_x ? fmax(x0, x1) : fmax(y0, y1);
-    first = (int)ceil(lo - 0.5); last = (int)ceil(hi - 0.5) - 1;
-    if (last < first) { first = (int)floor((lo + hi) * 0.5); last = first; }
+    first = (int)ceil(lo); last = (int)ceil(hi) - 1;   /* the pixels whose (integer) centre is in [lo, hi) */
+    if (last < first) { first = (int)floor((lo + hi) * 0.5 + 0.5); last = first; }
     for (p = first; p <= last; p++) {
-        double c = p + 0.5, t = 0.0;
+        double c = p, t = 0.0;
         Attr A;
         if (major_x && dx != 0.0) t = (c - x0) / dx;
         else if (!major_x && dy != 0.0) t = (c - y0) / dy;
         if (t < 0.0) t = 0.0;
         if (t > 1.0) t = 1.0;
         ATTR_LERP(A, a, b, t);
-        if (major_x) emit(bd, d, p, (int)floor(y0 + dy * t), &A, b, d->iip);
-        else emit(bd, d, (int)floor(x0 + dx * t), p, &A, b, d->iip);
+        if (major_x) emit(bd, d, p, (int)floor(y0 + dy * t + 0.5), &A, b, d->iip);   /* the nearest pixel centre */
+        else emit(bd, d, (int)floor(x0 + dx * t + 0.5), p, &A, b, d->iip);
     }
 }
 
@@ -544,7 +548,7 @@ static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, 
         int64_t s0 = (int64_t)(v2->y - v1->y) * 16, s1 = (int64_t)(v0->y - v2->y) * 16, s2 = (int64_t)(v1->y - v0->y) * 16;
         int need_col = d->iip, need_f = d->fge, need_tex = d->tme;
         for (py = miny; py <= maxy; py++) {
-            int64_t Py = (int64_t)py * 16 + 8, Px0 = (int64_t)minx * 16 + 8;
+            int64_t Py = (int64_t)py * 16, Px0 = (int64_t)minx * 16;   /* pixel centres at integer coordinates */
             int64_t w0 = (int64_t)(v2->x - v1->x) * (Py - v1->y) - (int64_t)(v2->y - v1->y) * (Px0 - v1->x);
             int64_t w1 = (int64_t)(v0->x - v2->x) * (Py - v2->y) - (int64_t)(v0->y - v2->y) * (Px0 - v2->x);
             int64_t w2 = (int64_t)(v1->x - v0->x) * (Py - v0->y) - (int64_t)(v1->y - v0->y) * (Px0 - v0->x);
@@ -594,14 +598,17 @@ static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, 
     }
 }
 
-/* how far pixel p (its centre) is from vertex coordinate a towards b, as a sprite interpolates (12.4 fixed point) */
-static inline double spr_frac(int p, int a, int b) { return b != a ? ((double)(p * 16 + 8 - a)) / (double)(b - a) : 0.0; }
+/* how far pixel p (its centre, at the integer coordinate) is from vertex coordinate a towards b, as a sprite
+ * interpolates (12.4 fixed point) */
+static inline double spr_frac(int p, int a, int b) { return b != a ? ((double)(p * 16 - a)) / (double)(b - a) : 0.0; }
 
 static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
     int xmin = a->x < b->x ? a->x : b->x, xmax = a->x < b->x ? b->x : a->x;
     int ymin = a->y < b->y ? a->y : b->y, ymax = a->y < b->y ? b->y : a->y;
-    int x0 = (xmin - 8 + 15) >> 4, x1 = ((xmax - 8 + 15) >> 4) - 1;
-    int y0 = (ymin - 8 + 15) >> 4, y1 = ((ymax - 8 + 15) >> 4) - 1, px, py;
+    /* the pixels whose integer centre is in [min, max): the right column and bottom row are not drawn (jbit.net:
+     * XY 0,0 to 31,31 fills 31x31 pixels, to 31.0625,31.0625 fills 32x32) */
+    int x0 = (xmin + 15) >> 4, x1 = ((xmax + 15) >> 4) - 1;
+    int y0 = (ymin + 15) >> 4, y1 = ((ymax + 15) >> 4) - 1, px, py;
     if (x0 < d->sx0) x0 = d->sx0;
     if (x1 > d->sx1) x1 = d->sx1;
     if (y0 < d->sy0) y0 = d->sy0;
@@ -958,9 +965,9 @@ static int prim_box(const Draw *d, int type, const Vtx *q, int *bx0, int *by0, i
         if (q[i].y > mxy) mxy = q[i].y;
     }
     switch (type) {
-    case 0: x0 = x1 = mnx >> 4; y0 = y1 = mny >> 4; break;
+    case 0: x0 = x1 = (mnx + 8) >> 4; y0 = y1 = (mny + 8) >> 4; break;
     case 1: case 2: x0 = (mnx >> 4) - 1; x1 = (mxx >> 4) + 1; y0 = (mny >> 4) - 1; y1 = (mxy >> 4) + 1; break;   /* draw_line stays inside */
-    case 6: x0 = (mnx - 8 + 15) >> 4; x1 = ((mxx - 8 + 15) >> 4) - 1; y0 = (mny - 8 + 15) >> 4; y1 = ((mxy - 8 + 15) >> 4) - 1; break;
+    case 6: x0 = (mnx + 15) >> 4; x1 = ((mxx + 15) >> 4) - 1; y0 = (mny + 15) >> 4; y1 = ((mxy + 15) >> 4) - 1; break;
     default: x0 = mnx >> 4; x1 = (mxx + 15) >> 4; y0 = mny >> 4; y1 = (mxy + 15) >> 4; break;
     }
     if (x0 < d->sx0) x0 = d->sx0;
