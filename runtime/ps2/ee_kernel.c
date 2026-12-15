@@ -333,8 +333,24 @@ int ee_kernel_dmac_handled(uint32_t pend) {
     return 0;
 }
 
+/* INTC 12 (timer 3) belongs to the kernel's alarms. A program can replace the kernel's handler for it with
+ * SetSyscall(0x12C, handler): ps2sdk's InitAlarm does (ee/kernel/src/alarm.c, srcfile/src/alarm.c). The handler runs
+ * like any interrupt handler; it calls each due alarm's callback in user mode by an ERET to a dispatcher that ends with
+ * syscall -8, ResumeIntrDispatch, which the same patch installs and which jumps back into the handler (see ee_syscall). */
+static int g_in_t3;   /* running the replaced timer 3 handler */
+static void alarm_irq(void) {
+    LOGN(2, "ee: timer 3 interrupt: alarm handler %08X", g_usys[0x12C]);
+    g_in_t3++;
+    ee_call_guest(g_usys[0x12C], 12, 0, 0);
+    g_in_t3--;
+    ee_io_wr(0x1000F000, 4, 1u << 12);
+    g_in_cb = 0;
+    resched();
+}
+
 /* an INTC source other than VBLANK (the timers) fired */
 void ee_kernel_intc_irq(int cause) {
+    if (!g_ended && cause == 12 && g_usys[0x12C]) { alarm_irq(); return; }
     if (g_ended || cause < 0 || cause > 15 || !g_ih_n[cause] || !((g_ih_enabled >> cause) & 1)) return;
     intc_dispatch(cause);
     ee_io_wr(0x1000F000, 4, 1u << cause);
@@ -374,6 +390,9 @@ int ee_syscall(void) {
     if (cur->status == TS_SUSPEND && n != 0x30 && n != 0x31 && n != 0x2F) cur->status = TS_RUN;
     LOGN(2, "ee: syscall %#x (%X %X %X) in thread %d, ra %08X", n, a0, a1, a2, g_cur, (uint32_t)g_ee.r[31].d[0]);
 
+    /* ResumeIntrDispatch (syscall 8) from an alarm callback: the patch's routine restores the handler's ra and sp and
+     * returns into it, so it is jumped to, not called */
+    if (n == 8 && g_in_t3 && g_usys[8]) { ee_set_pc(g_usys[8]); return 1; }
     if (n < 512 && g_usys[n]) { ret(kernel_call(g_usys[n], a0, a1, a2, a3)); return 1; }
 
     switch (n) {
@@ -651,6 +670,7 @@ int ee_syscall(void) {
     case 0x74: {   /* SetSyscall(number, handler): guest code that answers that syscall from now on (0: back to the kernel's own) */
         uint32_t old = a0 < 512 ? g_usys[a0] : 0;
         if (a0 < 512) g_usys[a0] = a1;
+        LOG("ee: SetSyscall(%#x, %08X)", a0, a1);
         ret((int)old);
         return 1;
     }

@@ -98,7 +98,14 @@ tables published in psx-spx; they are not code:
 - **ps2sdk** (ps2dev, AFL/BSD): only the public headers' facts, namely the EE
   kernel syscall numbers, the thread and semaphore structures
   (`ee_thread_t`, `ee_thread_status_t`, `ee_sema_t`), thread status and wait-type
-  values. No ps2sdk source was copied.
+  values. No ps2sdk source was copied. What the kernel's timer 3 handler slot
+  (SetSyscall 0x12C) and syscall 8 do was read from ps2sdk's alarm patch
+  (`ee/kernel/src/alarm.c`, `srcfile/src/alarm.c` and `dispatch.s`,
+  `eenull/src/eenull.s`): the patch replaces the INTC 12 handler and calls
+  each alarm's callback in user mode through a dispatcher that ends with
+  syscall -8. The patch, built from those sources and taken from the
+  installed `libkernel.a`, was run inside PCX as the check; nothing of it is
+  in this repository.
 - **ps2autotests** (unknownbrackets and contributors), ISC licence:
   <https://github.com/unknownbrackets/ps2autotests>. Test programs and results
   recorded on a real PlayStation 2. They run inside PCX through
