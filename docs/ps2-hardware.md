@@ -63,7 +63,7 @@ not included in this repository).
 | Source chain to the scratchpad (channel 9) with TTE | implemented | the 128-bit tag is written into the scratchpad ahead of its data (found from the test disc, not from a hardware test: it builds its gather lists for the scratchpad unpacker this way, and without the tag its layout is shifted by a quadword per packet, which made the unpacker read a garbage count and loop for billions of iterations) |
 | Destination chain (channel 8: cnt, cnts, end) | implemented | the tag comes from the scratchpad stream |
 | GIF (channel 2) | partial | quadwords go to gif_path3_write while gif_path3_ready; GIF-side timing is the GIF's |
-| VIF0, VIF1 (including VIF1 to memory, DIR 0) | implemented | R4: `vif_dma_write` takes up to 8 quadwords per call and pushes and runs the VIF one quadword at a time, stopping when the VIF's queue (4 quadwords VIF0, 8 VIF1) is full (0: the channel retries); the order of pushes and VIF steps is that of one call per quadword. Interleave and to-memory: one quadword per call. Reads from RAM leave the code map alone; writes drop code built from what they overwrite |
+| VIF0, VIF1 (including VIF1 to memory, DIR 0) | implemented | R4: `vif_dma_write` takes up to 8 quadwords per call and pushes and runs the VIF one quadword at a time, stopping when the VIF's queue (4 quadwords VIF0, 8 VIF1) is full (0: the channel retries); the order of pushes and VIF steps is that of one call per quadword. Inside an UNPACK the quadwords it reads whole are pushed together and the VIF runs once after them (a run after each would only unpack the vectors they complete; fewer than 4 words are ever left over, so the queue never fills in between); the quadword that ends the UNPACK is still followed by its own run. Interleave and to-memory: one quadword per call. Reads from RAM leave the code map alone; writes drop code built from what they overwrite |
 | IPU_FROM (3), IPU_TO (4) | implemented | R8: one quadword at a time through `ipu_fifo_read` / `ipu_fifo_write`; an empty output FIFO or a full input FIFO stalls the channel (retried). While a command runs, the IPU also calls `dmac_ipu_pump` so the two 8-quadword FIFOs do not limit throughput to one slice per 8 quadwords. Chain mode works on channel 4; channel 3 is normal mode only |
 | SIF0/1/2 channels | implemented | see the IOP section |
 | MFIFO (D_CTRL MFD 2 VIF1, 3 GIF) | implemented | ps2tek: SPR_FROM's MADR and the drain's TADR (MADR for data in the ring) wrap to D_RBOR \| (addr & D_RBSR); a drain tag read at SPR_FROM's MADR stalls (STR stays 1) and sets D_STAT bit 14; REFE/REF/REFS with QWC set the bit without a stall. Assumed: the bit is set on every stalled attempt; ring data also stops at SPR_FROM's MADR. Checked on the PAL fighting game only (no console test) |
@@ -636,11 +636,16 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   when one loads); the scheduler tick's "nothing due yet" test is inline in the loop; and a slice's instructions run in
   one loop with the interpreter step inlined (a call per instruction before). The IOP went from about 7.3% to 5.4% of
   the main thread's samples in gameplay, about 2% less main-thread CPU time.
+- **VIF UNPACK** (`vif.c`): the quadwords an UNPACK reads whole go into the queue together and the unit runs once
+  after them (see the DMAC row); with no mask, every mode (offset, difference, mode 3) takes the direct path; 8- and
+  16-bit parts on a word boundary (V2-16, V4-16, V4-8) come straight from the words; the MASK table is kept for the
+  last MASK value in a static (a cache: the Vif is stored whole in save states). The VIF went from about 11.6% to
+  8.5% of the main thread's samples in gameplay, about 2.8% less main-thread CPU time.
 
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
 still handles each fragment through the general `frag()` (per-setup spans and a decoded-texture cache are the next
-step there); on the main thread VIF, GIF decoding and VU1 bookkeeping are the largest exact items left.
+step there); on the main thread GIF decoding and VU1 bookkeeping are the largest exact items left.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
 

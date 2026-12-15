@@ -122,6 +122,17 @@ static __forceinline void unpack_fetch(Bits *q, int ucmd, int usn, uint32_t d[4]
     d[0] = d[1] = d[2] = d[3] = 0;
     if (vl == 0 && !q->accbits) {   /* 32-bit components on a word boundary (the usual case): whole words, as get_bits gives them */
         for (int i = 0; i < comps; i++) { d[i] = q->w[q->head++ & (WORDS - 1)]; q->n--; }
+    } else if (vl == 1 && !(comps & 1) && !q->accbits) {   /* V2-16, V4-16 on a word boundary: the halves of whole words, low first, as get_bits takes them */
+        for (int i = 0; i < comps; i += 2) {
+            uint32_t x = q->w[q->head++ & (WORDS - 1)];
+            d[i] = usn ? x & 0xFFFF : (uint32_t)(int32_t)(int16_t)x;
+            d[i + 1] = usn ? x >> 16 : (uint32_t)(int32_t)(int16_t)(x >> 16);
+            q->n--;
+        }
+    } else if (vl == 2 && comps == 4 && !q->accbits) {      /* V4-8 on a word boundary: the four bytes of one word */
+        uint32_t x = q->w[q->head++ & (WORDS - 1)];
+        q->n--;
+        for (int i = 0; i < 4; i++) d[i] = usn ? x >> (8 * i) & 0xFF : (uint32_t)(int32_t)(int8_t)(x >> (8 * i));
     } else
     for (int i = 0; i < comps; i++) {
         uint32_t x = get_bits(q, w);
@@ -132,21 +143,44 @@ static __forceinline void unpack_fetch(Bits *q, int ucmd, int usn, uint32_t d[4]
     else if (comps == 2) { d[2] = d[0]; d[3] = d[1]; }          /* V2: x y x y (recorded on the console) */
 }
 
-/* what the next vector does: 0 write data, 1 fill (a filling write: no data), 2 skip (skipping write); j = position in the write cycle */
-static __forceinline int unpack_slot(const Vif *v, int *j) {
-    int cl = v->cycle & 0xFF, wl = v->cycle >> 8 & 0xFF, p = (int)v->cpos;
-    *j = p;
+/* what the next vector does: 0 write data, 1 fill (a filling write: no data), 2 skip (skipping write); p = position in the write cycle */
+static __forceinline int slot_kind(uint32_t cycle, int p) {
+    int cl = cycle & 0xFF, wl = cycle >> 8 & 0xFF;
     if (!wl) return 0;                                          /* WL 0: never wraps, never skips */
     if (!cl || cl >= wl) return p >= wl ? 2 : 0;                /* CL 0 acts as CL = WL */
     return p >= cl ? 1 : 0;
 }
-
-static __forceinline void unpack_advance(Vif *v) {
-    int cl = v->cycle & 0xFF, wl = v->cycle >> 8 & 0xFF;
+static __forceinline uint32_t slot_next(uint32_t cycle, uint32_t p) {
+    int cl = cycle & 0xFF, wl = cycle >> 8 & 0xFF;
     int lim = !wl ? 0 : (!cl || cl >= wl) ? (cl ? cl : wl) : wl;
-    v->cpos++;
-    if (lim && (int)v->cpos >= lim) v->cpos = 0;
-    else if (!lim && v->cpos > 255) v->cpos = 255;
+    p++;
+    if (lim && (int)p >= lim) p = 0;
+    else if (!lim && p > 255) p = 255;
+    return p;
+}
+static __forceinline int unpack_slot(const Vif *v, int *j) { *j = (int)v->cpos; return slot_kind(v->cycle, (int)v->cpos); }
+static __forceinline void unpack_advance(Vif *v) { v->cpos = slot_next(v->cycle, v->cpos); }
+
+/* the queue words the current UNPACK still reads (counted only as far as `enough`): its data vectors' bits, less those
+ * already in the bit accumulator. A vector reads data when it is written (not a fill) and its mask row (with the mask
+ * on) leaves at least one field to the data. */
+static uint32_t unpack_words_left(const Vif *v, uint32_t enough) {
+    uint32_t vbits = (uint32_t)unpack_bits(v->ucmd), cl = v->cycle & 0xFF, wl = v->cycle >> 8 & 0xFF, bits = 0;
+    if (!v->umask && (!wl || !cl || cl >= wl)) bits = v->num * vbits;   /* no fills, no mask: every vector left reads data */
+    else {
+        uint32_t p = v->cpos, num = v->num, lim = enough * 32 + (uint32_t)v->accbits;
+        while (num && bits < lim) {
+            int kind = slot_kind(v->cycle, (int)p), jj = p > 3 ? 3 : (int)p;
+            if (kind != 2) {
+                uint32_t row = v->mask >> (8 * jj) & 0xFF;
+                int need = kind == 0 && (!v->umask || (row & 3) == 0 || (row >> 2 & 3) == 0 || (row >> 4 & 3) == 0 || (row >> 6 & 3) == 0);
+                if (need) bits += vbits;
+                num--;
+            }
+            p = slot_next(v->cycle, p);
+        }
+    }
+    return bits > (uint32_t)v->accbits ? (bits - (uint32_t)v->accbits + 31) / 32 : 0;
 }
 
 /* returns 1 when the command is complete, 0 when it waits for data */
@@ -155,17 +189,29 @@ static int unpack_run(Vif *v, int u) {
     uint32_t qmask = u ? 0x3FF : 0xFF;
     int vbits = unpack_bits(v->ucmd), ucmd = v->ucmd, usn = v->usn, mode = (int)(v->mode & 3), done = 1;
     Bits q = { v->w, v->head, v->n, v->acc, v->accbits };
-    uint8_t mt[4][4];                           /* per write-cycle row (j, capped at 3): 0 data, 1 row, 2 column, 3 write protect */
-    for (int r = 0; r < 4; r++)
-        for (int f = 0; f < 4; f++) mt[r][f] = v->umask ? (uint8_t)(v->mask >> (2 * (4 * r + f)) & 3) : 0;
+    /* per write-cycle row (j, capped at 3): 0 data, 1 row, 2 column, 3 write protect. Kept for the last MASK value seen, in
+     * a static rather than in the unit: the Vif is stored whole in save states, and this is only a cache of v->mask. */
+    static const uint8_t mt_none[4][4];
+    static uint8_t mt_cache[4][4]; static uint32_t mt_mask; static int mt_ok;
+    if (v->umask && (!mt_ok || mt_mask != v->mask)) {
+        for (int r = 0; r < 4; r++)
+            for (int f = 0; f < 4; f++) mt_cache[r][f] = (uint8_t)(v->mask >> (2 * (4 * r + f)) & 3);
+        mt_mask = v->mask; mt_ok = 1;
+    }
+    const uint8_t (*mt)[4] = v->umask ? mt_cache : mt_none;
     while (v->num) {
         int j, kind = unpack_slot(v, &j), jj = j > 3 ? 3 : j;
         uint8_t *dest = mem + ((v->ubase + v->widx) & qmask) * 16;
         if (kind == 2) { v->widx++; unpack_advance(v); continue; }
-        if (kind == 0 && !v->umask && !mode) {   /* no mask, normal mode: the data as it is (the general path below gives the same) */
+        if (kind == 0 && !v->umask) {   /* no mask: every field from the data (the general path below gives the same) */
             uint32_t d[4];
             if (q.accbits + 32 * (int)q.n < vbits) { done = 0; break; }
             unpack_fetch(&q, ucmd, usn, d);
+            switch (mode) {             /* normal, offset, difference; mode 3 (recorded): the data, and the row takes it */
+            case 1: for (int f = 0; f < 4; f++) d[f] += v->r[f]; break;
+            case 2: for (int f = 0; f < 4; f++) { v->r[f] += d[f]; d[f] = v->r[f]; } break;
+            case 3: for (int f = 0; f < 4; f++) v->r[f] = d[f]; break;
+            }
             for (int f = 0; f < 4; f++) memcpy(dest + f * 4, &d[f], 4);   /* word stores: one 16-byte load of d just after its word stores stalled on store forwarding */
             v->widx++; v->num--;
             unpack_advance(v);
@@ -329,12 +375,26 @@ void vif_fifo_write(int unit, const uint64_t *qw) {
     run(u);
 }
 
+/* The unit runs after every quadword, as the console's FIFO feeds it. Inside an UNPACK the quadwords it reads whole go
+ * in together and the unit runs once after them: run after each of them, it would only have unpacked the vectors they
+ * complete and waited for more (fewer than 4 words left over, so the FIFO's room never stopped the DMA in between), and
+ * the last one (which may end the UNPACK and start the next command) is still followed by a run. */
 int vif_dma_write(int unit, const uint64_t *qw, int n) {
     int u = unit & 1, took = 0;
     Vif *v = &g[u];
     while (took < n && v->n + 4 <= cap_words(u)) {
-        for (int i = 0; i < 4; i++) pushw(v, (uint32_t)(qw[took * 2 + (i >> 1)] >> (32 * (i & 1))), u);
-        took++;
+        int k = 1;
+        if (v->st == ST_UNPACK && !g_busy && n - took > 1) {
+            uint32_t need = unpack_words_left(v, v->n + 4u * (uint32_t)(n - took));
+            if (need > v->n + 4) { k = (int)((need - v->n + 3) / 4); if (k > n - took) k = n - took; }
+        }
+        if (v->n + 4u * (uint32_t)k <= WORDS) {   /* the words straight into the ring (pushw's overflow check cannot fire) */
+            const uint32_t *src = (const uint32_t *)(qw + took * 2);
+            for (int i = 0; i < 4 * k; i++) v->w[(v->head + v->n + (uint32_t)i) & (WORDS - 1)] = src[i];
+            v->n += 4u * (uint32_t)k; took += k;
+        } else
+            for (int e = 0; e < k; e++, took++)
+                for (int i = 0; i < 4; i++) pushw(v, (uint32_t)(qw[took * 2 + (i >> 1)] >> (32 * (i & 1))), u);
         run(u);
     }
     return took;
