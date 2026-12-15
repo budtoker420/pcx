@@ -48,9 +48,9 @@ reaches gameplay with the player character walking the level, below real speed.
   reproduced yet.
 - **Untested by a game.** No game has played a video yet.
 
-ps2autotests (real-console results): 53 of 55 programs match. The other two
-differ only in the last bit of a few results (one FPU square-root row and some
-of the vector unit's elementary functions).
+ps2autotests (real-console results): 54 of 55 programs match. The other one
+differs only in the last bits of some of the vector unit's elementary
+functions.
 
 ---
 

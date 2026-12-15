@@ -82,7 +82,7 @@ uint32_t ee_f_mul(uint32_t a, uint32_t b) {
     if (mant(a) == 0x800000 && mant(b) == 0xFFFFFF && !(g_flags & (1u << 15))) r--;
     return r;
 }
-static uint32_t div_rounded(uint32_t a, uint32_t b, int nearest) {
+static uint32_t div_rounded(uint32_t a, uint32_t b, int nearest) {   /* a / b, rounded to nearest or truncated */
     int s = sgn(a) ^ sgn(b);
     if (iszero(b)) {
         g_flags |= iszero(a) ? FL_I : FL_D;
@@ -113,13 +113,25 @@ uint32_t ee_f_sqrt(uint32_t b) {
     g_round = 0;
     return r;
 }
-uint32_t ee_f_rsqrt(uint32_t a, uint32_t b) {   /* a / sqrt(b): the root rounded to nearest, the division truncated (matches 25 of the 26 recorded rows) */
+/* a / sqrt(b) is a times the reciprocal root: the root rounded to nearest, its reciprocal rounded to nearest, the
+ * product truncated (all 39 recorded rows: 1/sqrt(25) gives 0x3E4CCCCD, the rounded 1/5, while Fmax/sqrt(Fmax)
+ * gives 0x5FB504F2, which a rounded or truncated quotient of the two misses). A product that underflows sets no
+ * U flag, as for division (assumed: no recorded row underflows) */
+uint32_t ee_f_rsqrt(uint32_t a, uint32_t b) {
     if (iszero(b)) {
         g_flags |= FL_D;
         return ((uint32_t)sgn(a) << 31) | FMAX;
     }
-    return div_rounded(a, ee_f_sqrt(b), 0);
+    uint32_t r = ee_f_div(0x3F800000u, ee_f_sqrt(b));
+    if (iszero(a)) return (uint32_t)sgn(a) << 31;
+    g_no_u = 1;
+    r = pack(sgn(a), mant(a) * mant(r), ex(a) + ex(r) - 300);
+    g_no_u = 0;
+    return r;
 }
+/* the VU's RSQRT (vu.c): a divided by the rounded root, truncated. No recorded row tests the VU's RSQRT result,
+ * so it keeps this rule until one does (the EE rule above moves pixels on the test disc) */
+uint32_t ee_f_rsqrt_vu(uint32_t a, uint32_t b) { return div_rounded(a, ee_f_sqrt(b), 0); }
 
 /* value as a double (exact) with denormals as zero */
 static double fval(uint32_t x) {

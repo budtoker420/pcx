@@ -14,7 +14,7 @@
 /* the EE FPU's divide and square root are shared (round to nearest; ee_fpu.c) */
 uint32_t ee_f_div(uint32_t a, uint32_t b);
 uint32_t ee_f_sqrt(uint32_t b);
-uint32_t ee_f_rsqrt(uint32_t a, uint32_t b);
+uint32_t ee_f_rsqrt_vu(uint32_t a, uint32_t b);
 
 static uint8_t g_micro0[VU0_MEM_SIZE], g_data0[VU0_MEM_SIZE];
 static uint8_t g_micro1[VU1_MEM_SIZE], g_data1[VU1_MEM_SIZE];
@@ -408,7 +408,7 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 14 << 2 | 2: {                                                                       /* RSQRT */
             uint32_t a = u->vf[fs][fsf], b = u->vf[ft][ftf], q, fl = 0;
             if (iszero(b)) { fl = iszero(a) ? 0x10 : 0x20; q = ((uint32_t)sgn(a) << 31) | FMAX; }
-            else { if (sgn(b)) fl = 0x10; q = iszero(a) ? (uint32_t)sgn(a) << 31 : ee_f_rsqrt(a, f_abs(b)); }
+            else { if (sgn(b)) fl = 0x10; q = iszero(a) ? (uint32_t)sgn(a) << 31 : ee_f_rsqrt_vu(a, f_abs(b)); }
             fdiv_start(u, q, fl, 13); break; }
         case 14 << 2 | 3: break;                                                                  /* WAITQ (the stall is taken before the pair runs) */
         case 15 << 2 | 0: VIW(it, u->vf[fs][fsf]); break;                                         /* MTIR */
