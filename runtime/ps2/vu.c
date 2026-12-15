@@ -324,13 +324,66 @@ static uint32_t emul(uint32_t a, uint32_t b) {
     return vpack(s, emul_m(mant(a), mant(b)), ex(a) + ex(b) - 300);
 }
 
-static uint32_t f_sumsq(const uint32_t *v, int n) {
-    uint32_t s = 0;
-    for (int i = 0; i < n; i++) { g_ov = g_un = 0; s = i ? fadd(s, fmul(v[i], v[i])) : fmul(v[i], v[i]); }
-    return s;
+/* The divide and root unit behind the EFU. Its results are truncated, with one bit set below the operand: the
+ * quotient is floor((a + 2^-24) / b) for mantissas in [1, 2), the root floor(sqrt(m + 2^-24)) for a radicand m in
+ * [1, 4), and the reciprocal root floor((1 + 2^-26) / root). These rules are fitted to the recorded rows (the place
+ * of the extra bit differs between the three uses of the divider, so it stands for something not understood): they give
+ * every ESQRT, ERSQRT and ERCPR row (round to nearest misses sqrt(pi), 1/0xDEADBEEF and 1/(3pi/2)). The operand is
+ * m * 2^e2, m of up to 26 bits (the sum of squares arrives wider than a register, below). */
+static uint64_t eisqrt(uint64_t x) {
+    uint64_t r = (uint64_t)sqrt((double)x);
+    while (r * r > x) r--;
+    while ((r + 1) * (r + 1) <= x) r++;
+    return r;
 }
-static uint32_t f_rcp(uint32_t x) { return iszero(x) ? ((uint32_t)sgn(x) << 31) | FMAX : ee_f_div(ONE, x); }
-static uint32_t f_rsq(uint32_t x) { x = f_abs(x); return iszero(x) ? FMAX : ee_f_div(ONE, ee_f_sqrt(x)); }
+static uint32_t e_rcp(int s, uint64_t m, int e2, int bit) {   /* (1 + 2^-bit) / (m * 2^e2) */
+    return vpack(s, (((1ull << bit) + 1) << (62 - bit)) / m, -62 - e2);
+}
+static uint64_t e_root(uint64_t m, int *e2) {   /* the 24-bit root of m * 2^e2, as r * 2^(*e2) */
+    unsigned long hb; _BitScanReverse64(&hb, m);
+    int e = *e2 + (int)hb;   /* m * 2^e2 = M * 2^e, M in [1, 2) */
+    uint64_t n = m << (46 - (int)hb);
+    if (e & 1) { n <<= 1; e--; }
+    *e2 = e / 2 - 23;
+    return eisqrt(n + (1ull << 22));
+}
+static uint32_t e_sqrt(uint64_t m, int e2) { uint64_t r = e_root(m, &e2); return vpack(0, r, e2); }
+static uint32_t e_rsqrt(uint64_t m, int e2) {
+    uint64_t r = e_root(m, &e2);
+    return e_rcp(0, r, e2, 26);
+}
+/* x^2 + y^2 + z^2 inside the EFU: m * 2^e2 with 26 bits, 0 for zero, or (overflow) FMAX's mantissa and exponent.
+ * ELENG, ERLENG and ERSADD work on more bits than ESADD returns: the rows fit squares kept to 25 bits and their sum
+ * to 26 (fitted on rows whose three lanes are equal; one ERLENG row, 3pi/2, is still a unit low). */
+static uint64_t e_sumsq(const uint32_t *v, int *e2) {
+    uint64_t q[3]; int e[3], top = -100000;
+    for (int i = 0; i < 3; i++) {
+        q[i] = 0; e[i] = 0;
+        if (iszero(v[i])) continue;
+        uint64_t p = emul_m(mant(v[i]), mant(v[i]));
+        unsigned long hb; _BitScanReverse64(&hb, p);
+        int ef = 2 * ex(v[i]) - 300 + (int)hb + 127;   /* the exponent field the square would have */
+        if (ef >= 256) { *e2 = 255 - 150; return FMAX & 0xFFFFFF; }
+        if (ef <= 0) continue;
+        q[i] = p >> ((int)hb - 24); e[i] = 2 * ex(v[i]) - 300 + (int)hb - 24;
+        if (e[i] > top) top = e[i];
+    }
+    uint64_t s = 0;
+    for (int i = 0; i < 3; i++) if (q[i]) { int d = top - e[i]; s += d > 30 ? 0 : (q[i] << 30) >> d; }
+    if (!s) return 0;
+    unsigned long hb; _BitScanReverse64(&hb, s);
+    int sh = (int)hb - 25;
+    if (top - 30 + (int)hb + 127 >= 256) { *e2 = 255 - 150; return FMAX & 0xFFFFFF; }
+    *e2 = top - 30 + sh;
+    return s >> sh;
+}
+static uint32_t f_esadd(const uint32_t *v) { int e2; uint64_t m = e_sumsq(v, &e2); return m ? vpack(0, m, e2) : 0; }
+static uint32_t f_ersadd(const uint32_t *v) { int e2; uint64_t m = e_sumsq(v, &e2); return m ? e_rcp(0, m, e2, 24) : FMAX; }
+static uint32_t f_eleng(const uint32_t *v) { int e2; uint64_t m = e_sumsq(v, &e2); return m ? e_sqrt(m, e2) : 0; }
+static uint32_t f_erleng(const uint32_t *v) { int e2; uint64_t m = e_sumsq(v, &e2); return m ? e_rsqrt(m, e2) : FMAX; }
+static uint32_t f_esqrt(uint32_t x) { return iszero(x) ? 0 : e_sqrt(mant(x), ex(x) - 150); }
+static uint32_t f_ersqrt(uint32_t x) { return iszero(x) ? FMAX : e_rsqrt(mant(x), ex(x) - 150); }
+static uint32_t f_ercpr(uint32_t x) { return iszero(x) ? ((uint32_t)sgn(x) << 31) | FMAX : e_rcp(sgn(x), mant(x), ex(x) - 150, 24); }
 
 /* ESIN is x + S2 x^3 + S3 x^5 + S4 x^7 + S5 x^9 with no range reduction, summed in that order, each power the one
  * before times x^2. The recorded rows show the form (3pi/2 gives -0.60; a huge x gives a finite result because the
@@ -456,10 +509,10 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 26 << 2 | 0: VIW(it, vif_top() & 0x3FF); break;                                      /* XTOP */
         case 26 << 2 | 1: VIW(it, vif_itop(unit) & (unit ? 0x3FF : 0xFF)); break;                 /* XITOP */
         case 27 << 2 | 0: if (unit) xgkick((uint32_t)u->vi[is] << 4); break;                      /* XGKICK */
-        case 28 << 2 | 0: efu_set(u, f_sumsq(u->vf[fs], 3), 11); break;                           /* ESADD */
-        case 28 << 2 | 1: efu_set(u, f_rcp(f_sumsq(u->vf[fs], 3)), 18); break;                    /* ERSADD */
-        case 28 << 2 | 2: { uint32_t s = f_sumsq(u->vf[fs], 3); efu_set(u, iszero(s) ? 0 : ee_f_sqrt(s), 18); break; }   /* ELENG */
-        case 28 << 2 | 3: efu_set(u, f_rsq(f_sumsq(u->vf[fs], 3)), 24); break;                    /* ERLENG */
+        case 28 << 2 | 0: efu_set(u, f_esadd(u->vf[fs]), 11); break;                               /* ESADD */
+        case 28 << 2 | 1: efu_set(u, f_ersadd(u->vf[fs]), 18); break;                              /* ERSADD */
+        case 28 << 2 | 2: efu_set(u, f_eleng(u->vf[fs]), 18); break;                               /* ELENG */
+        case 28 << 2 | 3: efu_set(u, f_erleng(u->vf[fs]), 24); break;                              /* ERLENG */
         case 29 << 2 | 0: case 29 << 2 | 1: {                                                     /* EATANxy, EATANxz */
             uint32_t x = u->vf[fs][0], y = u->vf[fs][c ? 2 : 1];
             double n = fval(y) - fval(x), d = fval(y) + fval(x);
@@ -467,9 +520,9 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 29 << 2 | 2: {                                                                       /* ESUM */
             const uint32_t *w = u->vf[fs]; g_ov = g_un = 0;
             efu_set(u, eadd(eadd(eadd(w[0], w[1]), w[2]), w[3]), 12); break; }
-        case 30 << 2 | 0: { uint32_t b = u->vf[fs][fsf]; efu_set(u, iszero(b) ? 0 : ee_f_sqrt(f_abs(b)), 12); break; }   /* ESQRT */
-        case 30 << 2 | 1: efu_set(u, f_rsq(u->vf[fs][fsf]), 18); break;                           /* ERSQRT */
-        case 30 << 2 | 2: efu_set(u, f_rcp(u->vf[fs][fsf]), 12); break;                           /* ERCPR */
+        case 30 << 2 | 0: efu_set(u, f_esqrt(f_abs(u->vf[fs][fsf])), 12); break;                    /* ESQRT */
+        case 30 << 2 | 1: efu_set(u, f_ersqrt(f_abs(u->vf[fs][fsf])), 18); break;                   /* ERSQRT */
+        case 30 << 2 | 2: efu_set(u, f_ercpr(u->vf[fs][fsf]), 12); break;                           /* ERCPR */
         case 30 << 2 | 3: break;                                                                  /* WAITP */
         case 31 << 2 | 0: efu_set(u, f_sin(u->vf[fs][fsf]), 29); break;                           /* ESIN */
         case 31 << 2 | 1: efu_set(u, f_atan(u->vf[fs][fsf]), 54); break;               /* EATAN */
