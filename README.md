@@ -58,8 +58,8 @@ modes.
   run at only 1 to 2 VBlanks per second in the software GS renderer.
 
 ps2autotests (real-console results): 54 of 55 programs match. The other one,
-the vector unit's elementary functions, matches 214 of its 223 lines; the rest
-differ in the last bits.
+the vector unit's elementary functions, matches 222 of its 223 lines; one result
+is a unit low.
 
 ---
 

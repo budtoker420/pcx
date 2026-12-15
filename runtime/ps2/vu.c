@@ -77,19 +77,6 @@ static uint32_t fmul(uint32_t a, uint32_t b) {
     return vpack(s, mant(a) * mant(b), ex(a) + ex(b) - 300);
 }
 static int64_t fkey(uint32_t x) { int64_t m = x & 0x7FFFFFFF; return sgn(x) ? -m - 1 : m; }
-static double fval(uint32_t x) {
-    if (iszero(x)) return 0.0;
-    double v = ldexp((double)mant(x), ex(x) - 150);
-    return sgn(x) ? -v : v;
-}
-static uint32_t fromd(double d) {   /* a double as a VU float, truncated; used by the EFU's transcendental functions */
-    if (d == 0 || d != d) return 0;
-    int s = d < 0; if (s) d = -d;
-    int e; double m = frexp(d, &e);   /* d = m * 2^e, m in [0.5, 1) */
-    if (e + 126 >= 256) return ((uint32_t)s << 31) | FMAX;
-    if (e + 126 <= 0) return (uint32_t)s << 31;
-    return ((uint32_t)s << 31) | ((uint32_t)(e + 126) << 23) | ((uint32_t)(m * 16777216.0) & 0x7FFFFF);
-}
 static uint32_t itof(int32_t v, int n) {
     if (!v) return 0;
     int s = v < 0;
@@ -410,13 +397,29 @@ static uint32_t f_exp(uint32_t x) {
     return iszero(r) ? FMAX : e_rcp(0, mant(r), ex(r) - 150, 25);
 }
 
-/* EATAN: the hardware evaluates a fitted polynomial whose last bits differ from libm's; the edge cases seen on
- * hardware are copied */
-static uint32_t f_atan(uint32_t x) {
-    if (iszero(x)) return 0x33E60000u;
-    if (x == 0xBF800000u) return 0xFFC90FD7u;
-    if (ex(x) >= 127 + 24) return 0x3FC90FD9u;
-    return fromd(atan(fval(x)));
+/* EATAN is pi/4 + T1 t + T2 t^3 + ... + T8 t^15 with t = (x - 1) / (x + 1); EATANxy and EATANxz use
+ * t = (y - x) / (y + x). The recorded rows show the form: 0 gives 0x33E60000 (pi/4 minus the sum of the coefficients,
+ * not 0), a huge x of either sign gives the sum at t = 1, and -1 (or 0/0) gives a huge result because t clamps at the
+ * largest number and its powers with it, so no special cases are needed. The rows fit the terms added in order with
+ * pi/4 put in before the last one (no coefficient set was found for pi/4 first, and pi/4 last cannot give 0's result).
+ * The quotient is the unit's, floor((a + 2^-24) / b). The eight coefficients are fitted: ten values of t do not fix
+ * them, so of the sets that give all 48 rows this is the one that stays closest to the true arc tangent over the
+ * whole range (within 3.5e-7); other inputs may differ from the console in the last bits. */
+static uint32_t e_div(uint32_t a, uint32_t b) {
+    int s = sgn(a) ^ sgn(b);
+    if (iszero(b)) return ((uint32_t)s << 31) | FMAX;
+    if (iszero(a)) return (uint32_t)s << 31;
+    return vpack(s, (((mant(a) << 1) + 1) << 38) / mant(b), ex(a) - ex(b) - 39);
+}
+static uint32_t f_atan(uint32_t n, uint32_t d) {   /* n / d is t */
+    static const uint32_t T[8] = {0x3F7FFFF5u, 0xBEAAA62Du, 0x3E4C411Cu, 0xBE0E6D6Bu, 0x3DC57ADEu, 0xBD650517u, 0x3CB3179Au, 0xBB84DB67u};
+    uint32_t t = e_div(n, d), t2 = emul(t, t), p = t, r = emul(p, T[0]);
+    for (int k = 1; k < 8; k++) {
+        p = emul(p, t2);
+        if (k == 7) r = eadd(r, 0x3F490FDAu);   /* pi/4 */
+        r = eadd(r, emul(p, T[k]));
+    }
+    return r;
 }
 
 /* the checker (vu_jit.c) records the kicks of a block; in its reference run they are not sent */
@@ -524,8 +527,7 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 28 << 2 | 3: efu_set(u, f_erleng(u->vf[fs]), 24); break;                              /* ERLENG */
         case 29 << 2 | 0: case 29 << 2 | 1: {                                                     /* EATANxy, EATANxz */
             uint32_t x = u->vf[fs][0], y = u->vf[fs][c ? 2 : 1];
-            double n = fval(y) - fval(x), d = fval(y) + fval(x);
-            efu_set(u, d == 0 ? ((uint32_t)sgn(y) << 31) | 0x7FC90FD7u : fromd(atan(n / d) + 0.78539816339744830962), 54); break; }
+            efu_set(u, f_atan(eadd(y, x ^ 0x80000000u), eadd(y, x)), 54); break; }
         case 29 << 2 | 2: {                                                                       /* ESUM */
             const uint32_t *w = u->vf[fs]; g_ov = g_un = 0;
             efu_set(u, eadd(eadd(eadd(w[0], w[1]), w[2]), w[3]), 12); break; }
@@ -534,7 +536,7 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 30 << 2 | 2: efu_set(u, f_ercpr(u->vf[fs][fsf]), 12); break;                           /* ERCPR */
         case 30 << 2 | 3: break;                                                                  /* WAITP */
         case 31 << 2 | 0: efu_set(u, f_sin(u->vf[fs][fsf]), 29); break;                           /* ESIN */
-        case 31 << 2 | 1: efu_set(u, f_atan(u->vf[fs][fsf]), 54); break;               /* EATAN */
+        case 31 << 2 | 1: { uint32_t x = u->vf[fs][fsf]; efu_set(u, f_atan(eadd(x, ONE ^ 0x80000000u), eadd(x, ONE)), 54); break; }   /* EATAN */
         case 31 << 2 | 2: efu_set(u, f_exp(u->vf[fs][fsf]), 44); break;               /* EEXP */
         default: break;
         }
