@@ -8,9 +8,12 @@
  * layouts; the ps2autotests gs/signal and gs/label programs for what the
  * real console does with SIGNAL and LABEL. See docs/SOURCES.md.
  *
- * Simplifications: HSINT and EDWINT are never raised (no raster timing);
- * the GS interrupt sets INTC bit 0 at once but its handlers run at the next
- * VBLANK edge (the core calls gs_vblank twice per frame). */
+ * The GS interrupt sets INTC bit 0 at once and its handlers run at the start
+ * of the next sub-step of the EE loop (gs_priv_irq): SIGNAL and FINISH when
+ * the GIF hands the register over (drawing takes no emulated time, so FINISH's
+ * drawing is complete then), HSINT once per scanline as the EE timers count
+ * them (gs_priv_hsync), VSINT at the VBLANK start (gs_vblank). EDWINT is
+ * never raised. */
 #include <string.h>
 #include "ee.h"
 #include "ps2_hw.h"
@@ -50,6 +53,8 @@ static void deliver_irq(void) {
     g_irq_pending = 0;
     ee_kernel_intc_irq(0);
 }
+void gs_priv_irq(void) { deliver_irq(); }
+void gs_priv_hsync(void) { set_flag(2); }
 
 static void signal_apply(uint64_t v) {
     uint32_t id = (uint32_t)v, msk = (uint32_t)(v >> 32);

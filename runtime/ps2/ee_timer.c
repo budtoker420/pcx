@@ -23,6 +23,7 @@
 #include "ee.h"
 #include "ps2_hw.h"
 #include "ps2_state.h"
+#include "gs_priv.h"
 
 #define EE_PER_LINE 18740     /* NTSC: 9370 bus cycles */
 
@@ -67,6 +68,7 @@ static void advance(int ee) {
     g_line_acc += ee;
     int lines = g_line_acc / EE_PER_LINE;
     g_line_acc %= EE_PER_LINE;
+    if (lines) gs_priv_hsync();                        /* the GS's HSINT: one per line, so several lines in one call are one event */
     for (int n = 0; n < 4; n++) {
         Tm *t = &g_tm[n];
         if (!(t->mode & 0x80)) continue;               /* CUE: count enable */

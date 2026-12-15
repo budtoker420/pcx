@@ -14,6 +14,10 @@ void gif_resume(void);                      /* the stall ended: carry on with th
 void gif_set_vif_path3_mask(int masked);
 int gif_paths_busy(int mask);              /* a GIF path still has data in flight: bits 1 PATH1, 2 PATH2, 4 PATH3 (VIF FLUSH, FLUSHA, MSCALF, DIRECTHL) */
 
+/* the GS interrupt: raised CSR events reach the kernel (the core calls it every sub-step); a scanline passed (HSINT) */
+void gs_priv_irq(void);
+void gs_priv_hsync(void);
+
 /* the kernel's SetGsCrt (syscall 0x02) */
 extern int g_gs_vmode;                     /* SetGsCrt video mode: 2 NTSC, 3 PAL, others (VESA/DTV) */
 void gs_set_crt(int interlaced, int mode, int frame);
