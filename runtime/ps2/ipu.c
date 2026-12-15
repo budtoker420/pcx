@@ -123,6 +123,13 @@ static int idec_unit(int *cost) {
         uint32_t v = ipu_peek(23);
         if (g_ipu_starved) return 0;
         if (!v) { g.scd = 1; g.done = 1; return 1; }       /* a start code follows: the slice is over */
+        /* Assumed from the PAL fighting game's intra movies: each picture ends in one more address increment ("1") and zeros
+         * up to a byte-aligned start code, not in zero stuffing alone. The game's IPU interrupt handler then sends FDEC with a
+         * 32-bit skip to step over that start code, so the slice must end with the bit pointer on it. A start code cannot appear
+         * inside macroblock data, so this only ever ends a slice that would otherwise have ended in an error. */
+        int k = (8 - (g.bit & 7)) & 7;
+        if (k && (ipu_peek(k + 24) & 0xFFFFFF) == 1) { ipu_skip(k); g.scd = 1; g.done = 1; return 1; }
+        if (g_ipu_starved) return 0;
     }
     int inc, t;
     while ((inc = ipu_vlc_mbai()) == 34) {}
