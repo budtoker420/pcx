@@ -681,7 +681,7 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    whole by one band thread (every row, in order), once the commands drawn by every thread that touch its pages
  *    are done; later commands touching those pages wait for it. The exception is a sprite whose texture is
  *    its own frame buffer and which only reads texels it has not drawn yet (sprite_reads_ahead): once every earlier
- *    command is done its texture pages are copied and the band threads draw it reading the copy.
+ *    command is done one band thread copies its texture pages (CMD_SNAP) and the band threads draw it reading the copy.
  *  - A block that has drawn a few primitives can switch to block mode: its whole scissor rectangle and its whole
  *    texture are checked once (its first command in block mode carries the wait), and its later primitives skip the
  *    per-page work (block_enter).
@@ -701,7 +701,9 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 #define SB_N 1024u                  /* set-up blocks in their ring (fewer than CLX_N) */
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
  * pages its texture can read (listed once per block, see state_new) */
-typedef struct { Draw d; int zr, nT, clx; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;
+typedef struct { Draw d; int zr, nT, clx, nS; uint32_t kF, kZ; uint16_t lsT[512]; } StateBlk;   /* nS: see CMD_SNAP */
+#define CMD_SNAP 7                  /* Cmd.type: copy block st's nS pages (listed in lsT) into g_snap (a sprite drawn from a copy) */
+static void snap_copy(const StateBlk *b);
 /* solo: -1, or the one thread that draws it all; after: every thread must have finished this many commands before a
  * thread draws it (or any later command) */
 typedef struct { int type, y0, y1, solo; uint32_t st; uint64_t after; Vtx v[3]; } Cmd;
@@ -851,7 +853,8 @@ static DWORD WINAPI band_main(LPVOID arg) {
             if (c->after > need) need = c->after;
             if (c->solo < 0 ? band_hits(w, c->y0, c->y1) : c->solo == w) {
                 if (need > seen) seen = band_dep_wait(w, need);
-                run_prim(c->solo < 0 ? bd : &g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
+                if (c->type == CMD_SNAP) snap_copy(&g_sb[c->st]);
+                else run_prim(c->solo < 0 ? bd : &g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
             }
             InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)++i);   /* a full barrier: our count is out before we look at the flags */
             if (g_sw_on | g_dw_on | g_bw_on) bw_check();
@@ -1162,20 +1165,19 @@ static void state_new(void) {
     b->kF = layout_key(&b->d.fs); b->kZ = layout_key(&b->d.zs);
     b->clx = g_clx_cur;
     if (++g_cstamp == 0) { memset(g_mkC, 0, sizeof g_mkC); g_cstamp = 1; }
-    b->nT = 0;                              /* the pages its primitives read are added as they come (bands_dispatch) */
+    b->nT = 0; b->nS = 0;                   /* the pages its primitives read are added as they come (bands_dispatch) */
     g_ctrx = 0;
     g_dirty = 0;
 }
 
 /* The copy a sprite drawn from a copy reads (bands_dispatch): local memory's layout, holding only the texture pages
- * of the last such sprite. Taken once every earlier command is done (so also the last sprite that read it). */
+ * of the last such sprite. One band thread takes it (a CMD_SNAP command) once every earlier command is done (so also
+ * the last sprite that read it), and no thread draws anything after it until it is taken. */
 static uint8_t *g_snap;
-static int snap_begin(int nT) {
+static int snap_ready(void) { return g_snap || (g_snap = (uint8_t *)_aligned_malloc(GS_MEM_SIZE, 64)) != NULL; }
+static void snap_copy(const StateBlk *b) {
     int i;
-    if (!g_snap && !(g_snap = (uint8_t *)_aligned_malloc(GS_MEM_SIZE, 64))) return 0;
-    bands_wait(g_dl_pend);
-    for (i = 0; i < nT; i++) memcpy(g_snap + (size_t)g_lsT[i] * 8192, g_gs_mem + (size_t)g_lsT[i] * 8192, 8192);
-    return 1;
+    for (i = 0; i < b->nS; i++) memcpy(g_snap + (size_t)b->lsT[i] * 8192, g_gs_mem + (size_t)b->lsT[i] * 8192, 8192);
 }
 
 /* the primitive in S.q, drawn with the current block, to the band threads as command seq */
@@ -1222,7 +1224,7 @@ static void bands_dispatch(int type) {
         for (i = 0; i < nZ && !self; i++) { int p = g_lsZ[i]; if (g_mkT[p] == g_stamp || g_mkC[p] == g_cstamp) self = 1; }
         /* A sprite reading its own frame buffer only ahead of where it draws reads, in drawing order, what was there
          * before it: it is drawn by the band threads from a copy of its texture pages (sprite_reads_ahead). */
-        if (self && !(type == 6 && sprite_reads_ahead(d, &S.q[0], &S.q[1], x0, y0, x1, y1) && snap_begin(nT))) serial = 1;
+        if (self && !(type == 6 && sprite_reads_ahead(d, &S.q[0], &S.q[1], x0, y0, x1, y1) && snap_ready())) serial = 1;
     }
     if (serial) {
         /* Drawn whole by one band thread (every row, in order: what one thread drawing everything does), once the
@@ -1263,11 +1265,30 @@ static void bands_dispatch(int type) {
         if (g_lastW[p] > wait) wait = g_lastW[p];
         if (g_trx_on && g_mkX[p] == g_trx_stamp) g_ctrx = 1;
     }
-    if (self) {                             /* everything before it is done and its texture is copied: a block of its own */
+    if (self) {
+        /* A block of its own, reading the copy: first a command that copies its texture pages once every earlier command
+         * is done (one thread, the one furthest ahead), then the sprite, which no thread draws (nor anything after it)
+         * before the copy is taken. The copy reads the pages at that command: a later IMAGE word or transfer waits for it. */
+        uint64_t cp = seq, best = 0;
+        int w = 0;
+        for (i = 0; i < g_nb; i++) if (g_bt[i].done >= best) { best = g_bt[i].done; w = i; }
         state_new();
         b = &g_sb[g_sb_cur];
         d = &b->d;
         b->d.tx.mem = g_snap;
+        b->nS = nT;
+        memcpy(b->lsT, g_lsT, sizeof *g_lsT * (size_t)nT);   /* (its own texture list stays empty: b->nT is 0) */
+        if (g_dl_pend > g_after) g_after = g_dl_pend;
+        g_sb_use[g_sb_cur] = cp;
+        push_cmd(CMD_SNAP, 0, 0, cp, w);
+        for (i = 0; i < nT; i++) {
+            int p = g_lsT[i];
+            if (g_lastR[p] < cp) g_lastR[p] = cp;
+            if (g_trx_on && g_mkX[p] == g_trx_stamp) g_trx_wait = cp;
+        }
+        if (g_dl_pend - g_min_done >= DL_SIZE) bands_wait(g_dl_pend - DL_SIZE + 1);   /* the ring is full */
+        seq = g_dl_pend + 1;
+        g_after = cp;
         nT = 0;                             /* it reads the copy, which no later write touches */
         g_dirty = 1;                        /* the next primitive reads local memory again */
         g_st_snap++;
