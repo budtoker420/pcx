@@ -118,8 +118,10 @@ void dmac_io_wr(uint32_t a, uint32_t v) {
                 int id = (int)((c->chcr >> 28) & 7);
                 c->tag_end = ((c->chcr >> 2) & 3) == 1 && c->qwc && (id == 0 || id == 7);   /* QWC pending: the tag in CHCR was the last read */
             } else if (!(v & CHCR_STR)) c->active = 0;   /* clearing STR stops the transfer */
-            /* the VIF/GIF channels start moving at once: code that starts an upload and calls the VU a few cycles later (without polling) relies on it */
-            if ((v & CHCR_STR) && !(old & CHCR_STR) && ch <= 2 && (g_ctrl & 1) && !(g_enabler & 0x10000)) step(ch, 128);
+            /* the VIF/GIF channels start moving at once: code that starts an upload and calls the VU a few cycles later (without polling) relies on it.
+             * So does IPU_TO (up to the IPU's 8-quadword FIFO): the PAL fighting game starts it and stops it a few instructions later to save
+             * MADR/QWC/TADR and the FIFO count, and restarts it only if that saved state holds data; with nothing moved yet its movie never got any */
+            if ((v & CHCR_STR) && !(old & CHCR_STR) && (ch <= 2 || ch == 4) && (g_ctrl & 1) && !(g_enabler & 0x10000)) step(ch, 128);
             break;
         }
         case 0x10: c->madr = v & ((ch == 8 || ch == 9) ? 0x7FFFFFF0u : 0xFFFFFFF0u); break;   /* the scratchpad channels drop bit 31 (hardware tests) */
