@@ -43,7 +43,11 @@ static int g_dispatch_off;
 static char g_args[MAX_ARGS][256];   /* argv of the program (from the disc's SYSTEM.CNF, or ExecPS2/LoadExecPS2) */
 static int g_argc;
 static uint32_t g_usys[512];    /* SetSyscall: guest code that handles a syscall number (0: the kernel's own) */
-static uint32_t g_osd = 0x00012000u;   /* OSD configuration word: version 1, language English, everything else default */
+/* OSD configuration word (ps2sdk osd_config.h ConfigParam): version 1 (bits 13-15); a Japanese console has language 0
+ * (Japanese) and japLanguage (bit 4) 0, any other English (1, bits 16-20) with japLanguage 1 ("non-japanese");
+ * everything else default (4:3, RGB, no time zone offset) */
+static uint32_t osd_default(void) { return ps2_region() == 'J' ? 0x00002000u : 0x00012010u; }
+static uint32_t g_osd = 0x00012010u;
 static uint32_t g_vsync_f1, g_vsync_f2;   /* SetVSyncFlag: addresses of the flag and the field/time word */
 
 #define STUB_ADDR 0x80001000u
@@ -825,12 +829,14 @@ int ee_syscall(void) {
     }
 }
 
+void ee_kernel_osd_reset(void) { g_osd = osd_default(); }
+
 void ee_kernel_init(void) {
     memset(g_th, 0, sizeof g_th);
     memset(g_sema, 0, sizeof g_sema);
     memset(g_dh, 0, sizeof g_dh); memset(g_dh_n, 0, sizeof g_dh_n);
     memset(g_alarm, 0, sizeof g_alarm); memset(g_usys, 0, sizeof g_usys);
-    g_vsync_f1 = g_vsync_f2 = 0; g_argc = 0; g_osd = 0x00012000u;
+    g_vsync_f1 = g_vsync_f2 = 0; g_argc = 0; g_osd = osd_default();
     g_cur = 0; g_seq = 0; g_ended = 0; g_dispatch_off = 0; g_irq_wait = 0;
     g_heap_end = 0; g_stack_base = 0x01F00000u;
     /* ExitThread stub that thread entry functions return into: li v1,35; syscall */

@@ -100,6 +100,9 @@ int ps2_disc_read(uint32_t lsn, int count, uint8_t *out);   /* count x 2048 byte
 int ps2_disc_find(const char *path, uint32_t *lsn, uint32_t *size);   /* ISO 9660, "\DIR\FILE.EXT;1", case-insensitive, ";1" optional */
 /* rom0: files a program may read from the console ROM that are not modules */
 const uint8_t *ps2_rom0_file(const char *name, uint32_t *size);       /* "ROMVER", "EXTINFO", ...; NULL if absent */
+/* the console's region as ROMVER's region letter: 'A' North America (the default), 'E' Europe, 'J' Japan */
+void ps2_set_region(char r);
+char ps2_region(void);
 
 /* ---- The CDVD drive on the IOP bus: cdvd.c (disc side)
  * Registers at IOP physical 0x1F402000-0x1F4020FF, a = offset (0x00-0xFF). */

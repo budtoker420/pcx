@@ -157,7 +157,7 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 | SBUS handlers, VTLB/V-common handlers (0x0A-0x0F) | missing | accepted and ignored (logged once) |
 | SetSyscall | implemented | logged; a number set to guest code runs that code (kernel-style call: only v0 comes back, COP0 changes stay); how commercial start-up code patches the kernel (0x5A copies code into kernel RAM, 0x5B looks up handlers there) |
 | ExecPS2, LoadExecPS2 | implemented | LoadExecPS2 reads `cdrom0:` files from the disc; the kernel forgets threads, semaphores, handlers, alarms and SetSyscall patches, then starts the new program on a fresh main thread with the given arguments |
-| GetOsdConfigParam, SetOsdConfigParam (0x4B, 0x4A) | implemented | the OSD word is a retail North American console's default (English, version 1) |
+| GetOsdConfigParam, SetOsdConfigParam (0x4B, 0x4A) | implemented | the OSD word is the default of a console of the disc's region (ps2sdk `osd_config.h`): version 1; English with japLanguage 1 (non-Japanese), or for a Japanese disc Japanese with japLanguage 0 |
 | GetGsHParam, GetGsVParam, SetGsHParam, SetGsVParam (0x4C-0x4F) | missing | logged once, return 0; nothing is written to the caller's words |
 | Deci2Call (0x7C) | stub | Open fails (no DECI2 host, programs then skip their DECI2 output), KPuts prints to the console, the rest returns 0 |
 | TLB calls (PutTLBEntry, SetTLBEntry, GetTLBEntry, ProbeTLBEntry and the i-forms: 0x55-0x58), KSeg0, EnableCache, DisableCache (0x60-0x62), PSMode, ExecOSD | stubs | return 0: the TLB and the caches are not modelled (addresses map straight through); ExecOSD ends the run |
@@ -187,9 +187,15 @@ this. File lookup walks ISO 9660 directories (case-insensitive, `;1` optional,
 `cdrom0:` prefix and either slash accepted).
 
 **rom0 files** (`ps2_rom0_file`): ROMVER and EXTINFO only. Values are those of
-a late retail North American model (ROM version 2.20, region A, type C, date
-2005-06-20; EXTINFO carries the same date and version in BCD). Only the layout
-of ROMVER is documented publicly; the contents are plausible, not from a dump.
+a late retail model (ROM version 2.20, type C, date 2005-06-20; EXTINFO carries
+the same date and version in BCD) of the disc's region: ROMVER's region letter
+is E for a SCES/SLES disc, A for SCUS/SLUS, J for SCPS/SLPS/SLPM, and for any
+other prefix E if SYSTEM.CNF says VMODE PAL, else A (assumed); `--ps2-elf`
+programs get A. ps2sdk's libgraph picks PAL when the letter is E. Only the
+console's own answers change: no game code or region check is touched. Only
+the layout of ROMVER is documented publicly; the contents are plausible, not
+from a dump. The CDVD model name (S command 0x17) stays "SCPH-700" for every
+region.
 
 **CDVD drive** (`cdvd.c`), registers at IOP 0x1F402000 as in libcdvd:
 
@@ -210,8 +216,8 @@ of ROMVER is documented publicly; the contents are plausible, not from a dump.
 **Booting a disc** (`ps2_core.c`). `ps2_boot` opens the image, reads
 SYSTEM.CNF (`BOOT2`, `VER`, `VMODE`), loads the BOOT2 program into EE RAM the
 way `--ps2-elf` files are loaded, passes its path as argv[0], and sets the
-video mode (VMODE PAL: mode 3 and 50 Hz frames, anything else NTSC) before the
-program starts. Library entries for PS2 discs now start the PS2 core.
+video mode (VMODE PAL: mode 3 and 50 Hz frames, anything else NTSC) and the
+console region (see rom0 files above) before the program starts. Library entries for PS2 discs now start the PS2 core.
 
 Test disc status: the program loads and runs, answers its own kernel
 patching (SetSyscall), thread, semaphore, SIF and DECI2 calls, requests the

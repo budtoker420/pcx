@@ -149,11 +149,15 @@ int ps2_disc_find(const char *path, uint32_t *lsn, uint32_t *size) {
 
 /* ------------------------------------------------------------ rom0 data
  * There is no console ROM here; the few non-module files programs read from it get values of
- * a retail North American console (a late model, SCPH-7000x class). Only the shape of
+ * a late retail console (SCPH-7000x class) of the disc's region (ps2_set_region). Only the shape of
  * these is documented publicly; the values are plausible, not copied from a dump. */
-/* ROMVER: 4 digits version (2.20), region letter (A = North America), type (C = console),
- * the ROM date YYYYMMDD, then CR LF: 16 bytes */
-static const uint8_t k_romver[16] = { '0', '2', '2', '0', 'A', 'C', '2', '0', '0', '5', '0', '6', '2', '0', 0x0D, 0x0A };
+/* ROMVER: 4 digits version (2.20), region letter (A = North America, E = Europe, J = Japan),
+ * type (C = console), the ROM date YYYYMMDD, then CR LF: 16 bytes. ps2sdk's libgraph
+ * (graph_get_region) picks PAL when the letter is 'E' and NTSC otherwise. */
+static uint8_t k_romver[16] = { '0', '2', '2', '0', 'A', 'C', '2', '0', '0', '5', '0', '6', '2', '0', 0x0D, 0x0A };
+
+void ps2_set_region(char r) { k_romver[4] = (uint8_t)(r == 'E' || r == 'J' ? r : 'A'); }
+char ps2_region(void) { return (char)k_romver[4]; }
 /* EXTINFO: the extension information of the ROM image: date (BCD, little endian) and
  * version (BCD) of the build, the rest zero */
 static const uint8_t k_extinfo[16] = { 0x20, 0x06, 0x05, 0x20, 0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };

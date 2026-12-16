@@ -4,6 +4,7 @@
  * RAM the way the HLE kernel loads an ELF file, with the video mode from
  * VMODE. There is no BIOS (docs/ps2-plan.md). This file and the rest of
  * runtime/ps2/ never include psx.h. */
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -86,7 +87,19 @@ static uint32_t boot_disc(int *pal) {
     }
     if (!boot[0]) { host_fatal("This disc has no SYSTEM.CNF with a BOOT2 line."); return 0; }
     *pal = !_stricmp(vmode, "PAL");
-    LOG("boot: BOOT2 = %s, VER = %s, VMODE = %s", boot, ver, vmode);
+    /* The console reports the region of the disc (only what the console itself says: ROMVER, the OSD
+     * configuration; nothing in the game is changed). The serial in the boot file's name says it: SCES/SLES
+     * Europe, SCUS/SLUS North America, SCPS/SLPS/SLPM Japan (the third letter); any other prefix goes by VMODE,
+     * PAL Europe and otherwise North America (assumed). */
+    {
+        const char *f = boot, *q;
+        for (q = boot; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') f = q + 1;
+        char r = *pal ? 'E' : 'A';
+        if (strlen(f) >= 4) switch (toupper((unsigned char)f[2])) { case 'E': r = 'E'; break; case 'U': r = 'A'; break; case 'P': r = 'J'; break; }
+        ps2_set_region(r);
+        ee_kernel_osd_reset();
+        LOG("boot: BOOT2 = %s, VER = %s, VMODE = %s, console region %c", boot, ver, vmode, r);
+    }
     if (!ps2_disc_find(boot, &lsn, &size) || size < 52 || size > (32u << 20)) { host_fatal("The boot program was not found on the disc."); return 0; }
     uint8_t *elf = malloc((size + 2047) / 2048 * 2048);
     if (!elf || !ps2_disc_read(lsn, (int)((size + 2047) / 2048), elf)) { free(elf); host_fatal("The boot program could not be read from the disc."); return 0; }

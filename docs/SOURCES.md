@@ -243,7 +243,11 @@ psx-spx.
   syscall numbers (SetSyscall, Get/SetOsdConfigParam, ExecPS2,
   LoadExecPS2, SetAlarm, Deci2Call, the TLB, cache and GetCop0 calls) from
   `ee/include/syscallnr.h` and the prototypes in `kernel.h`, with the
-  `osd_config` bit fields.
+  `osd_config` bit fields (japLanguage: 0 Japanese, 1 non-Japanese). The
+  ps2sdk libgraph source (`graph_mode.c`, `graph_get_region`) shows how a
+  program tells the console's region: ROMVER's fifth character 'E' is PAL,
+  anything else NTSC. The letters J (Japan) and A (North America) are from
+  the ConsoleMods wiki's PS2 region table.
 - **SPU2** (R6, `runtime/ps2/spu2.c`): the SPU2 register layout (voice
   parameter, core, voice-address, effect-address and volume registers, ENDX,
   STATX, the IRQ info register at 0x7C2 and the ADMAS register) from the

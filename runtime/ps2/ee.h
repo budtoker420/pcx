@@ -64,6 +64,7 @@ void ee_set_pc(uint32_t pc);
 
 /* ee_kernel.c */
 void ee_kernel_init(void);
+void ee_kernel_osd_reset(void);              /* the OSD configuration of a console of ps2_region() */
 int ee_syscall(void);                           /* the SYSCALL instruction: HLE kernel call (1 = handled) */
 void ee_kernel_exit(int code);
 uint32_t ee_kernel_load_elf(const char *path);  /* 0 on failure, else the entry point */
