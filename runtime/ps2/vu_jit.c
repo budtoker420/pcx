@@ -300,7 +300,8 @@ static int analyse(int unit, uint32_t start, JIns *ins) {
 
 /* ------------------------------------------------------------ code generation */
 /* Registers in generated code: rbx = the Vu, rsi = its data memory, r12 = the cycle limit, r13 = u->cyc (written
- * back before every call), r14d = pairs run so far in this call, r15 = the most pairs this call may run. A block
+ * back before every call), r14d = pairs run so far in this call, r15 = the most pairs this call may run, ebp = 16
+ * times the flag queue's next slot ((pq_head + pq_n) & 15; see "The flag queue" below). A block
  * that ends normally goes straight on to the block at the next address when that one is compiled and current
  * (micro memory cannot change during a call), the cycle budget is not spent and r14 + VU_JIT_MAXLEN <= r15;
  * otherwise it returns through g_exit_pump, which lands the results step() would have landed by then. */
@@ -323,16 +324,36 @@ static void mem_sa(Em *e, int w, unsigned op, int reg, int32_t d) {   /* op reg,
 static void jcc_to(Em *e, int cc, const uint8_t *t) { patch(jcc(e, cc), t); }
 static void jmp_to(Em *e, const uint8_t *t) { patch(jmp(e), t); }
 static void add_r14(Em *e, int n) { e1(e, 0x41); e1(e, 0x83); e1(e, 0xC6); e1(e, (unsigned)n); }
-static void push_all(Em *e) { e1(e, 0x53); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57); }
-static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5B); }
+static void push_all(Em *e) { e1(e, 0x53); e1(e, 0x55); e1(e, 0x56); e1(e, 0x57); e1(e, 0x41); e1(e, 0x54); e1(e, 0x41); e1(e, 0x55); e1(e, 0x41); e1(e, 0x56); e1(e, 0x41); e1(e, 0x57); }
+static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E); e1(e, 0x41); e1(e, 0x5D); e1(e, 0x41); e1(e, 0x5C); e1(e, 0x5F); e1(e, 0x5E); e1(e, 0x5D); e1(e, 0x5B); }
 
 static void mem_bi(Em *e, int w, unsigned op, int reg, int idx, int32_t d) {   /* op reg, [rbx + idx + d] */
     int x = (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0);
     if (x) e1(e, 0x40 | x);
     opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d);
 }
-/* Landing the due results (pump_at) as x64: g_land is called with rdx = the cycle and changes rax, rcx and r8 */
+/* The flag queue. step() lands the results that are due before every pair, one at a time. Generated code lands them
+ * only where something can see the difference (before a pair that reads the flags, and when it returns), so the
+ * queue fills up in between, and it is emptied in batches:
+ * - g_land (called with rdx = the cycle; changes rax, rcx, r8, r10 and r11) walks the due entries with the head and
+ *   the count in registers and works the status out once. Landing MAC values m1..mk one after another leaves
+ *   mac = mk and status = (status & 0xFF0) | any(mk) | (any(m1) | ... | any(mk)) << 6, any() being the four "some
+ *   lane has it" bits: each landing replaces bits 0-3 and only adds to the sticky bits 6-9. And any(m1) | ... |
+ *   any(mk) = any(m1 | ... | mk), so the loop only ORs the values together. CLIP results (rare) go to the clip
+ *   flags one by one, in order; they and the MAC results do not touch the same state.
+ * - A push writes its slot through ebp and counts it; it does not look at the count. That is safe because the count
+ *   is bounded where the code is made (Gen.qb): at most QB_ENTRY entries when a block starts (vu_jit_run and the
+ *   end of every block see to that), one more per instruction that pushes, and when the bound reaches 16 the due
+ *   entries are landed first (q_room). After a landing at cycle c the queue holds only results made in the cycles
+ *   c - 3 to c - 1, at most one each (every one is ready 4 cycles after its pair, and pairs take a cycle each), so
+ *   at most 3; the landing a block makes before going on to the next is at the last pair's cycle and leaves at
+ *   most 4. So the queue is never full at a push and pend_add's overflow case, which the interpreter never reaches
+ *   either, does not arise. */
+#define QB_ENTRY 8
 static uint8_t *g_land;
+static void emit_tail(Em *e) {   /* ebp = 16 * ((pq_head + pq_n) & 15) */
+    ld32(e, RBP, OFF(pq_head)); mem_op(e, 0, 0x03, RBP, OFF(pq_n)); alu_ri(e, 4, RBP, 15); shl_ri(e, RBP, 4);
+}
 static void emit_land_q(Em *e, int c) {   /* Q, when due by cycle c */
     cmp32i8(e, OFF(q_busy), 0); uint8_t *a = jcc(e, CC_E);
     mem_op(e, 1, 0x39, c, OFF(q_rdy)); uint8_t *b = jcc(e, CC_A);              /* q_rdy > c: not yet */
@@ -349,28 +370,46 @@ static void emit_land_p(Em *e, int c) {   /* P, when due by cycle c */
 }
 static void emit_land(Em *e) {
     g_land = e->p;
-    uint8_t *loop = e->p;
     ld32(e, RCX, OFF(pq_n)); test32(e, RCX, RCX); uint8_t *empty = jcc(e, CC_E);
     ld32(e, RAX, OFF(pq_head)); mov32(e, R8, RAX); shl_ri(e, R8, 4);
-    mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); uint8_t *later = jcc(e, CC_A);   /* pq[head].rdy > cycle */
-    alu_ri(e, 0, RAX, 1); alu_ri(e, 4, RAX, 15); st32(e, RAX, OFF(pq_head));
-    alu_ri(e, 5, RCX, 1); st32(e, RCX, OFF(pq_n));
-    mem_bi(e, 0, 0x0FB7, RAX, R8, OFF(pq) + 8);                              /* movzx eax, word [mac] */
+    mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); uint8_t *later = jcc(e, CC_A);   /* pq[head].rdy > cycle: nothing is due */
+    /* eax = head, ecx = count, r8 = 16 * head, r10d = the MAC values landed ORed together, r11d = the last (-1: none) */
+    alu_rr(e, 0x31, R10, R10); movi32(e, R11, 0xFFFFFFFFu);
+    uint8_t *loop = e->p;                                                     /* the entry at r8 is due */
+    alu_ri(e, 0, RAX, 1); alu_ri(e, 4, RAX, 15); alu_ri(e, 5, RCX, 1);
     mem_bi(e, 0, 0x80, 7, R8, OFF(pq) + 10); e1(e, 1);                      /* cmp byte [kind], 1 */
     uint8_t *clip = jcc(e, CC_NE);
-    st32(e, RAX, OFF(mac));
-    mov32(e, RCX, RAX); e1(e, 0xC1); e1(e, 0xE9); e1(e, 2); alu_rr(e, 0x09, RAX, RCX);   /* shr ecx, 2 */
-    mov32(e, RCX, RAX); e1(e, 0xD1); e1(e, 0xE9); alu_rr(e, 0x09, RAX, RCX);             /* shr ecx, 1 */
-    alu_ri(e, 4, RAX, 0x1111);                                                /* bit 4k: nibble k nonzero */
-    e1(e, 0x69); e1(e, 0xC0); e4(e, 0x1248); e1(e, 0xC1); e1(e, 0xE8); e1(e, 12); alu_ri(e, 4, RAX, 15);   /* gathered to bits 0-3 */
-    ld32(e, RCX, OFF(status)); alu_ri(e, 4, RCX, 0xFF0); alu_rr(e, 0x09, RCX, RAX); shl_ri(e, RAX, 6); alu_rr(e, 0x09, RCX, RAX);
+    mem_bi(e, 0, 0x0FB7, R11, R8, OFF(pq) + 8);                             /* movzx r11d, word [mac] */
+    alu_rr(e, 0x09, R10, R11);
+    uint8_t *next = e->p;
+    test32(e, RCX, RCX); uint8_t *done = jcc(e, CC_E);
+    mov32(e, R8, RAX); shl_ri(e, R8, 4);
+    mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); jcc_to(e, CC_BE, loop);
+    patch(done, e->p);
+    st32(e, RAX, OFF(pq_head)); st32(e, RCX, OFF(pq_n));
+    test32(e, R11, R11); uint8_t *nomac = jcc(e, 8);                        /* js: no MAC result among them */
+    st32(e, R11, OFF(mac));
+    /* any() of both at once: the last value in bits 0-15, the OR in bits 16-31. x |= x >> 2, x |= x >> 1 leaves in
+     * bit 4k the OR of nibble k (bits from the upper half only reach bits 14 and 15 of the lower, never a bit 4k);
+     * times 0x1248 gathers bits 0, 4, 8, 12 at 12-15 and bits 16, 20, 24, 28 at 28-31 (no two partial products
+     * meet, so no carries) */
+    shl_ri(e, R10, 16); alu_rr(e, 0x09, R10, R11);
+    mov32(e, RCX, R10); rr(e, 0, 0xC1, 5, RCX); e1(e, 2); alu_rr(e, 0x09, R10, RCX);    /* shr ecx, 2 */
+    mov32(e, RCX, R10); rr(e, 0, 0xC1, 5, RCX); e1(e, 1); alu_rr(e, 0x09, R10, RCX);    /* shr ecx, 1 */
+    alu_ri(e, 4, R10, 0x11111111u);
+    rr(e, 0, 0x69, R10, R10); e4(e, 0x1248);                                             /* imul r10d, r10d, 0x1248 */
+    mov32(e, RAX, R10); rr(e, 0, 0xC1, 5, RAX); e1(e, 12); alu_ri(e, 4, RAX, 15);       /* any(last) */
+    rr(e, 0, 0xC1, 5, R10); e1(e, 28); shl_ri(e, R10, 6);                                /* any(all) << 6 */
+    ld32(e, RCX, OFF(status)); alu_ri(e, 4, RCX, 0xFF0); alu_rr(e, 0x09, RCX, RAX); alu_rr(e, 0x09, RCX, R10);
     st32(e, RCX, OFF(status));
-    jmp_to(e, loop);
-    patch(clip, e->p);
-    mem_bi(e, 0, 0x0FB6, RAX, R8, OFF(pq) + 11);                             /* movzx eax, byte [clip] */
-    ld32(e, RCX, OFF(clip)); shl_ri(e, RCX, 6); alu_rr(e, 0x09, RCX, RAX); alu_ri(e, 4, RCX, 0xFFFFFF); st32(e, RCX, OFF(clip));
-    jmp_to(e, loop);
-    patch(empty, e->p); patch(later, e->p);
+    uint8_t *qp = jmp(e);
+    patch(clip, e->p);                                                        /* clip = (clip << 6 | c) & 0xFFFFFF */
+    mem_bi(e, 0, 0x0FB6, R8, R8, OFF(pq) + 11);                              /* movzx r8d, byte [clip] */
+    mem_op(e, 0, 0xC1, 4, OFF(clip)); e1(e, 6);                              /* shl dword [clip], 6 */
+    mem_op(e, 0, 0x09, R8, OFF(clip));                                       /* or [clip], r8d */
+    mem_op(e, 0, 0x81, 4, OFF(clip)); e4(e, 0xFFFFFF);                       /* and dword [clip], 0xFFFFFF */
+    jmp_to(e, next);
+    patch(empty, e->p); patch(later, e->p); patch(nomac, e->p); patch(qp, e->p);
     emit_land_q(e, RDX);
     emit_land_p(e, RDX);
     e1(e, 0xC3);
@@ -388,13 +427,13 @@ static void emit_pump(Em *e, int c, int obs) {
 
 /* The stack frame of generated code: 32 bytes of shadow space for the calls, the host's MXCSR, a held-back upper
  * result, and xmm6 and xmm7 (the Windows x64 convention has the callee keep them) */
-enum { FR_MX = 0x20, FR_STASH = 0x30, FR_X6 = 0x40, FR_X7 = 0x50, FR_SIZE = 0x60 };
+enum { FR_MX = 0x20, FR_STASH = 0x30, FR_X6 = 0x40, FR_X7 = 0x50, FR_SIZE = 0x68 };
 static void xrsp(Em *e, unsigned pfx, uint32_t op, int x, int32_t d) {   /* op xmm, [rsp + d] */
     sse_op(e, pfx, op, x, RSP); e1(e, 0x84 | ((x & 7) << 3)); e1(e, 0x24); e4(e, (uint32_t)d);
 }
 static void mxcsr_host(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x94); e1(e, 0x24); e4(e, FR_MX); }          /* ldmxcsr [rsp + FR_MX] */
 static void mxcsr_vu(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x97); e4(e, (uint32_t)KOFF(K_MXCSR)); }      /* ldmxcsr [rdi + K_MXCSR] */
-static void prologue(Em *e) {   /* seven pushes and the frame keep rsp 16-byte aligned at the calls */
+static void prologue(Em *e) {   /* eight pushes and the frame keep rsp 16-byte aligned at the calls */
     push_all(e);
     e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, FR_SIZE);
     xrsp(e, 0xF3, MOVDQU_ST, 6, FR_X6); xrsp(e, 0xF3, MOVDQU_ST, 7, FR_X7);
@@ -418,6 +457,7 @@ static void emit_common(void) {
         g_enter[unit] = (EnterFn)(void *)e->p;
         prologue(e);
         mov64(e, R12, RDX); mov64(e, R15, R8); ld64(e, R13, OFF(cyc));
+        emit_tail(e);
         e1(e, 0x45); e1(e, 0x31); e1(e, 0xF6);                   /* xor r14d, r14d */
         movi64(e, RSI, (uint64_t)(uintptr_t)vu_data_mem(unit));
         e1(e, 0x41); e1(e, 0xFF); e1(e, 0xE1);                   /* jmp r9 */
@@ -439,6 +479,7 @@ typedef struct {
     Em e;
     JIns *ins;
     int len, synced, unit;
+    int qb;                               /* the most entries the flag queue can hold at this point */
     uint32_t mask;
     uint8_t *exit_at[VU_JIT_MAXLEN];      /* jump to the exit stub after pair j */
     uint8_t *win;                         /* VU0: the jump taken when an address falls in the VU1 register window */
@@ -449,6 +490,11 @@ typedef struct {
 static void sync_cyc(Gen *g) { if (!g->synced) { st64(&g->e, R13, OFF(cyc)); g->synced = 1; } }
 static void call_u(Gen *g, const void *fn) { sync_cyc(g); mov64(&g->e, RCX, RBX); call(&g->e, fn); }
 static void call_u_imm(Gen *g, const void *fn, uint32_t a) { sync_cyc(g); mov64(&g->e, RCX, RBX); movi32(&g->e, RDX, a); call(&g->e, fn); }
+/* before an instruction that pushes a flag result (r13 = its cycle): with no room for certain, land what is due */
+static void q_room(Gen *g) {
+    if (g->qb >= 16) { call_land(&g->e, R13); g->qb = 3; }
+    g->qb++;
+}
 
 static void set_rdy(Em *e, int r, int lm) {   /* the lanes written by a lower instruction are ready four cycles on */
     e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0x04);           /* lea rdx, [r13 + 4] */
@@ -620,24 +666,13 @@ static int emit_lower(Gen *g, const JIns *in) {
     return 1;
 }
 
-/* pend_add(u, kind, mac, clip, cycle + 4) with eax = mac | kind << 16 | clip << 24 */
+/* pend_add(u, kind, mac, clip, cycle + 4) with eax = mac | kind << 16 | clip << 24: there is room (q_room) */
 static void emit_pend(Em *e) {
-    ld32(e, RCX, OFF(pq_n)); alu_ri(e, 7, RCX, 16); uint8_t *full = jcc(e, CC_E);
-    uint8_t *push = e->p;
-    ld32(e, RDX, OFF(pq_head)); alu_rr(e, 0x01, RDX, RCX); alu_ri(e, 4, RDX, 15); shl_ri(e, RDX, 4);
     e1(e, 0x49); e1(e, 0x8D); e1(e, 0x4D); e1(e, 0x04);                         /* lea rcx, [r13 + 4] */
-    mem_bi(e, 1, 0x89, RCX, RDX, OFF(pq));
-    mem_bi(e, 0, 0x89, RAX, RDX, OFF(pq) + 8);
+    mem_bi(e, 1, 0x89, RCX, RBP, OFF(pq));
+    mem_bi(e, 0, 0x89, RAX, RBP, OFF(pq) + 8);
+    alu_ri(e, 0, RBP, 16); alu_ri(e, 4, RBP, 0xF0);
     mem_op(e, 0, 0xFF, 0, OFF(pq_n));                                           /* inc dword [pq_n] */
-    uint8_t *done = jmp(e);
-    /* a full queue (no reader since 16 results): land what is due by now (no instruction in between reads it), then
-     * push; if nothing was due, pend_add lands the oldest */
-    patch(full, e->p);
-    mov32(e, R9, RAX); call_land(e, R13); mov32(e, RAX, R9);
-    ld32(e, RCX, OFF(pq_n)); alu_ri(e, 7, RCX, 16); jcc_to(e, CC_NE, push);
-    mov32(e, RDX, RAX); mov64(e, RCX, RBX); mov64(e, R8, R13);
-    call(e, (const void *)vu_jx_pend);
-    patch(done, e->p);
 }
 /* xmm r to vf[fd] (the lanes in lm; fd > 0), ready four cycles on */
 static void emit_vf_store(Em *e, int r, int fd, int lm, int tmp) {
@@ -646,8 +681,10 @@ static void emit_vf_store(Em *e, int r, int fd, int lm, int tmp) {
     set_rdy(e, fd, lm);
 }
 /* CLIP: x, y, z of fs against +|w| and -|w| of ft, compared as sign-magnitude integers (exponent 0 is zero) */
-static void emit_clip(Em *e, uint32_t hi) {
+static void emit_clip(Gen *g, uint32_t hi) {
+    Em *e = &g->e;
     int ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
+    q_room(g);
     xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0));
     xrm(e, 0x66, MOVD, 1, RBX, OFF_VF(ft, 3)); xrri(e, 0x66, PSHUFD, 1, 1, 0);
     x66(e, MOVDQA, 2, 0); xk(e, 0x66, PAND, 2, K_ABS);
@@ -757,6 +794,7 @@ static int emit_fmac(Gen *g, const JIns *in) {
         return 1;
     }
     int r;
+    q_room(g);   /* changes no xmm register */
     if (kind == UK_ADD || kind == UK_SUB) {
         if (kind == UK_SUB) kop(e, PXOR, 1, K_SIGN);
         fm_add(e, 0, 1, 1, 2, 3, 6, 7);
@@ -798,6 +836,7 @@ static void emit_slow(Gen *g) {
             e1(e, 0x4C); e1(e, 0x8D); e1(e, 0x84); e1(e, 0x24); e4(e, FR_STASH);                     /* lea r8, [rsp + FR_STASH] */
             call(e, (const void *)vu_jx_up_stash);
         } else call(e, vu_jx_up_fn(g->slow[i].hi));
+        emit_tail(e);   /* the routine pushed its flags itself */
         jmp_to(e, g->slow[i].back);
     }
 }
@@ -817,7 +856,7 @@ static int emit_upper(Gen *g, const JIns *in) {
     if (!g_sse41) return 0;
     if (emit_fmac(g, in)) return 1;
     if (in->tmp || f < 0x3C) return 0;
-    if (sh == 7 && c == 3) { emit_clip(e, hi); return 1; }
+    if (sh == 7 && c == 3) { emit_clip(g, hi); return 1; }
     if (sh == 7 && c == 1) {                                                         /* ABS */
         if (ft) { xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0)); xk(e, 0x66, PAND, 0, K_ABS); emit_vf_store(e, 0, ft, lm, 1); }
         return 1;
@@ -833,6 +872,12 @@ static void emit_chain(Gen *g, const JIns *in, uint32_t next) {
     cmp64(e, R13, R12); jcc_to(e, CC_AE, g_exit_pump);
     e1(e, 0x41); e1(e, 0x8D); e1(e, 0x46); e1(e, VU_JIT_MAXLEN);    /* lea eax, [r14 + VU_JIT_MAXLEN] */
     cmp64(e, RAX, R15); jcc_to(e, CC_A, g_exit_pump);
+    if (g->qb > QB_ENTRY) {   /* the next block starts with at most QB_ENTRY results in the queue */
+        cmp32i8(e, OFF(pq_n), QB_ENTRY); uint8_t *ok = jcc(e, CC_BE);
+        e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0xFF);       /* lea rdx, [r13 - 1]: the last pair's cycle */
+        call_land(e, RDX);
+        patch(ok, e->p);
+    }
     if (in->dslot) {
         ld32(e, RAX, OFF(pc));
         movi64(e, RCX, (uint64_t)(uintptr_t)g_tab[g->unit]);
@@ -857,14 +902,19 @@ static void emit_pair(Gen *g, int j) {
     for (int k = 0; k < in->nchk; k++) { ld64(e, RAX, OFF_RDY(in->chk_reg[k], in->chk_lane[k])); cmp64(e, RAX, R13); cmova64(e, R13, RAX); }
     if (in->nd.qw) { cmp32i8(e, OFF(q_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(q_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
     if (in->nd.pw) { cmp32i8(e, OFF(p_busy), 0); uint8_t *p = jcc(e, CC_E); ld64(e, RAX, OFF(p_rdy)); cmp64(e, RAX, R13); cmova64(e, R13, RAX); patch(p, e->p); }
-    if (in->obs) emit_pump(e, R13, in->obs);
+    if (in->obs) {
+        emit_pump(e, R13, in->obs);
+        if (((in->obs & OBS_FLAGS) || (in->obs & (OBS_Q | OBS_P)) == (OBS_Q | OBS_P)) && g->qb > 3) g->qb = 3;   /* the flags were landed */
+    }
     /* the pair */
     int stashed = 0;
     if (!in->up_nop) {
         if (emit_upper(g, in)) stashed = in->tmp;
-        else {
+        else {   /* a C routine: it pushes its flag result, if it has one, itself (held back: vu_jx_up_commit does) */
             const void *fn = in->tmp ? NULL : vu_jx_up_fn(in->hi);
+            q_room(g);
             call_u_imm(g, fn ? fn : in->tmp ? (const void *)vu_jx_up_tmp : (const void *)vu_jx_up, in->hi);
+            if (!in->tmp) emit_tail(e);
         }
     }
     if (!in->lo_nop && !emit_lower(g, in)) {
@@ -873,7 +923,7 @@ static void emit_pair(Gen *g, int j) {
         call_u_imm(g, (const void *)vu_jx_lo, in->lo);
         if (host) mxcsr_vu(e);
     }
-    if (in->tmp) { if (stashed) emit_unstash(e, in->hi); else call_u(g, (const void *)vu_jx_up_commit); }
+    if (in->tmp) { if (stashed) emit_unstash(e, in->hi); else { call_u(g, (const void *)vu_jx_up_commit); emit_tail(e); } }
     if (in->ibit) st32i(e, OFF(i), in->lo);
     if (in->dslot) {   /* the branch before decided where to go */
         movi32(e, RAX, next);
@@ -914,6 +964,7 @@ static const void *generate(int unit, JIns *ins, int len, uint8_t *buf) {
     Gen g;
     memset(&g, 0, sizeof g);
     g.e.p = buf; g.ins = ins; g.len = len; g.unit = unit; g.mask = unit ? 0x7FF : 0x1FF;
+    g.qb = QB_ENTRY;
     Em *e = &g.e;
     for (int j = 0; j < len; j++) emit_pair(&g, j);
     /* exit stubs: the state step() would leave after pair j */
@@ -1019,9 +1070,10 @@ static void jit_selftest(void) {
                     Gen g;
                     memset(&g, 0, sizeof g);
                     g.e.p = g_code + g_code_used; g.unit = 1; g.mask = 0x7FF;
+                    g.qb = 16;   /* the queue may be full: every entry is due and is landed first */
                     Em *e = &g.e;
                     uint8_t *fn = e->p;
-                    prologue(e); ld64(e, R13, OFF(cyc));
+                    prologue(e); ld64(e, R13, OFF(cyc)); emit_tail(e);
                     JIns in;
                     memset(&in, 0, sizeof in);
                     in.hi = hi; in.tmp = (uint8_t)tmp;
@@ -1148,6 +1200,10 @@ static int check_block(Vu *u, JBlock *b, uint64_t limit, uint32_t maxpairs) {
 int vu_jit_run(Vu *u, uint64_t limit, uint32_t maxpairs) {
     int unit = u->unit;
     uint32_t pc = u->pc & (unit ? 0x7FF : 0x1FF);
+    /* generated code counts on at most QB_ENTRY flag results in the queue; every way here leaves at most 4 (a pair
+     * and a block's exit land what is due by the pair's cycle, a start and a macro operation land everything), so
+     * this only guards a state from elsewhere: landing what the last pair would have, or the interpreter */
+    if (u->pq_n > QB_ENTRY) { vu_jx_pump(u, u->cyc - 1); if (u->pq_n > QB_ENTRY) return 0; }
     JBlock *b = g_tab[unit][pc];
     if (!b || b->epoch != g_epoch[unit]) {
         b = find(unit, pc);

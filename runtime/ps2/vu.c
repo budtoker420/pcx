@@ -656,7 +656,6 @@ void vu_jx_up(Vu *u, uint32_t hi) { UpRes r; upper_exec(u, hi, &r); upper_commit
 static UpRes g_jx_tmp;   /* an upper result held back while the lower instruction of its pair reads or writes the same register */
 void vu_jx_up_tmp(Vu *u, uint32_t hi) { upper_exec(u, hi, &g_jx_tmp); }
 void vu_jx_up_commit(Vu *u) { upper_commit(u, &g_jx_tmp, u->cyc + 4); }
-void vu_jx_pend(Vu *u, uint32_t w, uint64_t cyc) { pend_add(u, (int)(w >> 16) & 255, w & 0xFFFF, (int)(w >> 24), cyc + 4); }
 void vu_jx_lo(Vu *u, uint32_t lo) { uint32_t t; lower_exec(u, lo, &t); }
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc) {
     uint32_t t = 0;

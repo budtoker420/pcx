@@ -47,7 +47,6 @@ void vu_jx_up(Vu *u, uint32_t hi);             /* upper instruction, result writ
 void vu_jx_up_tmp(Vu *u, uint32_t hi);         /* upper instruction, result held until vu_jx_up_commit */
 void vu_jx_up_commit(Vu *u);
 void vu_jx_lo(Vu *u, uint32_t lo);             /* lower instruction other than a branch */
-void vu_jx_pend(Vu *u, uint32_t w, uint64_t cyc);  /* pend_add: w = MAC | kind << 16 | clip << 24, ready at cyc + 4 */
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc);/* a branch at pc: sets br_pending/br_target when taken */
 const void *vu_jx_up_fn(uint32_t hi);          /* a four-lane routine (Vu *, uint32_t hi) for the upper instruction, or NULL */
 enum { UK_ADD, UK_SUB, UK_MUL, UK_MADD, UK_MSUB, UK_MAX, UK_MINI, UK_ITOF, UK_FTOI };   /* vu_jx_up_decode's kinds */
