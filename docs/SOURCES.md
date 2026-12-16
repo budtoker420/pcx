@@ -225,6 +225,11 @@ psx-spx.
   <https://themaister.net/blog/2024/07/03/playstation-2-gs-emulation-the-final-frontier-of-vulkan-compute-emulation/>):
   pixel centres on integer coordinates, top-left triangle rule, texel centres
   at +0.5, points snap to the nearest pixel. Facts only, no code.
+- **PCSX2 GS discussion #5604, "TEX1 MTBA Info"**
+  (<https://github.com/PCSX2/pcsx2/discussions/5604>): where MTBA puts mip
+  levels 1-3 (packed after level 0, the texture taken as square at its width,
+  TBW as (1 << TW) / 64), from test programs; with worked addresses. Facts
+  only, no code.
 - **jbit.net, "Pixel-Perfect Sprites on the PS2"**
   (<https://jbit.net/Pixel_Perfect_Sprites_on_the_PS2/>): pixel centre at .0,
   texel centre at .5, sprites leave out the right column and bottom row

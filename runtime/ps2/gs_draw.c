@@ -146,6 +146,25 @@ static void tex_setup(Tex *t, int c) {
         t->mbp[4 + i] = (uint32_t)((S.mip2[c] >> (i * 20)) & 0x3FFF);
         t->mbw[4 + i] = (int)((S.mip2[c] >> (14 + i * 20)) & 63);
     }
+    if ((t1 >> 9) & 1) {
+        /* MTBA (TEX1 bit 9, ps2tek: "automatic calculation of mipmap levels 1-3"): levels 1-3 lie one after another
+         * straight after level 0 instead of where MIPTBP1 says. The public PCSX2 GS discussion #5604 (test programs
+         * posted there): the texture is taken as square at its width (TW), TBW as (1 << TW) / 64, each level starts at
+         * the previous one's base plus its size in whole blocks (128x128 CT32 at 0: 256, 320, 336, widths 1, 1, 1;
+         * 32x32 T4: +2, +1, +1 blocks); depth formats do not use it; a 1024-wide texture does not work with it (taken
+         * as MIPTBP1 staying in use: assumed). Formats stored in 32-bit pixels (T8H, T4HL, T4HH) take 32 bits a
+         * texel (assumed). */
+        int bits = t->psm == GS_PSMT4 ? 4 : t->psm == GS_PSMT8 ? 8 : (t->psm == GS_PSMCT16 || t->psm == GS_PSMCT16S) ? 16 : 32;
+        if ((t->psm & 0x30) != 0x30 && t->tw < 10) {
+            int w = 1 << t->tw;
+            uint32_t bp = t->mbp[0];
+            for (i = 1; i <= 3; i++) {
+                bp += (uint32_t)(((int64_t)w * w * bits / 8 + 255) / 256);
+                w = w > 1 ? w >> 1 : 1;
+                t->mbp[i] = bp & 0x3FFF; t->mbw[i] = w >= 64 ? w / 64 : 1;
+            }
+        }
+    }
     t->ta0 = (int)(S.texa & 255); t->aem = (int)((S.texa >> 15) & 1); t->ta1 = (int)((S.texa >> 32) & 255);
     t->indexed = psm_indexed(t->psm);
     t->mem = g_gs_mem;
@@ -268,6 +287,8 @@ static __forceinline int tex_pick(const Tex *t, double q, int *lvl, int *bil, in
     if (mmin < 2) { *lvl = 0; *bil = mmin == 1; return 1; }
     l = lod >= 7.0 ? 7 : (int)lod;
     if (l >= t->mxl) { *lvl = t->mxl; *bil = mmin >= 4; return 1; }
+    /* the *_MIPMAP_NEAREST filters (2, 4) take the level by truncating the LOD; whether the console rounds instead (the
+     * OpenGL rule of the same-named filters) is not in any GS documentation in reach: console test booked */
     if (mmin == 2 || mmin == 4) { *lvl = l; *bil = mmin == 4; return 1; }
     *lvl = l; *bil = mmin == 5; *fr = (int)((lod - l) * 16.0);
     return 2;
