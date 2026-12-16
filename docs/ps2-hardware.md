@@ -75,10 +75,10 @@ not included in this repository).
 | Feature | Status | Notes |
 | --- | --- | --- |
 | COUNT, MODE, COMP, HOLD (timers 0 and 1) | implemented | COUNT follows executed cycles, so polling sees it move; HOLD is never loaded (no SBUS interrupt) |
-| Clock select: bus (147.456 MHz), bus/16, bus/256, HBLANK | implemented | NTSC: 262 lines of 9370 bus cycles; the line count restarts each frame |
+| Clock select: bus (147.456 MHz), bus/16, bus/256, HBLANK | implemented | NTSC: 262 lines of 9370 bus cycles, PAL: 312 lines of 9436 (ps2tek Timers); the line count restarts each frame |
 | Count enable, zero return, compare and overflow flags (write 1 clears), edge-triggered interrupts on INTC 9-12 | implemented | the handler runs at the end of the current slice |
 | Gate (HBLANK/VBLANK, modes 0-3) | partial | the HBLANK gate is a pulse per line (modes 1-3 reset each line, mode 0 counts always); the VBLANK level changes once per frame |
-| PAL timing | missing | NTSC numbers only |
+| PAL timing | implemented | the line length follows the video mode set with SetGsCrt (mode 3: PAL, 50 frames/s of 312 lines; anything else NTSC); so do HSINT and kernel alarm ticks. VESA and DTV modes use the NTSC numbers (assumed); the IOP root counters' HBLANK source is still NTSC |
 
 ## FPU (COP1)
 
@@ -152,7 +152,7 @@ undefined (ER1) or ignores them (OFFSET, BASE, MSKPATH3).
 | Semaphores: Create/Delete/Signal/Wait/Poll/ReferSemaStatus | implemented | |
 | INTC handlers: AddIntcHandler(2), RemoveIntcHandler, EnableIntc, DisableIntc | implemented | ordering (front, back, relative) and "a negative result ends the chain" per the tests; only VBLANK (causes 2, 3) ever fires |
 | DMAC handlers: AddDmacHandler, RemoveDmacHandler, EnableDmac/DisableDmac (and the i-forms) | implemented | ordering and the negative-result rule per the tests; the status bit is cleared after the handlers run |
-| Alarms: SetAlarm, ReleaseAlarm (and the i-forms) | implemented | a tick is one horizontal line (18743 EE cycles); the handler runs once, from `ee_kernel_run`, between slices |
+| Alarms: SetAlarm, ReleaseAlarm (and the i-forms) | implemented | a tick is one horizontal line (18743 EE cycles; PAL 18872, 9436 bus cycles per ps2tek); the handler runs once, from `ee_kernel_run`, between slices |
 | Timer 3 handler set with SetSyscall(0x12C) (ps2sdk `InitAlarm`'s alarm patch: SetAlarm etc. as syscalls 0xFC-0xFF) | implemented | it replaces the kernel's INTC 12 handler: when timer 3's compare interrupt fires it runs as an interrupt handler (no EnableIntc needed: the kernel owns INTC 12); the syscall -8 (ResumeIntrDispatch) that ends each user-mode callback jumps back into it. With the patch from ps2sdk's libkernel a 100-line alarm fired 2371 cycles late (a timer interrupt reaches the kernel at the end of its 20000-cycle slice), alarms came in time order and a released one did not fire; before, no alarm ever fired |
 | SBUS handlers, VTLB/V-common handlers (0x0A-0x0F) | missing | accepted and ignored (logged once) |
 | SetSyscall | implemented | logged; a number set to guest code runs that code (kernel-style call: only v0 comes back, COP0 changes stay); how commercial start-up code patches the kernel (0x5A copies code into kernel RAM, 0x5B looks up handlers there) |

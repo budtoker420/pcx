@@ -249,9 +249,10 @@ static uint32_t kernel_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2
     return result;
 }
 
-/* ---- alarms: SetAlarm(ticks, handler, common); a tick is one horizontal line (about 15.7 kHz) */
+/* ---- alarms: SetAlarm(ticks, handler, common); a tick is one horizontal line: about 15.7 kHz in NTSC, 9436 bus
+ * cycles = 18872 EE cycles in PAL (ps2tek Timers), as the video mode set with SetGsCrt says */
 #define MAX_ALARMS 64
-#define ALARM_TICK 18743
+#define ALARM_TICK (g_gs_vmode == 3 ? 18872 : 18743)
 typedef struct Alarm { int used; int64_t left; uint32_t func, common, ticks; } Alarm;
 static Alarm g_alarm[MAX_ALARMS];
 

@@ -121,7 +121,7 @@ tables published in psx-spx; they are not code:
   only run, not disassembled or copied.
   DMAC and timers (e_dmac.c, e_timer.c): ps2tek's DMAC and Timers pages
   gave the register layouts, D_STAT write semantics, tag IDs, CPCOND formula,
-  timer modes and the NTSC line length. The recorded results of
+  timer modes and the NTSC and PAL line lengths. The recorded results of
   dma/dmac, dma/spr and kernel/ee/interrupt/dmac_order settled what the
   page leaves open: SADR masking, MADR bit 31 on the scratchpad channels,
   interleave skipping on the memory side (and the 8-bit SQWC fields), TADR

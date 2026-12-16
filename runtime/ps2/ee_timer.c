@@ -4,13 +4,16 @@
  * (INTC bits 9-12).
  *
  * Sources: ps2tek "Timers" (register layout, clock selects, gate bits, flags,
- * edge-triggered interrupts, NTSC line length of 9370 bus cycles) and ps2sdk
- * public headers (interrupt cause numbers).
+ * edge-triggered interrupts, scanline lengths: NTSC 9370 and PAL 9436 bus
+ * cycles, 262 and 312 scanlines per frame) and ps2sdk public headers
+ * (interrupt cause numbers).
  *
  * Timing: the bus clock is 147.456 MHz = EE clock / 2; clock select 1 divides
- * that by 16 and 2 by 256; HBLANK is one pulse per scanline. NTSC: 262
- * scanlines per frame, 9370 bus cycles = 18740 EE cycles per scanline. The
- * line counter restarts at the start of every video frame (timer_vblank(0)).
+ * that by 16 and 2 by 256; HBLANK is one pulse per scanline. The scanline
+ * follows the video mode the program set with SetGsCrt (g_gs_vmode): PAL
+ * (mode 3) 9436 bus cycles = 18872 EE cycles, anything else the NTSC 9370 =
+ * 18740 (the VESA and DTV modes are not modelled). The line counter restarts
+ * at the start of every video frame (timer_vblank(0)).
  * The counters follow the EE's executed cycles between calls to timer_run, so
  * a program polling COUNT sees it move smoothly.
  *
@@ -25,7 +28,8 @@
 #include "ps2_state.h"
 #include "gs_priv.h"
 
-#define EE_PER_LINE 18740     /* NTSC: 9370 bus cycles */
+/* EE cycles per scanline: NTSC 9370 bus cycles, PAL 9436 (ps2tek Timers) */
+static int ee_per_line(void) { return g_gs_vmode == 3 ? 18872 : 18740; }
 
 typedef struct Tm { uint32_t count, mode, comp, hold, acc; } Tm;
 static Tm g_tm[4];
@@ -65,9 +69,10 @@ static void count_ticks(int n, uint32_t k) {
 }
 
 static void advance(int ee) {
+    int per_line = ee_per_line();
     g_line_acc += ee;
-    int lines = g_line_acc / EE_PER_LINE;
-    g_line_acc %= EE_PER_LINE;
+    int lines = g_line_acc / per_line;
+    g_line_acc %= per_line;
     if (lines) gs_priv_hsync();                        /* the GS's HSINT: one per line, so several lines in one call are one event */
     for (int n = 0; n < 4; n++) {
         Tm *t = &g_tm[n];
