@@ -55,7 +55,9 @@ static void mem_init(void) {
     if (g_init) return;
     g_init = 1;
     /* Z layouts: the colour layouts with the block number XOR 24 (both halves
-     * of the page swapped); 16S depth has its own table */
+     * of the page swapped); 16S depth has its own table (k_blk16sz), which is
+     * NOT CT16S XOR 24 (its rows 2-3 and 4-5 are swapped against that). No
+     * public source for it was found: assumed, console test booked. */
     for (r = 0; r < 4; r++) for (c = 0; c < 8; c++) g_blk32z[r][c] = k_blk32[r][c] ^ 24;
     for (r = 0; r < 8; r++) for (c = 0; c < 4; c++) g_blk16z[r][c] = k_blk16[r][c] ^ 24;
     fmt_set(GS_PSMCT32, K32, &k_blk32[0][0]);

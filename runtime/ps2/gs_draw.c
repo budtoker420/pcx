@@ -656,6 +656,10 @@ static __forceinline void frag(const Draw *d, int x, int y, uint32_t z, int r, i
     }
 textured:
     if (d->fge) {
+        /* ps2tek gives ((F * C) >> 8) + (((255 - F) * FOGCOL) >> 8) and also says F = 0xFF leaves the colour unchanged,
+         * which that formula does not (C - 1). Taken literally it darkened nearly every pixel of the NTSC test disc by
+         * about 1 a channel (up to 17 over the three channels where fogged layers stack), so the 256 - F form stays
+         * until a console test settles it (assumed; docs/ps2-hardware.md, Fog) */
         cv[0] = (f * cv[0] + (256 - f) * d->fogr) >> 8;
         cv[1] = (f * cv[1] + (256 - f) * d->fogg) >> 8;
         cv[2] = (f * cv[2] + (256 - f) * d->fogb) >> 8;
