@@ -770,6 +770,28 @@ the triangle builds 4.5%. The NTSC test disc's gameplay (1500 frames from a save
 boot (4200 frames) 47.2 -> 53.3; main thread CPU the same. Shots and end states (GS memory included) byte-identical at
 2 and 6 band threads. A software prefetch of the frame and depth lines ahead gave nothing (not memory-bound).
 
+Sprite rows two pixels at a time (`spr_row_v`, the vector path above: a CT32 frame buffer without fog, from a decoded
+box). That stage's sprites are all one setting: Z16 GEQUAL, modulate with TCC, (Cs-Cd)*As+Cd with COLCLAMP, an alpha
+test that fails into an RGB-only write. Per pixel the old path re-read every setting from the set-up (its stores
+could alias them) and ran one long chain from the texels to the store. All exact:
+
+| Step | Why it gives the same result |
+| --- | --- |
+| A row is done in two passes: first every pixel's texture colour (cs's R, G, B and the fragment alpha av in the top byte) into a row buffer, then the tests, blend and writes | the first pass reads only the decoded box and has no side effects (also for pixels the tests then drop); cs is 0-255 in every lane, so the byte pack keeps it |
+| Both passes take two pixels at once in the 16-bit lanes (0-3 one pixel, 4-7 the next): the bilinear halves added per pixel, the blend's A, B, C and D per pixel's lanes (C = av is the pixel's own alpha lane, C = the old alpha its old pixel's) | lane by lane the same arithmetic; the two pixels are different frame words and different depth words (a command drawn by every band thread has one-to-one layouts, and a depth buffer sharing pages with the frame buffer shares its layout), so reading both before writing either reads what one at a time reads; each pixel still writes its frame word before its depth word |
+| The bilinear sum as (16-wv) * h(v0) + wv * h(v1), h(v) = a*(16-wu) + b*wu the texel row's horizontal sum, the last two texel rows' h kept per sprite (neighbouring pixel rows of a magnified texture read the same texel rows) | the same integer; h is at most 4080 and the sum at most 65280, exact in unsigned 16-bit lanes |
+| Frame and depth offsets from 32-bit copies of the layout tables (block * 256 + byte), the page part shared by an even-aligned pair: (page part << 8 + entry) & 0x3FFFFF | row_off's sum modulo 2^32, cut to its 22 bits; the low byte cannot carry into the block |
+| Every setting read into locals once per row; compiled per depth class, per blend (the common (Cs-Cd)*C+Cd or any) and plain (no DATE, FBMSK, FBA) or not | the same decisions; an odd first or last pixel goes through `frag` |
+
+Pairs run at the same time from the steam-stage save state (both start orders), 200 frames, on a loaded machine:
+2 band threads 5.1 -> 6.6 VBlanks/s, GS thread busy 207-211 -> 149-151 ms per VBlank, band threads busy 402-410 ->
+288-294 ms per VBlank; 6 band threads 8.1 -> 9.8 VBlanks/s, GS thread 113 -> 86 ms, band threads 526-531 -> 379-381
+ms. Cycles per sprite pixel of that setting (rdtsc around each command, builds run at the same time) against the
+old path in the same run: the pairs and passes -16%, with the kept texel rows -29 to -36%, with the 32-bit tables and
+the plain variant -36%; a software prefetch 32 pixels ahead was again slower. Shots (the steam stage, the PAL attract
+demo to frame 3400, the NTSC disc's boot and gameplay) byte-identical at 2 and 6 band threads, and so are the end
+states but for the CDVD clock bytes the PAL disc reads (they differ between two runs of one build too).
+
 ## Save states (`runtime/ps2/ps2_state.c`)
 
 Not hardware: a snapshot of the whole emulated machine at a frame boundary (the end of `host_present`), so a test can

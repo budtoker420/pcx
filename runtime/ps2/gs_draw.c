@@ -320,6 +320,9 @@ typedef struct {
     __m128i col;                    /* the sprite's colour: R, G, B, A in the low four 16-bit lanes (for frag's spm 3) */
     const uint16_t *fl, *zl;        /* for spm 3 and 4, the current row: its line of the frame and depth layout tables */
     uint32_t fpg, zpg;              /* and the block number of its first page (row_off) */
+    const uint32_t *fl32, *zl32;    /* for spr_row_v: the same lines of the 32-bit tables (loc32) */
+    uint32_t *wb;                   /* for spr_row_v: the row's texture colours (per column) */
+    __m128i *hb[2]; int hk[2];      /* spr_hrow's last two texel rows and their offsets (-1: none) */
 } SprTex;
 
 /* surf_off_sh for a pixel of a row whose line of the layout table (l) and first page's block number (pg: the base plus
@@ -370,6 +373,7 @@ typedef struct {
     int bsel;                       /* the blend's A, B and D selections as A * 9 + B * 3 + D (3, "0", counted as 2) */
     int vec, fbaor;                 /* frag's colour steps can run in vector lanes (spm 3 and 4); 0x80 with FBA */
     uint8_t acode[256];             /* with vec: what a fragment of each alpha writes (AC_ bits, acode_build) */
+    const uint32_t *fl32, *zl32;    /* with vec: the frame and depth layout tables as 32-bit entries (loc32), or NULL */
     int dm[16];
     Surf fs, zs;                    /* the frame buffer and the depth buffer */
     Tex tx;
@@ -383,6 +387,7 @@ typedef struct {
 #define AC_NOZ 8
 #define AC_BLEND 16
 static void acode_build(Draw *d);
+static const uint32_t *loc32(const Surf *s);
 
 static void draw_setup(Draw *d) {
     uint64_t at = (S.prmodecont & 1) ? S.prim : S.prmode;
@@ -417,7 +422,7 @@ static void draw_setup(Draw *d) {
     if (d->tme) tex_setup(&d->tx, c);
     d->fbaor = d->fba ? 0x80 : 0;
     d->vec = d->tme && !d->fge && (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32);
-    if (d->vec) acode_build(d);
+    if (d->vec) { acode_build(d); d->fl32 = loc32(&d->fs); d->zl32 = loc32(&d->zs); }
 }
 
 /* ---- the pixel pipeline ---- */
@@ -448,6 +453,23 @@ static inline int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
  * (the access width, fb_decode, fb_encode, the destination alpha bit, the dither, the depth mask) and have the same page
  * shape (64x32 pixels for the 32-bit ones, 64x64 for the 16-bit ones); only their layout table differs, and that comes
  * from the surface. So the class's first format stands for all of them. */
+/* A layout table (Surf.loc) as 32-bit entries, block * 256 + byte: for an offset that is the entry plus the page part
+ * shifted left 8, cut to 22 bits (row_off's sum; the nibble bit is 0 in every frame and depth layout). Built once per
+ * table by the dispatching thread (draw_setup) and never changed; NULL when there is no room. */
+static struct { const uint16_t *loc; uint32_t *t; } g_l32[16];
+static const uint32_t *loc32(const Surf *s) {
+    int i, j, n;
+    uint32_t *t;
+    if (!s->loc) return NULL;
+    for (i = 0; i < 16 && g_l32[i].loc; i++) if (g_l32[i].loc == s->loc) return g_l32[i].t;
+    if (i == 16) return NULL;
+    n = 1 << (s->pw_sh + s->ph_sh);
+    if (!(t = (uint32_t *)malloc((size_t)n * sizeof *t))) return NULL;
+    for (j = 0; j < n; j++) t[j] = ((uint32_t)(s->loc[j] >> 9) << 8) | (s->loc[j] & 255u);
+    g_l32[i].t = t; g_l32[i].loc = s->loc;
+    return t;
+}
+
 static int fk_of(int psm) {
     switch (psm) {
     case GS_PSMCT32: case GS_PSMZ32: return 1;
@@ -714,6 +736,159 @@ textured:
     }
     if (ZK != 1 && pass_z && !d->zmsk) surf_wr_at(&d->zs, zpsm, zo, z);
 }
+/* A row of texels' horizontal bilinear sums for a sprite's columns 0..kb (and one more when that is an odd count):
+ * a * (16 - wu) + b * wu per channel (at most 255 * 16), with a, b the texels at u0, u1 of texel row v (an offset in
+ * the decoded box), two columns per vector. sample_level's sum a*(16-wu)*(16-wv) + b*wu*(16-wv) + c*(16-wu)*wv +
+ * d*wu*wv is (16 - wv) * h(v0) + wv * h(v1): the same integer. Neighbouring pixel rows of a magnified texture read the
+ * same texel rows, so the last two rows worked out are kept (sp->hk, reset per sprite). other: the row the caller
+ * also needs, kept. */
+static const __m128i *spr_hrow(SprTex *sp, int v, int other, int kb) {
+    const uint32_t *const tc = sp->tc + v;
+    const int *const u0 = sp->u0, *const u1 = sp->u1;
+    const __m128i *const wq = sp->wq, zr = _mm_setzero_si128();
+    __m128i *h;
+    int s, k;
+    if (sp->hk[0] == v) return sp->hb[0];
+    if (sp->hk[1] == v) return sp->hb[1];
+    s = sp->hk[0] == other ? 1 : 0;
+    h = sp->hb[s]; sp->hk[s] = v;
+    for (k = 0; k <= kb; k += 2) {
+        const int k1 = k < kb ? k + 1 : k;
+        __m128i p0 = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)tc[u0[k]]), _mm_cvtsi32_si128((int)tc[u1[k]])), zr), wq[k]);
+        __m128i p1 = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)tc[u0[k1]]), _mm_cvtsi32_si128((int)tc[u1[k1]])), zr), wq[k1]);
+        _mm_store_si128(h + (k >> 1), _mm_add_epi16(_mm_unpacklo_epi64(p0, p1), _mm_unpackhi_epi64(p0, p1)));
+    }
+    return h;
+}
+
+/* frag's spm 3 and 4 (FK 1) for the pixels xa..xb of a sprite row (column k = x - x0), in two passes. The first works
+ * out each pixel's texture colour as frag does (spr_sample_v and the texture function) into sp->wb[k]: the R, G, B of
+ * cs and the fragment's alpha av in the top byte (cs is 0-255 in every lane). That needs nothing from memory but the
+ * decoded box, so it is done for every pixel of the row, two at a time in 16-bit lanes (0-3 the first pixel's, 4-7
+ * the second's; the bilinear sum's two halves added per pixel), also for pixels the tests then drop (no side effects).
+ * The second pass is the rest of frag, again two pixels at a time: the destination alpha and depth tests, acode[av],
+ * the blend on each pixel's lanes (C = av is that pixel's alpha lane, C = the old alpha its old pixel's), the writes.
+ * The two pixels are different words of the frame buffer and of the depth buffer (a command drawn by every band thread
+ * has one-to-one layouts, and a depth buffer sharing pages with the frame buffer shares its layout, so a pixel's depth
+ * word is never the other pixel's frame word), so reading both before writing either reads what frag reads; each
+ * pixel writes its frame word before its depth word, as frag does. Every setting is read into locals once (frag read
+ * them from the set-up per pixel, as its stores could alias them). An odd first or last pixel goes to frag. P: plain, no
+ * destination alpha test, frame mask or FBA (constants). */
+static __forceinline void spr_row_v(const Draw *d, SprTex *sp, int x0, int xa, int xb, int y, uint32_t z, int a, int f, int SPM, int ZK, int P) {
+    uint8_t *const mem = g_gs_mem;
+    uint32_t *const wb = sp->wb;
+    const int tfx = d->tx.tfx, tcc = d->tx.tcc;
+    const __m128i zr = _mm_setzero_si128(), m255 = _mm_set1_epi16(255), ca = _mm_set1_epi16((short)a);
+    int x, k;
+    if ((d->scanmsk == 2 && !(y & 1)) || (d->scanmsk == 3 && (y & 1))) return;
+    if (d->zte && d->ztst == 0) return;     /* frag_tests drops every fragment */
+    {   /* the first pass */
+        const uint32_t *const tc = sp->tc;
+        const int *const u0 = sp->u0, bil = sp->bil, v0 = sp->v0;
+        const __m128i col = _mm_unpacklo_epi64(sp->col, sp->col), wv0 = sp->wv0, wv1 = sp->wv1;
+        const __m128i mrgb = _mm_setr_epi16(-1, -1, -1, 0, -1, -1, -1, 0);
+        const int kb = xb - x0;
+        const __m128i *h0 = NULL, *h1 = NULL;
+        if (bil) { h0 = spr_hrow(sp, sp->v0, sp->v1, kb); h1 = spr_hrow(sp, sp->v1, sp->v0, kb); }
+        for (k = xa - x0; k <= kb; k += 2) {
+            __m128i T, cs, av;
+            if (!bil) {
+                const int k1 = k < kb ? k + 1 : k;  /* an odd last pixel: the pair is that pixel twice */
+                T = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)tc[v0 + u0[k]]), _mm_cvtsi32_si128((int)tc[v0 + u0[k1]])), zr);
+            } else {   /* (16 - wv) * h0 + wv * h1: at most 4080 * 16 = 65280, exact in unsigned 16-bit lanes */
+                const __m128i a0 = _mm_loadu_si128(h0 + (k >> 1)), a1 = _mm_loadu_si128(h1 + (k >> 1));
+                T = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a0, wv0), _mm_mullo_epi16(a1, wv1)), 8);
+            }
+            /* frag's cs and av: av is lane 3 of cs with modulate and TCC, of T with decal or highlight2 and TCC,
+             * min(t3 + A, 255) (clamp255: neither is negative) with highlight and TCC, A without TCC */
+            if (tfx == 0) cs = _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(T, col), 7), m255);
+            else if (tfx == 1) cs = T;
+            else cs = _mm_min_epi16(_mm_add_epi16(_mm_srli_epi16(_mm_mullo_epi16(T, col), 7), ca), m255);
+            av = !tcc ? ca : tfx == 0 ? cs : tfx == 2 ? _mm_min_epi16(_mm_add_epi16(T, ca), m255) : T;
+            cs = _mm_or_si128(_mm_and_si128(cs, mrgb), _mm_andnot_si128(mrgb, av));
+            _mm_storel_epi64((__m128i *)(wb + k), _mm_packus_epi16(cs, cs));
+        }
+    }
+    x = xa;
+    if (x & 1) { frag(d, x, y, z, 0, 0, 0, a, f, 0.0, 0.0, 1.0, 0.0, 0.0, sp, SPM, x - x0, 1, ZK, 1); x++; }
+    {   /* the second pass, from an even x: a pair is in one 64-pixel column of pages, so it shares the page part of the
+         * offset; its two words are its line's entries (lf/lz, loc32) plus that part, cut to 22 bits (row_off) */
+        const uint32_t *const lf = sp->fl32, *const lz = sp->zl32;
+        const uint32_t fpg = sp->fpg, zpg = sp->zpg;
+        const int wold = d->wold, date = P ? 0 : d->date, datm = d->datm;
+        const int ztest = ZK != 1 && d->zte && d->ztst != 1, zgt = d->ztst == 3;
+        const int ac = d->ac, aa = SPM == 4 ? 0 : d->aa, ab = SPM == 4 ? 1 : d->ab, ad = SPM == 4 ? 1 : d->ad, clamp = d->clamp;
+        const uint32_t fbmsk = P ? 0u : d->fbmsk, fbaor = P ? 0u : (uint32_t)d->fbaor << 24;
+        const uint8_t *const acode = d->acode;
+        const uint32_t zz = z & (ZK == 2 ? 0xFFFFFFFFu : ZK == 3 ? 0xFFFFFFu : 0xFFFFu);
+        const __m128i cfix = _mm_set1_epi16((short)d->afix);
+        for (; x < xb; x += 2) {
+            const uint32_t g = (uint32_t)(x >> 6) * 32, i = (uint32_t)x & 63;
+            const uint32_t bf = (fpg + g) << 8, fo0 = (bf + lf[i]) & 0x3FFFFFu, fo1 = (bf + lf[i + 1]) & 0x3FFFFFu;
+            uint32_t o0 = 0, o1 = 0, zo0 = 0, zo1 = 0, w0, w1, r0, r1, mask;
+            int p0 = 1, p1 = 1, c0, c1;
+            __m128i wv, pb;
+            k = x - x0;
+            if (wold) { o0 = *(const uint32_t *)(mem + fo0); o1 = *(const uint32_t *)(mem + fo1); }
+            if (date) { p0 = (int)(o0 >> 31) == datm; p1 = (int)(o1 >> 31) == datm; }
+            if (ZK != 1) {
+                const uint32_t bz = (zpg + g) << 8;
+                zo0 = (bz + lz[i]) & 0x3FFFFFu; zo1 = (bz + lz[i + 1]) & 0x3FFFFFu;
+                if (ztest) {
+                    uint32_t q0, q1;
+                    if (ZK == 4) { q0 = *(const uint16_t *)(mem + zo0); q1 = *(const uint16_t *)(mem + zo1); }
+                    else {
+                        q0 = *(const uint32_t *)(mem + zo0); q1 = *(const uint32_t *)(mem + zo1);
+                        if (ZK == 3) { q0 &= 0xFFFFFFu; q1 &= 0xFFFFFFu; }
+                    }
+                    if (zgt) { p0 &= zz > q0; p1 &= zz > q1; } else { p0 &= zz >= q0; p1 &= zz >= q1; }
+                }
+            }
+            if (!(p0 | p1)) continue;
+            w0 = wb[k]; w1 = wb[k + 1];
+            c0 = p0 ? acode[w0 >> 24] : AC_DROP;
+            c1 = p1 ? acode[w1 >> 24] : AC_DROP;
+            wv = _mm_loadl_epi64((const __m128i *)(wb + k));
+            pb = wv;
+            if ((c0 | c1) & AC_BLEND) {
+                const __m128i cs = _mm_unpacklo_epi8(wv, zr);
+                const __m128i cd = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128((int)o0), _mm_cvtsi32_si128((int)o1)), zr);
+                __m128i cc, A, B, D, df, rs;
+                if (ac == 0) cc = _mm_shufflehi_epi16(_mm_shufflelo_epi16(cs, 0xFF), 0xFF);   /* av */
+                else if (ac == 1) cc = _mm_shufflehi_epi16(_mm_shufflelo_epi16(cd, 0xFF), 0xFF);   /* the old pixel's alpha */
+                else cc = cfix;
+                A = aa == 0 ? cs : (aa == 1 ? cd : zr);
+                B = ab == 0 ? cs : (ab == 1 ? cd : zr);
+                D = ad == 0 ? cs : (ad == 1 ? cd : zr);
+                df = _mm_sub_epi16(A, B);
+                rs = _mm_add_epi16(_mm_or_si128(_mm_srli_epi16(_mm_mullo_epi16(df, cc), 7), _mm_slli_epi16(_mm_mulhi_epi16(df, cc), 9)), D);
+                pb = _mm_packus_epi16(clamp ? rs : _mm_and_si128(rs, m255), zr);
+            }
+            /* the colour written: R, G, B (blended or not) and av | FBA's bit in the top byte (w's top byte is av) */
+            r0 = (c0 & AC_BLEND) ? (((uint32_t)_mm_cvtsi128_si32(pb) & 0xFFFFFFu) | (w0 & 0xFF000000u)) : w0;
+            r1 = (c1 & AC_BLEND) ? (((uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(pb, 4)) & 0xFFFFFFu) | (w1 & 0xFF000000u)) : w1;
+            if (!(c0 & (AC_DROP | AC_NOFB))) {
+                mask = fbmsk | ((c0 & AC_RGB) ? 0xFF000000u : 0u);
+                *(uint32_t *)(mem + fo0) = ((r0 | fbaor) & ~mask) | (o0 & mask);
+            }
+            if (ZK != 1 && !(c0 & (AC_DROP | AC_NOZ))) {
+                if (ZK == 4) *(uint16_t *)(mem + zo0) = (uint16_t)zz;
+                else if (ZK == 3) { uint32_t *q = (uint32_t *)(mem + zo0); *q = (*q & 0xFF000000u) | zz; }
+                else *(uint32_t *)(mem + zo0) = zz;
+            }
+            if (!(c1 & (AC_DROP | AC_NOFB))) {
+                mask = fbmsk | ((c1 & AC_RGB) ? 0xFF000000u : 0u);
+                *(uint32_t *)(mem + fo1) = ((r1 | fbaor) & ~mask) | (o1 & mask);
+            }
+            if (ZK != 1 && !(c1 & (AC_DROP | AC_NOZ))) {
+                if (ZK == 4) *(uint16_t *)(mem + zo1) = (uint16_t)zz;
+                else if (ZK == 3) { uint32_t *q = (uint32_t *)(mem + zo1); *q = (*q & 0xFF000000u) | zz; }
+                else *(uint32_t *)(mem + zo1) = zz;
+            }
+        }
+    }
+    if (x == xb) frag(d, x, y, z, 0, 0, 0, a, f, 0.0, 0.0, 1.0, 0.0, 0.0, sp, SPM, x - x0, 1, ZK, 1);
+}
 
 /* ---- primitives ---- */
 typedef struct { double r, g, b, a, f, z, s, t, q, u, v; } Attr;
@@ -726,6 +901,8 @@ typedef struct {
     double cs[2048], cu[2048];
     int su0[2048], su1[2048], swu[2048], rv0[2048], rv1[2048], rwv[2048];   /* draw_sprite's per-column and per-row lookups */
     __m128i swq[2048];
+    uint32_t sww[2048 + 2];         /* spr_row_v's row of texture colours (a pair may run one past the last column) */
+    __m128i shb[2][1024];           /* spr_hrow's two texel rows */
     uint32_t *tc;                   /* its decoded box (TC_MAX texels, allocated when first needed) */
 } Band;
 static uint8_t g_rowown[2048];   /* the thread that draws each row (rows past 2047 are outside every scissor) */
@@ -992,7 +1169,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                         mode = 2;
                     }
                 }
-                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
+                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0]; sp.hb[1] = bd->shb[1]; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
                 sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
                 fk = fk_of(d->fpsm); zk = zk_of(d);
                 for (py = y0; py <= y1; py++) {
@@ -1013,6 +1190,18 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                         if (d->vec && zk) {
                             row_base(&d->fs, py, &sp.fl, &sp.fpg);
                             if (zk >= 2) row_base(&d->zs, py, &sp.zl, &sp.zpg);
+                            if (d->fl32 && (zk < 2 || d->zl32)) {
+                                /* plain: no destination alpha test, frame mask or FBA */
+                                const int pl = !d->date && !d->fbmsk && !d->fba;
+                                sp.fl32 = d->fl32 + (sp.fl - d->fs.loc);
+                                sp.zl32 = zk >= 2 ? d->zl32 + (sp.zl - d->zs.loc) : NULL;
+#define SPR_V2(SPM, ZK) if (pl) spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 1); else spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 0); break
+#define SPR_V(SPM) switch (zk) { case 1: SPR_V2(SPM, 1); case 2: SPR_V2(SPM, 2); case 3: SPR_V2(SPM, 3); default: SPR_V2(SPM, 4); } break
+                                if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_V(4); }
+                                SPR_V(3);
+#undef SPR_V
+#undef SPR_V2
+                            }
                             if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_ZK(4, 1); }
                             SPR_ZK(3, 1);
                         }

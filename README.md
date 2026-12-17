@@ -57,7 +57,10 @@ modes.
   of large blended sprites from a reduced copy of the frame every picture, and
   run at about 15 VBlanks per second on a quiet machine with the default 6 GS
   drawing threads (about 1 to 2.5 under load before the sprite fill work); the
-  GS threads are the limit there, at about 53 ms per VBlank.
+  GS threads are the limit there, at about 53 ms per VBlank. Drawing sprite
+  rows two pixels at a time since cut the GS threads' time there by about 28%
+  (measured under load: 8.1 to 9.8 VBlanks per second with 6 threads); a new
+  quiet-machine figure is still to be taken.
 
 ps2autotests (real-console results): 54 of 55 programs match. The other one,
 the vector unit's elementary functions, matches 222 of its 223 lines; one result
