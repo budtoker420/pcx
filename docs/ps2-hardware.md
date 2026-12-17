@@ -790,7 +790,17 @@ ms. Cycles per sprite pixel of that setting (rdtsc around each command, builds r
 old path in the same run: the pairs and passes -16%, with the kept texel rows -29 to -36%, with the 32-bit tables and
 the plain variant -36%; a software prefetch 32 pixels ahead was again slower. Shots (the steam stage, the PAL attract
 demo to frame 3400, the NTSC disc's boot and gameplay) byte-identical at 2 and 6 band threads, and so are the end
-states but for the CDVD clock bytes the PAL disc reads (they differ between two runs of one build too).
+states but for the CDVD clock bytes the PAL disc reads (they differ between two runs of one build too). Reading the
+whole row's frame and depth words in a first loop and blending and writing in a second (more reads in flight) was
+clearly slower (-16% more cycles) and is not in.
+
+Triangle texels (`tex_sample`): compiled per texture format (the page shape and access width as constants, the CLUT
+or TEXA expansion chosen once; gs_mem.c's pages are 64x32 for the 32-bit layouts, 64x64 for the 16-bit ones, 128x64
+for PSMT8, 128x128 for PSMT4), and a bilinear sample's two `ifloor`s and two weights converted together in SSE2
+double lanes (cvttpd truncates as cvttsd2si does, INT_MIN out of range; the compare and the - 1 are ifloor's). About
+-8% of the triangles' time in the steam stage; NTSC gameplay (pairs at the same time, 1500 frames, 2 band threads)
+band threads busy 45.2 -> 43.0 and 41.7 -> 39.3 ms per VBlank, VBlanks/s the same (the EE is the limit there). Shots
+and end states as above.
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 

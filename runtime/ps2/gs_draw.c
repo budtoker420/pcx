@@ -257,23 +257,46 @@ static __forceinline void bilerp_any(uint32_t pa, uint32_t pb, uint32_t pc, uint
         o[c] = (a[c] * (16 - wu) * (16 - wv) + b[c] * wu * (16 - wv) + cc[c] * (16 - wu) * wv + d[c] * wu * wv) >> 8;
 }
 
-static __forceinline void sample_level(const Tex *t, int lvl, double u, double v, int bilinear, int o[4]) {
+/* texel_at for a texture format known at the call (PSM; -1 any): the same read, with the page shape and the access
+ * width of that format as constants (gs_mem.c's K32 64x32, K16 64x64, K8 128x64, K4 128x128 pixel pages) */
+#define TPW(P) ((P) == GS_PSMT8 || (P) == GS_PSMT4 ? 7 : 6)
+#define TPH(P) ((P) == GS_PSMT4 ? 7 : ((P) == GS_PSMT8 || (P) == GS_PSMCT16 || (P) == GS_PSMCT16S || (P) == GS_PSMZ16 || (P) == GS_PSMZ16S) ? 6 : 5)
+static __forceinline uint32_t texel_k(const Tex *t, int lvl, int iu, int iv, int PSM) {
+    const Surf *s = &t->ms[lvl];
+    uint32_t raw;
+    if (PSM < 0) return texel_at(t, lvl, iu, iv);
+    raw = surf_rd_at(t->mem, s, PSM, s->loc ? surf_off_sh(s, iu, iv, TPW(PSM), TPH(PSM)) : 0);
+    if (PSM == GS_PSMT8 || PSM == GS_PSMT4 || PSM == GS_PSMT8H || PSM == GS_PSMT4HL || PSM == GS_PSMT4HH) return t->clutx[raw];
+    return expand_px(t, PSM, raw);
+}
+
+/* ifloor of two values at once, and (int)((x - ifloor(x)) * 16.0) of each: the same conversions (cvttpd truncates as
+ * cvttsd2si does, out of range or NaN giving INT_MIN; the compare is ifloor's) */
+static __forceinline void ifloor2_frac16(double u, double v, int *iu, int *iv, int *wu, int *wv) {
+    const __m128d x = _mm_set_pd(v, u);
+    __m128i i = _mm_cvttpd_epi32(x), w;
+    const __m128i lt = _mm_shuffle_epi32(_mm_castpd_si128(_mm_cmplt_pd(x, _mm_cvtepi32_pd(i))), 0x08);
+    i = _mm_add_epi32(i, _mm_andnot_si128(_mm_cmpeq_epi32(i, _mm_set1_epi32(INT_MIN)), lt));   /* - 1 where x < i, i not INT_MIN */
+    w = _mm_cvttpd_epi32(_mm_mul_pd(_mm_sub_pd(x, _mm_cvtepi32_pd(i)), _mm_set1_pd(16.0)));
+    *iu = _mm_cvtsi128_si32(i); *iv = _mm_cvtsi128_si32(_mm_shuffle_epi32(i, 1));
+    *wu = _mm_cvtsi128_si32(w); *wv = _mm_cvtsi128_si32(_mm_shuffle_epi32(w, 1));
+}
+
+static __forceinline void sample_level_k(const Tex *t, int lvl, double u, double v, int bilinear, int o[4], int PSM) {
     if (lvl) { double sc = 1.0 / (double)(1 << lvl); u *= sc; v *= sc; }   /* level 0: sc is 1.0, multiplying changes nothing */
     if (!bilinear) {
-        unpack_px(texel_px(t, lvl, ifloor(u), ifloor(v)), o);
+        unpack_px(texel_k(t, lvl, wrap_coord(ifloor(u), t->w[lvl], t->wms, t->minu, t->maxu), wrap_coord(ifloor(v), t->h[lvl], t->wmt, t->minv, t->maxv), PSM), o);
     } else {
-        double fu = u - 0.5, fv = v - 0.5;
-        int iu = ifloor(fu), iv = ifloor(fv);
-        int wu = (int)((fu - iu) * 16.0), wv = (int)((fv - iv) * 16.0);
-        /* each of the two columns and two rows is wrapped once for the four texels (the same coordinates) */
-        int u0 = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu), u1 = wrap_coord(iu + 1, t->w[lvl], t->wms, t->minu, t->maxu);
-        int v0 = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv), v1 = wrap_coord(iv + 1, t->h[lvl], t->wmt, t->minv, t->maxv);
-        bilerp_any(texel_at(t, lvl, u0, v0), texel_at(t, lvl, u1, v0), texel_at(t, lvl, u0, v1), texel_at(t, lvl, u1, v1), wu, wv, o);
+        int iu, iv, wu, wv;
+        ifloor2_frac16(u - 0.5, v - 0.5, &iu, &iv, &wu, &wv);
+        {   /* each of the two columns and two rows is wrapped once for the four texels (the same coordinates) */
+            int u0 = wrap_coord(iu, t->w[lvl], t->wms, t->minu, t->maxu), u1 = wrap_coord(iu + 1, t->w[lvl], t->wms, t->minu, t->maxu);
+            int v0 = wrap_coord(iv, t->h[lvl], t->wmt, t->minv, t->maxv), v1 = wrap_coord(iv + 1, t->h[lvl], t->wmt, t->minv, t->maxv);
+            bilerp_any(texel_k(t, lvl, u0, v0, PSM), texel_k(t, lvl, u1, v0, PSM), texel_k(t, lvl, u0, v1, PSM), texel_k(t, lvl, u1, v1, PSM), wu, wv, o);
+        }
     }
 }
 
-/* The mip level and filter a fragment with this Q reads: 1 for one level (*lvl, bilinear when *bil), 2 for levels
- * *lvl and *lvl + 1 blended with weight *fr (sixteenths). */
 static __forceinline int tex_pick(const Tex *t, double q, int *lvl, int *bil, int *fr) {
     double lod;
     int mmin = t->mmin, l;
@@ -294,14 +317,29 @@ static __forceinline int tex_pick(const Tex *t, double q, int *lvl, int *bil, in
     return 2;
 }
 
-static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
+static __forceinline void tex_sample_k(const Tex *t, double u, double v, double q, int o[4], int PSM) {
     int lvl, bil, fr = 0;
-    if (tex_pick(t, q, &lvl, &bil, &fr) == 1) { sample_level(t, lvl, u, v, bil, o); return; }
+    if (tex_pick(t, q, &lvl, &bil, &fr) == 1) { sample_level_k(t, lvl, u, v, bil, o, PSM); return; }
     {
         int a[4], b[4], c;
-        sample_level(t, lvl, u, v, bil, a);
-        sample_level(t, lvl + 1, u, v, bil, b);
+        sample_level_k(t, lvl, u, v, bil, a, PSM);
+        sample_level_k(t, lvl + 1, u, v, bil, b, PSM);
         for (c = 0; c < 4; c++) o[c] = (a[c] * (16 - fr) + b[c] * fr) >> 4;
+    }
+}
+/* compiled per texture format */
+static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
+    switch (t->psm) {
+    case GS_PSMCT32: tex_sample_k(t, u, v, q, o, GS_PSMCT32); break;
+    case GS_PSMCT24: tex_sample_k(t, u, v, q, o, GS_PSMCT24); break;
+    case GS_PSMCT16: tex_sample_k(t, u, v, q, o, GS_PSMCT16); break;
+    case GS_PSMCT16S: tex_sample_k(t, u, v, q, o, GS_PSMCT16S); break;
+    case GS_PSMT8: tex_sample_k(t, u, v, q, o, GS_PSMT8); break;
+    case GS_PSMT4: tex_sample_k(t, u, v, q, o, GS_PSMT4); break;
+    case GS_PSMT8H: tex_sample_k(t, u, v, q, o, GS_PSMT8H); break;
+    case GS_PSMT4HL: tex_sample_k(t, u, v, q, o, GS_PSMT4HL); break;
+    case GS_PSMT4HH: tex_sample_k(t, u, v, q, o, GS_PSMT4HH); break;
+    default: tex_sample_k(t, u, v, q, o, -1); break;
     }
 }
 
