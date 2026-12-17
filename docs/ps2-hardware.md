@@ -748,8 +748,9 @@ it holds, or a per-context or texture register the drawing does not use at the t
 counts as one only when an entry differs) and passes each primitive through
 a ring to `PCX_GS_THREADS` band threads (default two fewer than the processors, at most 6; `1` keeps the single-thread
 path). Every band thread reads every primitive in order and draws only the rows whose 8-row strip it owns (strip `s`
-belongs to thread `s mod N`), so each pixel is drawn by one thread in the original order. Nothing about the console
-changes; the output is byte for byte the same for any thread count.
+belongs to thread `s mod N` to begin with; strips then move between threads, see below), so each pixel is drawn by one
+thread at a time in the original order. Nothing about the console changes; the output is byte for byte the same for any
+thread count.
 
 That holds as long as no thread touches memory another thread writes at the same time. Tracked per 8 KB page. A wait
 between primitives ("waits for" below) is carried by the later command and made by the band threads: none draws it, or
@@ -775,7 +776,7 @@ set-up blocks, a full ring) makes it wait itself.
 
 `PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time and how much of it they spent
 waiting for each other, the GS thread's time waiting for them, primitives, the GS thread's waits, commands carrying a
-wait, primitives drawn by one thread alone and sprites drawn from a copy.
+wait, primitives drawn by one thread alone, sprites drawn from a copy and strips moved between band threads.
 
 The waits between primitives moved from the GS thread to the band threads: in gameplay about 20 a VBlank had the GS
 thread drain up to 2000 queued commands (a sprite reading the target the previous primitive drew, a depth page last
@@ -873,6 +874,42 @@ double lanes (cvttpd truncates as cvttsd2si does, INT_MIN out of range; the comp
 -8% of the triangles' time in the steam stage; NTSC gameplay (pairs at the same time, 1500 frames, 2 band threads)
 band threads busy 45.2 -> 43.0 and 41.7 -> 39.3 ms per VBlank, VBlanks/s the same (the EE is the limit there). Shots
 and end states as above.
+
+Strips move between band threads (`band_steal`, `band_give`, `bands_home`). A drain (the GS thread waiting at a
+host-to-local transfer or CLUT load, the EE at the read-out) ends when the slowest band thread is done, and the threads
+did not end together: with 6 threads a 448-row picture is 56 strips, so threads 0 and 1 own 10 and the rest 9 (their busy
+time ran 8-12% above the others' in the PAL fighting game's heavy effect stage), and on a shared machine the threads do
+not run at the same speed anyway. While the GS thread or the EE waits for the band threads, a band thread with nothing
+to draw asks the thread furthest behind for strips. That thread answers between two commands: the lower half of the
+strips it owns in the next command it draws (none when it owns fewer than two there, or the taker is more than 256
+commands ahead). From that command on the strips are the taker's: the taker draws their part of the commands up to
+where it is, then keeps them. Exact: for any command each strip belongs to one thread, and the giver has drawn every
+command before the one it gives from, so each pixel is still drawn in command order by one thread at a time. A thread's
+published count never claims more than it has drawn: the taker lowers its count to the giver's before it asks, follows
+the giver's count (read before the answer) while it waits, and counts from the strips' first command while it catches
+up; the giver answers before it publishes a count past that command. Once every band thread has drawn everything handed
+over, the GS thread puts each strip back on thread `s mod N` before its next primitive: kept, the moved strips left the
+NTSC test disc's gameplay with its band threads waiting for each other twice as long (about 280 instead of 140 ms per
+second at 4 threads) and 1-2% slower.
+
+Pairs run at the same time from the heavy-stage save state (both start orders, 300 frames; another emulator was running
+on the machine): 6 band threads 9.45 -> 10.62 and 9.30 -> 10.46 VBlanks/s (+12%), GS thread 93-94 -> 80 ms per VBlank,
+the EE's wait for the GS 82-83 -> 68 ms; 4 threads 9.13 -> 9.76 and 8.52 -> 9.37, GS thread 98-106 -> 91-96 ms, the EE's
+wait 89-96 -> 81-86 ms; 2 threads 6.76 -> 6.95 and 7.31 -> 7.45, the EE's wait 137 -> 133 and 124 -> 120 ms. The band
+threads' summed busy time is the same. The NTSC test disc's gameplay (1500 frames from a save state, 4 threads, 4
+pairs) the same: 38.32/38.14, 38.11/38.16, 38.03/38.16, 34.83/35.10 VBlanks/s. Shots (the heavy stage, the PAL attract
+demo to frame 3400, the NTSC disc's boot and gameplay) and the end states' GS sections byte-identical at 2 and 6 band
+threads (6 three times).
+
+Measured and not in: strips of 4 rows instead of moving strips (6 threads 9.27/9.23 -> 9.10/9.17 VBlanks/s, band threads
+busy 2% more: every row's set-up and the kept texel rows cost more than the evener split gives); a strip moved one at a
+time and kept (+5% at 6 threads, but the NTSC gameplay 2% slower). Render-to-CLUT: the heavy stage draws into a page and
+loads a CLUT from it in the next command, about 14 times a second, and each load waited for every band thread (11% of
+the GS thread's time, with the band threads busy meanwhile). Handing the load and its expansion to a band thread instead
+(a command that waits only for the writers of its pages) is not in: a build that did not wait at all (inexact, an upper
+bound) gave no gain (6 threads 11.96/11.83 -> 11.83/11.70 VBlanks/s, 2 threads 7.08/6.95 -> 7.05/6.95), and the
+deferred version queued about 10000 loads a second (every load after a deferred one until the band threads caught up),
+each a wait between the band threads, and was slower.
 
 ## Save states (`runtime/ps2/ps2_state.c`)
 

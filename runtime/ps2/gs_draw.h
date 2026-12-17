@@ -104,4 +104,4 @@ void gs_bands_trx_begin(int dir, int psm, uint32_t bp, int bw, int x0, int y0, i
 void gs_bands_trx_write(void);
 void gs_bands_flush(void);                                 /* the dispatching thread: hand over what is written */
 long long gs_bands_sync(void);                           /* returns the QPC ticks it waited */
-void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_ms, long long *cmds, long long *waits, long long *deps, long long *serial, long long *snap);
+void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_ms, long long *cmds, long long *waits, long long *deps, long long *serial, long long *snap, long long *moved);

@@ -931,11 +931,16 @@ static __forceinline void spr_row_v(const Draw *d, SprTex *sp, int x0, int xa, i
 /* ---- primitives ---- */
 typedef struct { double r, g, b, a, f, z, s, t, q, u, v; } Attr;
 
-/* The rows one drawing thread draws (see "several drawing threads" below): all of them, or the rows whose strip
- * belongs to thread w. Also the thread's own scratch space. */
+/* The rows one drawing thread draws (see "several drawing threads" below): all of them, or the rows of the strips
+ * it owns (own: its own table, or while it catches up a strip it was given, a table of that strip alone). Also the
+ * thread's own scratch space. */
 #define TC_MAX (256 * 1024)          /* texels in a band thread's decoded box (draw_sprite) */
+#define BAND_SH 3                   /* strips of 8 rows: a multiple of the 2 rows of a 64-byte column, so no cache line is shared */
+#define NSTRIP (2048 >> BAND_SH)
 typedef struct {
     int all, w;
+    const uint8_t *own;             /* per strip: 1 when this thread draws it (ob, or one) */
+    uint8_t ob[NSTRIP], one[NSTRIP];
     double cs[2048], cu[2048];
     int su0[2048], su1[2048], swu[2048], rv0[2048], rv1[2048], rwv[2048];   /* draw_sprite's per-column and per-row lookups */
     __m128i swq[2048];
@@ -943,8 +948,7 @@ typedef struct {
     __m128i shb[2][1024];           /* spr_hrow's two texel rows */
     uint32_t *tc;                   /* its decoded box (TC_MAX texels, allocated when first needed) */
 } Band;
-static uint8_t g_rowown[2048];   /* the thread that draws each row (rows past 2047 are outside every scissor) */
-static inline int band_row(const Band *bd, int y) { return bd->all || g_rowown[y] == bd->w; }
+static inline int band_row(const Band *bd, int y) { return bd->all || bd->own[y >> BAND_SH]; }   /* (y is 0-2047) */
 
 /* FK, ZK: frag's format classes (constants at the call, 0 for any) */
 static __forceinline void emit_pxk(const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud, int FK, int ZK) {
@@ -961,7 +965,7 @@ static void emit_px(const Draw *d, int x, int y, const Attr *A, const Vtx *flat,
 
 /* a point or a line pixel: only when its row is this thread's (a row outside 0-2047 is outside every scissor) */
 static void emit(const Band *bd, const Draw *d, int x, int y, const Attr *A, const Vtx *flat, int gouraud) {
-    if (!bd->all && ((unsigned)y > 2047u || g_rowown[y] != bd->w)) return;
+    if (!bd->all && ((unsigned)y > 2047u || !bd->own[y >> BAND_SH])) return;
     emit_px(d, x, y, A, flat, gouraud);
 }
 
@@ -1278,7 +1282,8 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  * The thread that applies the register writes (gs_thread.c, or the main thread with PCX_GS_THREAD=0) sets up the
  * drawing state once (draw_setup into a set-up block, shared read-only by every primitive drawn until a register it
  * depends on changes) and hands each primitive to PCX_GS_THREADS band threads through a ring of commands. Every band thread goes through every command in order but draws only the rows it owns: the screen is
- * cut into strips of 8 rows and strip s belongs to thread s mod N. Each pixel is therefore drawn by one thread, in
+ * cut into strips of 8 rows and strip s belongs to thread s mod N to begin with (a strip can then move to another
+ * thread from a given command on: band_steal). Each pixel is therefore drawn by one thread at a time, in
  * the same order as before, and the result is the same as one thread drawing everything, as long as no thread reads
  * or writes memory that another thread writes while they run. What the threads touch is tracked per 8 KB page of
  * local memory (512 pages):
@@ -1311,9 +1316,10 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
 #include <windows.h>
 #include <intrin.h>
 
-#define BAND_SH 3                   /* strips of 8 rows: a multiple of the 2 rows of a 64-byte column, so no cache line is shared */
 #define MAXB 16
 #define BAND_SPIN 2000              /* pause loops before a band thread sleeps: 300 measured slower (wake-ups), 20000 the same as 2000 */
+#define STEAL_SPIN 256              /* pause loops with nothing to draw before a band thread asks for a strip (band_steal) */
+#define STEAL_BACK 256              /* the most commands a thread taking a strip catches up */
 #define DL_SIZE 8192u               /* commands in the ring */
 #define SB_N 1024u                  /* set-up blocks in their ring (fewer than CLX_N) */
 /* A set-up block: one draw_setup, shared by the primitives drawn while no register it depends on changes, with the
@@ -1325,7 +1331,13 @@ static void snap_copy(const StateBlk *b);
  * thread draws it (or any later command) */
 typedef struct { int type, y0, y1, solo; uint32_t st; uint64_t after; Vtx v[3]; } Cmd;
 /* want, dep: the count this thread waits for the others to reach (band_dep_wait) and the event it sleeps on meanwhile */
-typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy, depq; volatile uint64_t want; HANDLE dep; } BandT;
+/* req: a thread asking this one for a strip (its number + 1, see band_steal) */
+typedef struct __declspec(align(64)) { volatile uint64_t done; volatile LONG asleep; HANDLE wake; volatile LONGLONG busy, depq; volatile uint64_t want; HANDLE dep; volatile LONG req; } BandT;
+/* a thread's request (band_steal: at, how many commands it has drawn) and the answer (band_give): st 1 the strips in
+ * sm are its own from command `from` on (need: the giver's largest Cmd.after before it), 2 none */
+typedef struct __declspec(align(64)) { volatile LONG st; uint64_t sm[NSTRIP / 64], at, from, need; } Grant;
+static Grant g_gr[MAXB];
+static volatile LONG g_moved;               /* a strip has moved since the strips last went home (bands_home) */
 static Cmd *g_dl;
 static StateBlk *g_sb;
 static uint64_t g_sb_use[SB_N];             /* the last command that uses each block */
@@ -1353,7 +1365,7 @@ static uint32_t g_trx_stamp;
 static int g_trx_on;                        /* a host-to-local transfer is open; its pages are marked in g_mkX */
 static int g_trx_all;                       /* an open transfer whose pages are not marked (after a state load): wait for all */
 static uint64_t g_trx_wait;                 /* its next IMAGE word waits for this command */
-static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains, g_st_snap, g_st_deps;   /* statistics (PCX_GS_STATS) */
+static volatile LONGLONG g_st_cmds, g_st_waits, g_st_serial, g_st_drains, g_st_snap, g_st_deps, g_st_moved;   /* statistics (PCX_GS_STATS) */
 
 static uint64_t bands_min_done(void) {
     uint64_t m = ~0ull;
@@ -1438,11 +1450,136 @@ static void bands_wait(uint64_t target) {
     g_dw_q += w1.QuadPart - w0.QuadPart;
 }
 
-static int band_hits(int w, int y0, int y1) {
+static int band_hits(const Band *bd, int y0, int y1) {
     int s;
-    if (y1 - y0 + 1 >= (g_nb << BAND_SH)) return 1;
-    for (s = y0 >> BAND_SH; s <= y1 >> BAND_SH; s++) if (g_rowown[s << BAND_SH] == w) return 1;
+    for (s = y0 >> BAND_SH; s <= y1 >> BAND_SH; s++) if (bd->own[s]) return 1;
     return 0;
+}
+
+/* Strips move from a thread that is behind to one that has nothing to draw, so the threads finish together (the
+ * screen's rows rarely split evenly into strips, and the threads do not run at the same speed). A strip belongs to one
+ * thread up to some command and to another from it on: the giver has drawn every command before it, and the taker
+ * draws the strip's part of the commands from there up to where it is, then goes on with the strip as its own. Each
+ * pixel is still drawn by one thread at a time, in command order.
+ *
+ * A thread's published count (BandT.done) must never claim more than it has drawn on any strip it owns. The taker
+ * lowers its count to the giver's before it asks, follows the giver's count while it waits for the answer (reading the
+ * count before the answer, so a count past the strip's first command is never taken while the answer is unseen), and
+ * counts from the strip's first command while it catches up. The giver answers between two commands, before it
+ * publishes a count past the strip's first command. */
+static void band_decline(int w) {           /* a thread that is asking or catching up gives nothing */
+    LONG r = g_bt[w].req;
+    if (r && InterlockedCompareExchange(&g_bt[w].req, 0, r) == r) InterlockedExchange(&g_gr[r - 1].st, 2);
+}
+
+/* the giver, between commands (it has drawn the first i): of the strips it owns in the first of the next commands it
+ * draws, the lower half, from command i on. A strip that moves costs the taker the per-command set-up of every command
+ * it catches up, so none move when that command has fewer than two of them, when it draws nothing in the next 64, when
+ * the taker is more than STEAL_BACK commands ahead, or when the giver has got past the taker (which would then draw
+ * them again from where it is). */
+static void band_give(int w, uint64_t i, uint64_t need) {
+    Band *bd = &g_band[w];
+    Grant *g;
+    LONG r = g_bt[w].req;
+    uint64_t k, h = g_dl_head, end = h - i > 64 ? i + 64 : h;
+    int n = 0, a, t, t0 = 0, t1 = -1, given = 0;
+    if (!r || InterlockedCompareExchange(&g_bt[w].req, 0, r) != r) return;
+    a = r - 1; g = &g_gr[a];
+    if (i > g->at || g->at - i > STEAL_BACK) end = i;
+    for (k = i; k < end && !n; k++) {
+        const Cmd *c = &g_dl[k & (DL_SIZE - 1)];
+        if (c->solo >= 0) continue;
+        t0 = c->y0 >> BAND_SH; t1 = c->y1 >> BAND_SH;
+        for (t = t0; t <= t1; t++) n += bd->ob[t];
+    }
+    if (n >= 2) {
+        n /= 2;
+        memset(g->sm, 0, sizeof g->sm);
+        for (t = t1; t >= t0 && n; t--) if (bd->ob[t]) { bd->ob[t] = 0; g->sm[t >> 6] |= 1ull << (t & 63); n--; g_st_moved++; }
+        g->from = i; g->need = need; given = 1;
+        g_moved = 1;
+    }
+    InterlockedExchange(&g->st, given ? 1 : 2);   /* a full barrier: the answer is out before our next count */
+}
+
+/* The dispatching thread, before a primitive: when strips have moved and every band thread has drawn everything
+ * handed over, each strip goes back to thread s mod N. A move helps the tail of the drain it happened in; kept, it
+ * leaves the threads' strips uneven for what comes next (in the NTSC test disc's gameplay the band threads then waited
+ * for each other twice as long). Safe here: no thread is drawing or catching up (a taker publishes its last count
+ * after it has added its strips), a giver with nothing left to draw gives nothing, and the band threads read their
+ * table only after the next publish. */
+static void bands_home(void) {
+    int w, s;
+    if (!g_moved || g_dl_head != g_dl_pend || bands_min_done() < g_dl_pend) return;
+    g_moved = 0;
+    for (w = 0; w < g_nb; w++) for (s = 0; s < NSTRIP; s++) g_band[w].ob[s] = (uint8_t)(s % g_nb == w);
+}
+
+/* A thread with nothing to draw (it has drawn the first i commands) asks the thread furthest behind for strips and
+ * catches them up. 1 when it took some. */
+static int band_steal(int w, uint64_t i, uint64_t *seen) {
+    BandT *me = &g_bt[w];
+    Band *bd = &g_band[w];
+    Grant *g = &g_gr[w];
+    uint64_t dv = ~0ull, k, need;
+    LARGE_INTEGER b0, b1;
+    LONG st;
+    int v = -1, x, s;
+    for (x = 0; x < g_nb; x++) if (x != w && g_bt[x].done < dv) { dv = g_bt[x].done; v = x; }
+    if (v < 0 || dv >= i) return 0;
+    if (!(g_sw_on | g_dw_on)) return 0;     /* only while the GS thread or the EE waits for the band threads (not at a mark between band threads: the taker's count can hold those up) */
+    g->st = 0; g->at = i;
+    InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)dv);   /* at most the command it can give a strip from */
+    if (InterlockedCompareExchange(&g_bt[v].req, w + 1, 0) != 0) {
+        InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)i);
+        if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+        return 0;
+    }
+    for (;;) {
+        uint64_t d = g_bt[v].done;          /* (before the answer: see above) */
+        if ((st = g->st) != 0) break;
+        band_decline(w);
+        if (d >= i) {                       /* it has caught up: take the request back, unless it has taken it */
+            if (InterlockedCompareExchange(&g_bt[v].req, 0, w + 1) == w + 1) { st = 2; break; }
+            while ((st = g->st) == 0) _mm_pause();
+            break;
+        }
+        if (d > me->done) {
+            InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)d);
+            if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+        }
+        _mm_pause();
+    }
+    if (st != 1) {
+        InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)i);
+        if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+        return 0;
+    }
+    QueryPerformanceCounter(&b0);
+    k = g->from; need = g->need;
+    if (k < i) InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)k);
+    for (s = 0; s < NSTRIP; s++) bd->one[s] = (uint8_t)((g->sm[s >> 6] >> (s & 63)) & 1);
+    bd->own = bd->one;
+    for (; k < i; k++) {                    /* the strips' part of the commands from k up to where we are */
+        const Cmd *c = &g_dl[k & (DL_SIZE - 1)];
+        if (c->after > need) need = c->after;
+        if (c->solo < 0 && band_hits(bd, c->y0, c->y1)) {
+            if (need > *seen) *seen = band_dep_wait(w, need);
+            run_prim(bd, &g_sb[c->st].d, c->type, c->v);
+        }
+        if (k + 1 < i) {
+            InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)(k + 1));
+            if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+            band_decline(w);
+        }
+    }
+    for (s = 0; s < NSTRIP; s++) bd->ob[s] |= bd->one[s];   /* (before the last count: see bands_home) */
+    bd->own = bd->ob;
+    InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)i);
+    if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+    QueryPerformanceCounter(&b1);
+    me->busy += b1.QuadPart - b0.QuadPart;
+    return 1;
 }
 
 static DWORD WINAPI band_main(LPVOID arg) {
@@ -1453,10 +1590,15 @@ static DWORD WINAPI band_main(LPVOID arg) {
     for (;;) {
         uint64_t h = g_dl_head;
         LARGE_INTEGER b0, b1;
-        if (i == h) {                       /* nothing to do: spin a little, then sleep until the next publish */
+        if (i == h) {                       /* nothing to do: spin a little (taking a strip from a thread still behind), then sleep until the next publish */
             int spins;
             bw_check();                     /* (our count went out with a full barrier) */
-            for (spins = 0; spins < BAND_SPIN && g_dl_head == i; spins++) _mm_pause();
+            band_decline(w);
+            for (spins = 1; spins <= BAND_SPIN && g_dl_head == i; spins++) {
+                if (!(spins % STEAL_SPIN) && band_steal(w, i, &seen)) break;
+                _mm_pause();
+            }
+            if (g_dl_head != i || spins <= BAND_SPIN) continue;
             if (g_dl_head == i) {
                 InterlockedExchange(&me->asleep, 1);    /* a full barrier: the publisher sees the flag or we see its position */
                 if (g_dl_head == i) WaitForSingleObject(me->wake, 2);
@@ -1468,13 +1610,14 @@ static DWORD WINAPI band_main(LPVOID arg) {
         while (i != h) {
             const Cmd *c = &g_dl[i & (DL_SIZE - 1)];
             if (c->after > need) need = c->after;
-            if (c->solo < 0 ? band_hits(w, c->y0, c->y1) : c->solo == w) {
+            if (c->solo < 0 ? band_hits(bd, c->y0, c->y1) : c->solo == w) {
                 if (need > seen) seen = band_dep_wait(w, need);
                 if (c->type == CMD_SNAP) snap_copy(&g_sb[c->st]);
                 else run_prim(c->solo < 0 ? bd : &g_band_solo[w], &g_sb[c->st].d, c->type, c->v);
             }
             InterlockedExchange64((volatile LONG64 *)&me->done, (LONG64)++i);   /* a full barrier: our count is out before we look at the flags */
             if (g_sw_on | g_dw_on | g_bw_on) bw_check();
+            if (me->req) band_give(w, i, need);
         }
         QueryPerformanceCounter(&b1);
         me->busy += b1.QuadPart - b0.QuadPart;
@@ -1499,9 +1642,9 @@ static void bands_start(void) {
     g_sw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);   /* none: gs_bands_sync only spins */
     g_dw_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (!g_dw_ev) return;
-    for (y = 0; y < 2048; y++) g_rowown[y] = (uint8_t)((y >> BAND_SH) % n);
     for (w = 0; w < n; w++) {
-        g_band[w].all = 0; g_band[w].w = w;
+        g_band[w].all = 0; g_band[w].w = w; g_band[w].own = g_band[w].ob;
+        for (y = 0; y < NSTRIP; y++) g_band[w].ob[y] = (uint8_t)(y % n == w);   /* strip s to thread s mod n to begin with */
         g_band_solo[w].all = 1; g_band_solo[w].w = w;
         g_bt[w].wake = CreateEventA(NULL, FALSE, FALSE, NULL);
         g_bt[w].dep = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -1815,6 +1958,7 @@ static void bands_dispatch(int type) {
     const Draw *d;
     int x0, y0, x1, y1, nF, nZ = 0, nT = 0, serial, self = 0, i;
     uint64_t seq, wait = 0;
+    if (g_moved) bands_home();
     if (g_dirty) state_new();
     b = &g_sb[g_sb_cur];
     d = &b->d;
@@ -2036,8 +2180,8 @@ long long gs_bands_sync(void) {
 
 /* statistics since the last call: band threads' busy time (summed) and their time waiting for each other (in the busy
  * time), the dispatching thread's time waiting for them, commands, the dispatching thread's waits, commands that carry
- * a wait for the band threads, primitives drawn by one thread alone, sprites drawn from a copy */
-void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_ms, long long *cmds, long long *waits, long long *deps, long long *serial, long long *snap) {
+ * a wait for the band threads, primitives drawn by one thread alone, sprites drawn from a copy, strips moved */
+void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_ms, long long *cmds, long long *waits, long long *deps, long long *serial, long long *snap, long long *moved) {
     LARGE_INTEGER f;
     LONGLONG b = 0, dq = 0;
     int w;
@@ -2047,8 +2191,8 @@ void gs_bands_stats(int *threads, double *busy_ms, double *dep_ms, double *wait_
     *busy_ms = (double)b * 1000.0 / (double)f.QuadPart;
     *dep_ms = (double)dq * 1000.0 / (double)f.QuadPart;
     *wait_ms = (double)g_dw_q * 1000.0 / (double)f.QuadPart; g_dw_q = 0;
-    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *deps = g_st_deps; *serial = g_st_serial; *snap = g_st_snap;
-    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = g_st_deps = 0;
+    *cmds = g_st_cmds; *waits = g_st_waits + g_st_drains; *deps = g_st_deps; *serial = g_st_serial; *snap = g_st_snap; *moved = g_st_moved;
+    g_st_cmds = g_st_waits = g_st_drains = g_st_serial = g_st_snap = g_st_deps = g_st_moved = 0;
 }
 
 static inline float bits_f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
