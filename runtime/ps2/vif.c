@@ -319,9 +319,10 @@ static void run(int u) {
             cmd_done(v, u, 0);
             break;
         case ST_MPG: {
-            uint8_t *mem = vu_micro_mem(u);
             uint32_t size = u ? VU1_MEM_SIZE : VU0_MEM_SIZE;
             if (vu_running(u)) goto done;                                      /* the micro memory is busy while a program runs */
+            if (!v->cnt || !v->n) { if (v->cnt) goto done; cmd_done(v, u, 0); break; }   /* nothing to write now */
+            uint8_t *mem = vu_micro_mem(u);                                    /* (marks the recompiler's blocks for a recheck) */
             while (v->cnt && popw(v, &w)) {
                 memcpy(mem + (v->pos & (size - 1)), &w, 4);
                 v->pos += 4; v->cnt--;

@@ -682,6 +682,10 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   is an infinity or NaN to the host, so its product or sum has exponent 255 too, and the cut of the smaller add
   operand never touches it. The self-test (which has exponent 254 and 255 operands in every form): 0 of 1 884 000
   differ. Two sets of five pairs: 0.9% and 2.0% less main-thread CPU time (the machine was busy; about 1.5%).
+- **MPG and the recompiler's blocks** (`vif.c`): the VIF marked VU micro memory as written (which makes every
+  recompiled block recheck its words before it runs again, and ends the run of chained blocks) each time it looked
+  at a pending MPG, also while it only waited for the running program to end or for data. It marks it when it writes.
+  Five pairs: 0.5% less main-thread CPU time (all five faster, 0.3-1.8%).
 - **VU routines called straight** (`vu.c`, `vu_jit.c`, `ee_jit.c`): in gameplay VU1 runs about 55 000 DIVs and 15 000
   ERLENGs per VBlank, and the EE about 70 000 COP2 FMAC operations. The recompiled VU code called the interpreter's
   lower-instruction routine for each DIV, SQRT, RSQRT and EFU length, root or reciprocal (its field decoding and two
