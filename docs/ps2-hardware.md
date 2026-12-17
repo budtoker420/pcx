@@ -682,6 +682,12 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   is an infinity or NaN to the host, so its product or sum has exponent 255 too, and the cut of the smaller add
   operand never touches it. The self-test (which has exponent 254 and 255 operands in every form): 0 of 1 884 000
   differ. Two sets of five pairs: 0.9% and 2.0% less main-thread CPU time (the machine was busy; about 1.5%).
+- **Shorter VU code** (`vu_jit.c`): the recompiled VU code responds to its size (the processor fetches and decodes it
+  by the byte; a block of 64 pairs was up to 30 KB, far more than fits a decoded-instruction cache). Displacements
+  were always four bytes. They take one byte when they fit, and the two base registers point where the busy fields
+  do fit: the constants are addressed from 128 bytes in (the eleven the FMAC code uses most fall inside), and the Vu
+  from 512 bytes in (ACC, I, Q, the flags, the integer registers and VF24-VF31); small immediates take one byte too.
+  The largest block went from 29856 to 26304 bytes. Five pairs: 2.8% less main-thread CPU time (all five faster).
 - **MPG and the recompiler's blocks** (`vif.c`): the VIF marked VU micro memory as written (which makes every
   recompiled block recheck its words before it runs again, and ends the run of chained blocks) each time it looked
   at a pending MPG, also while it only waited for the running program to end or for data. It marks it when it writes.

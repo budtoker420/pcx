@@ -96,9 +96,15 @@ static void rex(Em *e, int w, int r, int b) {
     if (x) e1(e, 0x40 | x);
 }
 static void opc(Em *e, unsigned op) { if (op > 0xFF) e1(e, op >> 8); e1(e, op & 0xFF); }
+/* a displacement takes one byte when it fits, and the code is fetched and decoded by the byte: the Vu is addressed
+ * from VU_BIAS into it (rbx) and the constants from 128 into them (rdi) so that the busiest ones do fit */
+static void disp(Em *e, int regbase, int32_t d) {   /* the modrm byte (its reg and rm fields in regbase) and [base + d] */
+    if (d >= -128 && d <= 127) { e1(e, 0x40 | regbase); e1(e, (unsigned)d & 0xFF); }
+    else { e1(e, 0x80 | regbase); e4(e, (uint32_t)d); }
+}
 static void mem_op(Em *e, int w, unsigned op, int reg, int32_t d) {   /* op reg, [rbx + d] */
     rex(e, w, reg, 0); opc(e, op);
-    e1(e, 0x80 | ((reg & 7) << 3) | RBX); e4(e, (uint32_t)d);
+    disp(e, ((reg & 7) << 3) | RBX, d);
 }
 static void rr(Em *e, int w, unsigned op, int reg, int rm) {           /* op with modrm reg, rm (registers) */
     rex(e, w, reg, rm); opc(e, op);
@@ -134,7 +140,7 @@ static void sse_op(Em *e, unsigned pfx, uint32_t op, int reg, int rm) {
 static void xrr(Em *e, unsigned pfx, uint32_t op, int x, int y) { sse_op(e, pfx, op, x, y); e1(e, 0xC0 | ((x & 7) << 3) | (y & 7)); }
 static void xrri(Em *e, unsigned pfx, uint32_t op, int x, int y, int imm) { xrr(e, pfx, op, x, y); e1(e, (unsigned)imm); }
 static void xrm(Em *e, unsigned pfx, uint32_t op, int x, int base, int32_t d) {   /* base: rbx, rsi or rdi */
-    sse_op(e, pfx, op, x, base); e1(e, 0x80 | ((x & 7) << 3) | (base & 7)); e4(e, (uint32_t)d);
+    sse_op(e, pfx, op, x, base); disp(e, ((x & 7) << 3) | (base & 7), d);
 }
 static void xsh(Em *e, uint32_t op, int ext, int x, int n) { sse_op(e, 0x66, op, 0, x); e1(e, 0xC0 | (ext << 3) | (x & 7)); e1(e, (unsigned)n); }
 enum {   /* with the 66 prefix unless noted */
@@ -161,9 +167,10 @@ static void konst(uint32_t *k) {
     for (int i = 0; i < 6; i++) for (int l = 0; l < 4; l++) k[(K_ITOF + i) * 4 + l] = sc[i];
     for (int m = 0; m < 16; m++) for (int l = 0; l < 4; l++) k[(K_LM + m) * 4 + l] = (m >> l & 1) ? 0xFFFFFFFFu : 0;
 }
-static void xk(Em *e, unsigned pfx, uint32_t op, int x, int k) { xrm(e, pfx, op, x, RDI, KOFF(k)); }
+static void xk(Em *e, unsigned pfx, uint32_t op, int x, int k) { xrm(e, pfx, op, x, RDI, KOFF(k) - 128); }
 
-#define OFF(f) ((int32_t)offsetof(Vu, f))
+#define VU_BIAS 512
+#define OFF(f) ((int32_t)offsetof(Vu, f) - VU_BIAS)
 #define OFF_RDY(r, l) (OFF(vf_rdy) + ((r) * 4 + (l)) * 8)
 
 /* ------------------------------------------------------------ analysis */
@@ -315,11 +322,16 @@ static void ld16z(Em *e, int r, int32_t d) { mem_op(e, 0, 0x0FB7, r, d); }
 static void ld16s(Em *e, int r, int32_t d) { mem_op(e, 0, 0x0FBF, r, d); }
 static void st16(Em *e, int r, int32_t d) { e1(e, 0x66); mem_op(e, 0, 0x89, r, d); }
 static void addw_i8(Em *e, int32_t d, int v) { e1(e, 0x66); mem_op(e, 0, 0x83, 0, d); e1(e, (unsigned)v & 0xFF); }
-static void alu_ri(Em *e, int ext, int r, uint32_t v) { rr(e, 0, 0x81, ext, r); e4(e, v); }   /* add 0, or 1, and 4, sub 5 */
+static void alu_ri(Em *e, int ext, int r, uint32_t v) {   /* add 0, or 1, and 4, sub 5, cmp 7 */
+    if ((int32_t)v >= -128 && (int32_t)v <= 127) { rr(e, 0, 0x83, ext, r); e1(e, v & 0xFF); }   /* (the byte is sign-extended) */
+    else { rr(e, 0, 0x81, ext, r); e4(e, v); }
+}
 static void alu_rr(Em *e, unsigned op, int dst, int src) { rr(e, 0, op, src, dst); }        /* add 01, or 09, and 21, sub 29, cmp 39 */
 static void shl_ri(Em *e, int r, int n) { rr(e, 0, 0xC1, 4, r); e1(e, (unsigned)n); }
 static void mem_sa(Em *e, int w, unsigned op, int reg, int32_t d) {   /* op reg, [rsi + rax + d] */
-    rex(e, w, reg, 0); opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, 0x06); e4(e, (uint32_t)d);
+    rex(e, w, reg, 0); opc(e, op);
+    if (d >= -128 && d <= 127) { e1(e, 0x44 | ((reg & 7) << 3)); e1(e, 0x06); e1(e, (unsigned)d & 0xFF); }
+    else { e1(e, 0x84 | ((reg & 7) << 3)); e1(e, 0x06); e4(e, (uint32_t)d); }
 }
 static void jcc_to(Em *e, int cc, const uint8_t *t) { patch(jcc(e, cc), t); }
 static void jmp_to(Em *e, const uint8_t *t) { patch(jmp(e), t); }
@@ -330,7 +342,9 @@ static void pop_all(Em *e) { e1(e, 0x41); e1(e, 0x5F); e1(e, 0x41); e1(e, 0x5E);
 static void mem_bi(Em *e, int w, unsigned op, int reg, int idx, int32_t d) {   /* op reg, [rbx + idx + d] */
     int x = (w ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((idx & 8) ? 2 : 0);
     if (x) e1(e, 0x40 | x);
-    opc(e, op); e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d);
+    opc(e, op);
+    if (d >= -128 && d <= 127) { e1(e, 0x44 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e1(e, (unsigned)d & 0xFF); }
+    else { e1(e, 0x84 | ((reg & 7) << 3)); e1(e, ((idx & 7) << 3) | RBX); e4(e, (uint32_t)d); }
 }
 /* The flag queue. step() lands the results that are due before every pair, one at a time. Generated code lands them
  * only where something can see the difference (before a pair that reads the flags, and when it returns), so the
@@ -434,14 +448,14 @@ static void xrsp(Em *e, unsigned pfx, uint32_t op, int x, int32_t d) {   /* op x
     sse_op(e, pfx, op, x, RSP); e1(e, 0x84 | ((x & 7) << 3)); e1(e, 0x24); e4(e, (uint32_t)d);
 }
 static void mxcsr_host(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x94); e1(e, 0x24); e4(e, FR_MX); }          /* ldmxcsr [rsp + FR_MX] */
-static void mxcsr_vu(Em *e) { e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x97); e4(e, (uint32_t)KOFF(K_MXCSR)); }      /* ldmxcsr [rdi + K_MXCSR] */
+static void mxcsr_vu(Em *e) { e1(e, 0x0F); e1(e, 0xAE); disp(e, (2 << 3) | RDI, KOFF(K_MXCSR) - 128); }      /* ldmxcsr [rdi + K_MXCSR] */
 static void prologue(Em *e) {   /* eight pushes and the frame keep rsp 16-byte aligned at the calls */
     push_all(e);
     e1(e, 0x48); e1(e, 0x83); e1(e, 0xEC); e1(e, FR_SIZE);
     xrsp(e, 0xF3, MOVDQU_ST, 6, FR_X6); xrsp(e, 0xF3, MOVDQU_ST, 7, FR_X7);
     e1(e, 0x0F); e1(e, 0xAE); e1(e, 0x9C); e1(e, 0x24); e4(e, FR_MX);                                     /* stmxcsr [rsp + FR_MX] */
-    mov64(e, RBX, RCX);
-    movi64(e, RDI, (uint64_t)(uintptr_t)g_code);
+    e1(e, 0x48); e1(e, 0x8D); e1(e, 0x99); e4(e, VU_BIAS);        /* lea rbx, [rcx + VU_BIAS] */
+    movi64(e, RDI, (uint64_t)(uintptr_t)g_code + 128);
     mxcsr_vu(e);
 }
 static void epilogue(Em *e) {
@@ -490,8 +504,9 @@ typedef struct {
 } Gen;
 
 static void sync_cyc(Gen *g) { if (!g->synced) { st64(&g->e, R13, OFF(cyc)); g->synced = 1; } }
-static void call_u(Gen *g, const void *fn) { sync_cyc(g); mov64(&g->e, RCX, RBX); call(&g->e, fn); }
-static void call_u_imm(Gen *g, const void *fn, uint32_t a) { sync_cyc(g); mov64(&g->e, RCX, RBX); movi32(&g->e, RDX, a); call(&g->e, fn); }
+static void vu_arg(Em *e) { e1(e, 0x48); e1(e, 0x8D); e1(e, 0x8B); e4(e, (uint32_t)-VU_BIAS); }   /* lea rcx, [rbx - VU_BIAS]: the Vu */
+static void call_u(Gen *g, const void *fn) { sync_cyc(g); vu_arg(&g->e); call(&g->e, fn); }
+static void call_u_imm(Gen *g, const void *fn, uint32_t a) { sync_cyc(g); vu_arg(&g->e); movi32(&g->e, RDX, a); call(&g->e, fn); }
 /* before an instruction that pushes a flag result (r13 = its cycle): with no room for certain, land what is due */
 static void q_room(Gen *g) {
     if (g->qb >= 16) { call_land(&g->e, R13); g->qb = 3; }
@@ -661,7 +676,7 @@ static int emit_lower(Gen *g, const JIns *in) {
     if (g->win) {   /* VU0 reaching into VU1's registers */
         uint8_t *done = jmp(e);
         patch(g->win, e->p);
-        st64(e, R13, OFF(cyc)); mov64(e, RCX, RBX); movi32(e, RDX, in->lo);
+        st64(e, R13, OFF(cyc)); vu_arg(e); movi32(e, RDX, in->lo);
         call(e, (const void *)vu_jx_lo);
         patch(done, e->p);
     }
@@ -836,7 +851,7 @@ static void emit_slow(Gen *g) {
         patch(g->slow[i].from, e->p);
         movi64(e, RAX, (uint64_t)(uintptr_t)&g_slow_runs); e1(e, 0x48); e1(e, 0xFF); e1(e, 0x00);   /* inc qword [rax] */
         st64(e, R13, OFF(cyc));
-        mov64(e, RCX, RBX); movi32(e, RDX, g->slow[i].hi);
+        vu_arg(e); movi32(e, RDX, g->slow[i].hi);
         if (g->slow[i].tmp) {
             e1(e, 0x4C); e1(e, 0x8D); e1(e, 0x84); e1(e, 0x24); e4(e, FR_STASH);                     /* lea r8, [rsp + FR_STASH] */
             call(e, (const void *)vu_jx_up_stash);
