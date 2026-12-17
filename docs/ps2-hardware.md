@@ -727,8 +727,18 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
 handles each fragment through `frag()`; textured sprites have per-column lookups, a decoded box and a build per format
-(see "Sprite fill" below), triangles a build per format; on the main thread VU1 bookkeeping and the GS queue (`gs_write_reg`, a call per register write) are
-the largest exact items left.
+(see "Sprite fill" below), triangles a build per format. On the main thread the VU work above (from "VU flag queue" on) took 16% off the
+CPU time in gameplay (five pairs of the build before and after, run at the same time: 15.7-18.2%): alone on the
+development machine with two drawing threads, 47-48 to 58 VBlanks per second, the main thread's part of a VBlank 19.2
+to 15.3 ms. The recompiled VU code is still the largest item there, about 28% of the samples. What is left in it is
+the FMAC arithmetic itself: a MADD is about 77 instructions with AVX and 95 without, most of them the exact add (the
+cut of the smaller operand, the zero and underflow lanes, the flags), and it costs by its size, so fewer instructions
+or bytes per operation is what pays (shorter dependency chains did not: keeping written registers in xmm8-xmm15, one
+stall check per register instead of per lane, the divider's quotient inline and macro-mode flags landed without the
+queue were each exact and each gained nothing measurable). After it come the VIF (10%), the COP2 macro operations and
+the EFU in `vu.c` (10%), the DMAC (6.5%), the EE recompiler's code (6%), the IOP (6%) and the GIF (5%), each spread
+over many small costs, and the wait for the GS at the read-out (about 1 ms per VBlank). Real speed in gameplay on
+the main thread alone needs 16.7 ms per VBlank on the machine it runs on.
 
 ### GS drawing threads (`gs_thread.c`, `gs_draw.c`)
 

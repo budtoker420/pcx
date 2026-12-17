@@ -41,7 +41,7 @@ modes.
 ### Current roadblocks
 
 - **Speed.** Headless test runs on a quiet machine reach about 67 VBlanks per
-  second at boot and about 46 in gameplay (real speed is 60). The software GS
+  second at boot and about 58 in gameplay (real speed is 60). The software GS
   renderer takes about 5 ms per VBlank on its own threads in gameplay; a
   Direct3D 11 GS renderer is still to come. A short
   key press is held until the game has drawn 2 new pictures, so it is not lost
