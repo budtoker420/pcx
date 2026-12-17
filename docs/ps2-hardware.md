@@ -760,6 +760,7 @@ set-up blocks, a full ring) makes it wait itself.
 | Case | Handling |
 | --- | --- |
 | Frame/depth writes, same layout (base, width, format) | free: a layout ties each word to one pixel, so to one thread |
+| Depth buffer with a test of ALWAYS or NEVER (or none) and ZMSK | not tracked: `frag` reads depth only for GEQUAL and GREATER and writes it only without ZMSK, so its pages are untouched (the PAL fighting game's effect stages draw with ZTST ALWAYS, ZMSK and a Z16S buffer on the CT16 frame's address: about 660 commands a VBlank were drawn alone as "two layouts over one page") |
 | Page written with a second layout (a buffer reused in another format, Z over a frame buffer) | waits for the earlier writes |
 | Texture page with writes still running | waits for them; pages are bounded by the primitive's own texture coordinates (a convex combination of the vertex values, every reachable mip level, the wrap modes) |
 | Write to a page a running primitive reads as a texture | waits for those reads |

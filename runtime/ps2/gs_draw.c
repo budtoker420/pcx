@@ -1778,7 +1778,9 @@ static void state_new(void) {
     if (g_sb_use[g_sb_cur] > g_min_done) bands_wait(g_sb_use[g_sb_cur]);
     b = &g_sb[g_sb_cur];
     draw_setup(&b->d);
-    b->zr = b->d.zte || !b->d.zmsk;         /* the depth buffer is read or written */
+    /* the depth buffer is read or written: frag reads it only for a depth test of GEQUAL or GREATER and writes it only
+     * without ZMSK (draw_setup's zacc), so a test of ALWAYS with ZMSK leaves its pages alone */
+    b->zr = b->d.zacc;
     b->kF = layout_key(&b->d.fs); b->kZ = layout_key(&b->d.zs);
     b->clx = g_clx_cur;
     if (++g_cstamp == 0) { memset(g_mkC, 0, sizeof g_mkC); g_cstamp = 1; }
