@@ -22,6 +22,7 @@
 int g_vu_jit;
 int g_vu_check;
 static int g_sse41;   /* SSE4.1 (blendps): the upper instructions emitted as x64 need it */
+static int g_avx;     /* AVX, enabled by the system: a register copy and the operation on it are emitted as one */
 
 /* ------------------------------------------------------------ the code buffer and the block cache */
 #define CODE_SIZE (64u << 20)
@@ -68,6 +69,8 @@ void vu_jit_reset(void) {
         int r[4];
         __cpuid(r, 1);
         g_sse41 = (r[2] >> 19) & 1;
+        e = getenv("PCX_VU_NOAVX");
+        g_avx = !(e && atoi(e)) && (r[2] >> 27 & 1) && (r[2] >> 28 & 1) && (_xgetbv(0) & 6) == 6;   /* OSXSAVE, AVX, XMM and YMM state saved */
         if (g_vu_jit) {
             g_code = VirtualAlloc(NULL, CODE_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
             if (!g_code) { g_vu_jit = 0; LOG("vu: no memory for the recompiler, interpreting"); }
@@ -86,9 +89,15 @@ void vu_jit_reset(void) {
 /* ------------------------------------------------------------ x64 emitter */
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 enum { CC_B = 2, CC_AE = 3, CC_E = 4, CC_NE = 5, CC_BE = 6, CC_A = 7, CC_L = 12, CC_GE = 13, CC_LE = 14, CC_G = 15 };
-typedef struct { uint8_t *p; } Em;
+typedef struct { uint8_t *p; int pend; } Em;   /* pend: a register copy not emitted yet (xmov): (to + 1) | (from + 1) << 8 */
 
-static void e1(Em *e, unsigned b) { *e->p++ = (uint8_t)b; }
+static void mflush(Em *e) {   /* the copy as movdqa to, from */
+    if (!e->pend) return;
+    int d = (e->pend & 0xFF) - 1, s = (e->pend >> 8) - 1;
+    e->pend = 0;
+    *e->p++ = 0x66; *e->p++ = 0x0F; *e->p++ = 0x6F; *e->p++ = (uint8_t)(0xC0 | (d << 3) | s);
+}
+static void e1(Em *e, unsigned b) { if (e->pend) mflush(e); *e->p++ = (uint8_t)b; }
 static void e4(Em *e, uint32_t v) { memcpy(e->p, &v, 4); e->p += 4; }
 static void e8(Em *e, uint64_t v) { memcpy(e->p, &v, 8); e->p += 8; }
 static void rex(Em *e, int w, int r, int b) {
@@ -137,12 +146,41 @@ static void sse_op(Em *e, unsigned pfx, uint32_t op, int reg, int rm) {
     if (op > 0xFFFF) e1(e, op >> 16);
     e1(e, (op >> 8) & 0xFF); e1(e, op & 0xFF);
 }
-static void xrr(Em *e, unsigned pfx, uint32_t op, int x, int y) { sse_op(e, pfx, op, x, y); e1(e, 0xC0 | ((x & 7) << 3) | (y & 7)); }
+/* With AVX a copy and the operation that follows on the copy (movdqa t, a; pand t, b) are one instruction (vpand t, a,
+ * b): xmov only notes the copy, and the next instruction emitted either takes it up in its VEX form, if it is one of
+ * the two-operand operations below with the copy as its destination, or the copy is emitted first as it was (e1).
+ * The 128-bit VEX forms compute the same lanes; they also clear the upper halves of the ymm registers, which
+ * nothing here uses, so no state is left for the SSE code around to trip over. xmm0-xmm7 only. */
+static int vex_two(unsigned pfx, uint32_t op);
+static void vex(Em *e, unsigned pfx, uint32_t op, int v) {   /* the VEX prefix (v: the second register operand) and the opcode byte */
+    unsigned pp = pfx == 0x66 ? 1 : pfx == 0xF3 ? 2 : pfx == 0xF2 ? 3 : 0, nv = (unsigned)(~v & 15) << 3;
+    e->pend = 0;
+    if (op <= 0xFFFF) { e1(e, 0xC5); e1(e, 0x80 | nv | pp); }
+    else { e1(e, 0xC4); e1(e, 0xE0 | ((op >> 8) == 0x0F38 ? 2 : 3)); e1(e, nv | pp); }
+    e1(e, op & 0xFF);
+}
+static int pend_to(const Em *e, int x) { return e->pend && (e->pend & 0xFF) - 1 == x; }
+static void xrr(Em *e, unsigned pfx, uint32_t op, int x, int y) {
+    if (pend_to(e, x) && vex_two(pfx, op)) {   /* x = from op y (y the copy itself: from op from) */
+        int s = (e->pend >> 8) - 1;
+        vex(e, pfx, op, s); e1(e, 0xC0 | ((x & 7) << 3) | ((y == x ? s : y) & 7));
+        return;
+    }
+    sse_op(e, pfx, op, x, y); e1(e, 0xC0 | ((x & 7) << 3) | (y & 7));
+}
 static void xrri(Em *e, unsigned pfx, uint32_t op, int x, int y, int imm) { xrr(e, pfx, op, x, y); e1(e, (unsigned)imm); }
 static void xrm(Em *e, unsigned pfx, uint32_t op, int x, int base, int32_t d) {   /* base: rbx, rsi or rdi */
+    if (pend_to(e, x) && vex_two(pfx, op)) { vex(e, pfx, op, (e->pend >> 8) - 1); disp(e, ((x & 7) << 3) | (base & 7), d); return; }
     sse_op(e, pfx, op, x, base); disp(e, ((x & 7) << 3) | (base & 7), d);
 }
-static void xsh(Em *e, uint32_t op, int ext, int x, int n) { sse_op(e, 0x66, op, 0, x); e1(e, 0xC0 | (ext << 3) | (x & 7)); e1(e, (unsigned)n); }
+static void xsh(Em *e, uint32_t op, int ext, int x, int n) {   /* a shift by n */
+    if (pend_to(e, x)) {   /* x = from shifted: the destination goes in the prefix, the source in modrm */
+        int s = (e->pend >> 8) - 1;
+        vex(e, 0x66, op, x); e1(e, 0xC0 | (ext << 3) | (s & 7)); e1(e, (unsigned)n);
+        return;
+    }
+    sse_op(e, 0x66, op, 0, x); e1(e, 0xC0 | (ext << 3) | (x & 7)); e1(e, (unsigned)n);
+}
 enum {   /* with the 66 prefix unless noted */
     MOVDQU = 0x0F6F /* F3: load */, MOVDQU_ST = 0x0F7F /* F3 */, MOVDQA = 0x0F6F, MOVD = 0x0F6E, PAND = 0x0FDB, PANDN = 0x0FDF,
     POR = 0x0FEB, PXOR = 0x0FEF, PADDD = 0x0FFE, PSUBD = 0x0FFA, PCMPEQD = 0x0F76, PCMPGTD = 0x0F66, PSHUFD = 0x0F70,
@@ -153,6 +191,18 @@ enum {   /* with the 66 prefix unless noted */
     CVTDQ2PS = 0x0F5B /* no prefix */, CVTTPS2DQ = 0x0F5B /* F3 */,
 };
 static void x66(Em *e, uint32_t op, int x, int y) { xrr(e, 0x66, op, x, y); }
+static int vex_two(unsigned pfx, uint32_t op) {   /* dest = dest op source, with a VEX form dest = first op source */
+    if (pfx == 0) return op == MULPS || op == ADDPS;
+    if (pfx != 0x66) return 0;
+    switch (op) {
+    case PAND: case PANDN: case POR: case PXOR: case PADDD: case PSUBD: case PCMPEQD: case PCMPGTD: case PUNPCKLDQ:
+    case PUNPCKHDQ: case PACKSSDW: case PACKSSWB: case PMAXUD: case PMINUD: case PMAXSD: case PSHUFB: case BLENDPS: return 1;
+    default: return 0;
+    }
+}
+static void xmov(Em *e, int d, int s) {   /* d = s */
+    if (g_avx) { mflush(e); e->pend = (d + 1) | (s + 1) << 8; } else x66(e, MOVDQA, d, s);
+}
 /* constants for the SSE code, 16 bytes each, at the start of the code buffer (rdi points there in generated code) */
 enum { K_ABS, K_MANT, K_SIGN, K_FMAXM, K_MIN, K_2, K_23, K_31, K_127, K_0, K_REV, K_MXCSR, K_ITOF, K_FTOI = K_ITOF + 3,
        K_LM = K_FTOI + 3, K_COUNT = K_LM + 16 };
@@ -704,14 +754,14 @@ static void emit_clip(Gen *g, uint32_t hi) {
     q_room(g);
     xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0));
     xrm(e, 0x66, MOVD, 1, RBX, OFF_VF(ft, 3)); xrri(e, 0x66, PSHUFD, 1, 1, 0);
-    x66(e, MOVDQA, 2, 0); xk(e, 0x66, PAND, 2, K_ABS);
-    x66(e, MOVDQA, 3, 2); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 2, 3);       /* |S|, 0 when the exponent is 0 */
+    xmov(e, 2, 0); xk(e, 0x66, PAND, 2, K_ABS);
+    xmov(e, 3, 2); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 2, 3);       /* |S|, 0 when the exponent is 0 */
     xsh(e, PSHIFT, 4, 0, 31); x66(e, PXOR, 2, 0); x66(e, PSUBD, 2, 0);              /* signed */
-    xk(e, 0x66, PAND, 1, K_ABS); x66(e, MOVDQA, 3, 1); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 1, 3);   /* |w| */
+    xk(e, 0x66, PAND, 1, K_ABS); xmov(e, 3, 1); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 1, 3);   /* |w| */
     x66(e, PXOR, 4, 4); x66(e, PSUBD, 4, 1);                                         /* -|w| */
-    x66(e, MOVDQA, 5, 2); x66(e, PCMPGTD, 5, 1);                                     /* S > |w| */
+    xmov(e, 5, 2); x66(e, PCMPGTD, 5, 1);                                     /* S > |w| */
     x66(e, PCMPGTD, 4, 2);                                                           /* S < -|w| */
-    x66(e, MOVDQA, 0, 5); x66(e, PUNPCKLDQ, 0, 4); x66(e, PUNPCKHDQ, 5, 4);
+    xmov(e, 0, 5); x66(e, PUNPCKLDQ, 0, 4); x66(e, PUNPCKHDQ, 5, 4);
     xrr(e, 0, MOVMSKPS, RAX, 0); xrr(e, 0, MOVMSKPS, RCX, 5);
     alu_ri(e, 4, RCX, 3); shl_ri(e, RCX, 4); alu_rr(e, 0x09, RAX, RCX);
     shl_ri(e, RAX, 24); alu_ri(e, 1, RAX, 2u << 16);
@@ -729,7 +779,6 @@ static void emit_clip(Gen *g, uint32_t hi) {
  * one's last (the VU's two guard bits), as in fadd. */
 static void kmov(Em *e, int x, int k) { xk(e, 0x66, MOVDQA, x, k); }
 static void kop(Em *e, uint32_t op, int x, int k) { xk(e, 0x66, op, x, k); }
-static void xmov(Em *e, int d, int s) { x66(e, MOVDQA, d, s); }
 static void xsrc(Em *e, int x, uint32_t hi, int src) {   /* x = the second operand */
     int ft = (hi >> 16) & 31;
     if (src == US_FT) { xrm(e, 0xF3, MOVDQU, x, RBX, OFF_VF(ft, 0)); return; }
@@ -917,6 +966,7 @@ static void emit_pair(Gen *g, int j) {
     JIns *in = &g->ins[j];
     Em *e = &g->e;
     uint32_t next = (in->pc + 1) & g->mask;
+    mflush(e);
     g->synced = 0;
     /* stalls */
     for (int k = 0; k < in->nchk; k++) { ld64(e, RAX, OFF_RDY(in->chk_reg[k], in->chk_lane[k])); cmp64(e, RAX, R13); cmova64(e, R13, RAX); }
