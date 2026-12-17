@@ -204,12 +204,14 @@ static void xmov(Em *e, int d, int s) {   /* d = s */
     if (g_avx) { mflush(e); e->pend = (d + 1) | (s + 1) << 8; } else x66(e, MOVDQA, d, s);
 }
 /* constants for the SSE code, 16 bytes each, at the start of the code buffer (rdi points there in generated code) */
-enum { K_ABS, K_MANT, K_SIGN, K_FMAXM, K_MIN, K_2, K_23, K_31, K_127, K_0, K_REV, K_MXCSR, K_ITOF, K_FTOI = K_ITOF + 3,
+enum { K_ABS, K_MANT, K_SIGN, K_FMAXM, K_MIN, K_EXP, K_E2, K_E25, K_E125S, K_E158S, K_REV, K_MXCSR, K_ITOF, K_FTOI = K_ITOF + 3,
        K_LM = K_FTOI + 3, K_COUNT = K_LM + 16 };
 #define KOFF(k) ((int32_t)(k) * 16)
 #define MXCSR_VU 0xFFC0u   /* all exceptions masked, denormal inputs are zero (DAZ), round toward zero, flush to zero */
 static void konst(uint32_t *k) {
-    static const uint32_t v[] = { 0x7FFFFFFFu, 0x007FFFFFu, 0x80000000u, 0x7F7FFFFEu, 0x00800000u, 2, 23, 31, 127, 0 };
+    /* (K_E2, K_E25: 2 and 25 as exponent fields; K_E125S, K_E158S: 125 and 158 with the sign bit, see fm_add) */
+    static const uint32_t v[] = { 0x7FFFFFFFu, 0x007FFFFFu, 0x80000000u, 0x7F7FFFFEu, 0x00800000u, 0x7F800000u, 2u << 23, 25u << 23,
+                                  125u << 23 | 0x80000000u, 158u << 23 | 0x80000000u };
     for (int i = 0; i < K_REV; i++) for (int l = 0; l < 4; l++) k[i * 4 + l] = v[i];
     k[K_REV * 4 + 0] = 0x00010203u; k[K_REV * 4 + 1] = 0x04050607u; k[K_REV * 4 + 2] = 0x08090A0Bu; k[K_REV * 4 + 3] = 0x80808080u;
     k[K_MXCSR * 4] = MXCSR_VU; k[K_MXCSR * 4 + 1] = k[K_MXCSR * 4 + 2] = k[K_MXCSR * 4 + 3] = 0;
@@ -733,10 +735,15 @@ static int emit_lower(Gen *g, const JIns *in) {
     return 1;
 }
 
+/* xmm x = the word at [rbx + d] in all four lanes */
+static void xbcast(Em *e, int x, int32_t d) {
+    if (g_avx) { e1(e, 0xC4); e1(e, 0xE2); e1(e, 0x79); e1(e, 0x18); disp(e, ((x & 7) << 3) | RBX, d); }   /* vbroadcastss */
+    else { xrm(e, 0x66, MOVD, x, RBX, d); xrri(e, 0x66, PSHUFD, x, x, 0); }
+}
 /* pend_add(u, kind, mac, clip, cycle + 4) with eax = mac | kind << 16 | clip << 24: there is room (q_room) */
-static void emit_pend(Em *e) {
-    e1(e, 0x49); e1(e, 0x8D); e1(e, 0x4D); e1(e, 0x04);                         /* lea rcx, [r13 + 4] */
-    mem_bi(e, 1, 0x89, RCX, RBP, OFF(pq));
+static void emit_pend(Em *e, int rdx_set) {   /* rdx_set: rdx already holds the cycle + 4 (set_rdy just ran) */
+    if (!rdx_set) { e1(e, 0x49); e1(e, 0x8D); e1(e, 0x55); e1(e, 0x04); }       /* lea rdx, [r13 + 4] */
+    mem_bi(e, 1, 0x89, RDX, RBP, OFF(pq));
     mem_bi(e, 0, 0x89, RAX, RBP, OFF(pq) + 8);
     alu_ri(e, 0, RBP, 16); alu_ri(e, 4, RBP, 0xF0);
     mem_op(e, 0, 0xFF, 0, OFF(pq_n));                                           /* inc dword [pq_n] */
@@ -753,7 +760,7 @@ static void emit_clip(Gen *g, uint32_t hi) {
     int ft = (hi >> 16) & 31, fs = (hi >> 11) & 31;
     q_room(g);
     xrm(e, 0xF3, MOVDQU, 0, RBX, OFF_VF(fs, 0));
-    xrm(e, 0x66, MOVD, 1, RBX, OFF_VF(ft, 3)); xrri(e, 0x66, PSHUFD, 1, 1, 0);
+    xbcast(e, 1, OFF_VF(ft, 3));
     xmov(e, 2, 0); xk(e, 0x66, PAND, 2, K_ABS);
     xmov(e, 3, 2); xk(e, 0x66, PCMPGTD, 3, K_MANT); x66(e, PAND, 2, 3);       /* |S|, 0 when the exponent is 0 */
     xsh(e, PSHIFT, 4, 0, 31); x66(e, PXOR, 2, 0); x66(e, PSUBD, 2, 0);              /* signed */
@@ -765,7 +772,7 @@ static void emit_clip(Gen *g, uint32_t hi) {
     xrr(e, 0, MOVMSKPS, RAX, 0); xrr(e, 0, MOVMSKPS, RCX, 5);
     alu_ri(e, 4, RCX, 3); shl_ri(e, RCX, 4); alu_rr(e, 0x09, RAX, RCX);
     shl_ri(e, RAX, 24); alu_ri(e, 1, RAX, 2u << 16);
-    emit_pend(e);
+    emit_pend(e, 0);
 }
 /* ------------------------------------------------------------ FMAC operations as SSE
  * The generated code runs with MXCSR = MXCSR_VU, so a float multiply or add gives the exactly computed result cut
@@ -782,8 +789,7 @@ static void kop(Em *e, uint32_t op, int x, int k) { xk(e, 0x66, op, x, k); }
 static void xsrc(Em *e, int x, uint32_t hi, int src) {   /* x = the second operand */
     int ft = (hi >> 16) & 31;
     if (src == US_FT) { xrm(e, 0xF3, MOVDQU, x, RBX, OFF_VF(ft, 0)); return; }
-    xrm(e, 0x66, MOVD, x, RBX, src == US_BC ? OFF_VF(ft, hi & 3) : src == US_I ? OFF(i) : OFF(q));
-    xrri(e, 0x66, PSHUFD, x, x, 0);
+    xbcast(e, x, src == US_BC ? OFF_VF(ft, hi & 3) : src == US_I ? OFF(i) : OFF(q));
 }
 /* x6 = a * b (a in x0, b in x1), x4 = |a * b| as the host gave it, x5 = underflow lanes, x7 = zero lanes; x0-x3 are free after */
 static void fm_mul(Em *e) {
@@ -801,15 +807,20 @@ static void fm_mul(Em *e) {
 static void fm_add(Em *e, int a, int b, int first, int t0, int t1, int t2, int t3) {
     xmov(e, t0, a); kop(e, PAND, t0, K_ABS);
     xmov(e, t1, b); kop(e, PAND, t1, K_ABS);
-    xmov(e, t2, t0); xsh(e, PSHIFT, 2, t2, 23); xmov(e, t3, t1); xsh(e, PSHIFT, 2, t3, 23); x66(e, PSUBD, t2, t3);   /* d = ea - eb */
+    /* The exponent difference d = ea - eb stays in the exponent field (d << 23). The bits to drop are n = |d| - 2,
+     * none below 0 and all of them from 24 on, and the mask is -2^n, made as the float -2^n and converted: its
+     * exponent field is max(|d|, 2) + 125, the sign bit comes with the 125 (K_E125S), and a difference past 25 is
+     * turned into all ones first, which the unsigned minimum with -2^31's bits (K_E158S) brings to -2^31, the
+     * mask that keeps the sign only. (For those the sum wrapped before; it is replaced, so that does not matter.) */
+    xmov(e, t2, t0); kop(e, PAND, t2, K_EXP); xmov(e, t3, t1); kop(e, PAND, t3, K_EXP); x66(e, PSUBD, t2, t3);   /* d << 23 */
     x66(e, PMINUD, t0, t1); kop(e, PCMPGTD, t0, K_MANT);        /* t0: both nonzero */
     x66(e, PXOR, t1, t1); x66(e, PCMPGTD, t1, t2);               /* t1: a is the smaller */
-    x66(e, PABSD, t2, t2); kop(e, PSUBD, t2, K_2); kop(e, PMAXSD, t2, K_0);   /* bits to drop: |d| - 2 ... */
-    xmov(e, t3, t2); kop(e, PCMPGTD, t3, K_23); x66(e, POR, t2, t3); kop(e, PMINUD, t2, K_31);   /* ... all from 24 on */
-    kop(e, PADDD, t2, K_127); xsh(e, PSHIFT, 6, t2, 23); xrr(e, 0xF3, CVTTPS2DQ, t2, t2);       /* 2^n (2^31: 0x80000000) */
-    x66(e, PXOR, t3, t3); x66(e, PSUBD, t3, t2);                 /* t3: the mask -2^n */
-    xmov(e, t2, t1); x66(e, POR, t2, t3); x66(e, PAND, b, t2);
-    x66(e, PCMPEQD, t2, t2); x66(e, PXOR, t1, t2); x66(e, POR, t1, t3); x66(e, PAND, a, t1);
+    x66(e, PABSD, t2, t2); kop(e, PMAXSD, t2, K_E2);
+    xmov(e, t3, t2); kop(e, PCMPGTD, t3, K_E25);
+    kop(e, PADDD, t2, K_E125S); x66(e, POR, t2, t3); kop(e, PMINUD, t2, K_E158S);
+    xrr(e, 0xF3, CVTTPS2DQ, t2, t2);                             /* t2: the mask -2^n */
+    xmov(e, t3, t1); x66(e, POR, t3, t2); x66(e, PAND, b, t3);
+    x66(e, PCMPEQD, t3, t3); x66(e, PXOR, t1, t3); x66(e, POR, t1, t2); x66(e, PAND, a, t1);
     xmov(e, t1, a); x66(e, PXOR, t1, b); kop(e, PCMPEQD, t1, K_SIGN); x66(e, PANDN, t1, t0);   /* t1: nonzero, not x - x */
     xrr(e, 0, ADDPS, a, b);
     xmov(e, t0, a); kop(e, PAND, t0, K_ABS);
@@ -889,7 +900,7 @@ static int emit_fmac(Gen *g, const JIns *in) {
     if (rl != 15) alu_ri(e, 4, RAX, (uint32_t)rl * 0x111u);   /* (K_REV left the top four bytes clear) */
     alu_ri(e, 1, RAX, 1u << 16);
     fm_store(e, r, dst, lm, tmp, t);
-    emit_pend(e);
+    emit_pend(e, !tmp && dst > 0);   /* a register store ended with set_rdy */
     g->slow[n].back = e->p;
     return 1;
 }

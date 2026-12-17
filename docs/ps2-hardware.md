@@ -696,6 +696,10 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   with and without it, and the pictures and the save state are the same both ways. Five pairs: 1.6% less
   main-thread CPU time (all five faster) on a processor that already drops register copies when it renames; one
   that does not (the first AVX processors) stands to gain more.
+  Then the adder's mask (which low bits the smaller operand loses) is worked out with the exponent difference left
+  in the exponent field, and comes out of the conversion already negated: 13 instructions where there were 17. A
+  broadcast operand (a lane, I or Q) is one `vbroadcastss` with AVX, and the push of an operation that wrote a VF
+  register reuses the ready cycle it has just computed. Six pairs: 1.7% less main-thread CPU time (five faster).
 - **MPG and the recompiler's blocks** (`vif.c`): the VIF marked VU micro memory as written (which makes every
   recompiled block recheck its words before it runs again, and ends the run of chained blocks) each time it looked
   at a pending MPG, also while it only waited for the running program to end or for data. It marks it when it writes.
