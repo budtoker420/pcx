@@ -120,7 +120,7 @@ static Thread *thread_by_id(int id) {
 static int is_ready(const Thread *t) { return t->used && t->status == TS_READY; }
 static void make_ready(Thread *t) { t->status = TS_READY; t->seq = ++g_seq; }
 
-/* ---- INTC handlers (VBLANK etc.): lists per cause, run by ee_kernel_vblank */
+/* ---- INTC handlers (VBLANK etc.): lists per cause, run by intc_dispatch */
 #define MAX_HANDLERS 32
 typedef struct IntcHandler { int id; uint32_t func, arg; int v2; } IntcHandler;
 static IntcHandler g_ih[16][MAX_HANDLERS];
@@ -164,7 +164,7 @@ static void resched(void) {
         if (best < 0 || t->prio < g_th[best].prio || (t->prio == g_th[best].prio && t->seq < g_th[best].seq)) best = i;
     }
     if (best < 0) {
-        /* nothing can run: wait for an interrupt handler to wake something (see ee_kernel_vblank) */
+        /* nothing can run: wait for an interrupt handler to wake something (see vblank_irq) */
         if (!any_handler_enabled()) {
             if (!g_ended) LOG("ee: every thread is blocked and nothing can wake one: ending (current thread %d, status %d, wait type %d)", g_cur, g_th[g_cur].status, g_th[g_cur].wait_type);
             g_ended = 1;
@@ -315,20 +315,26 @@ static void intc_dispatch(int cause) {
     }
 }
 
-/* one video frame has passed: VBLANK start and end interrupts */
-static void vblank_irq(void) {
-    if (g_vsync_f1) ee_wr(g_vsync_f1, 4, 1);
-    if (g_vsync_f2) ee_wr(g_vsync_f2, 8, gs_priv_rd(0x12001000u) & 0x2000);
-    intc_dispatch(2);
-    intc_dispatch(3);
+/* VBLANK start (INTC 2) and VBLANK end (INTC 3), each at its own line of the field (ps2_run; ps2tek INTC: IRQ2 VBLANK
+ * start, IRQ3 VBLANK end). SetVSyncFlag's words are written at VBLANK start, the VSYNC (ps2tek: the field bit as early as
+ * possible). */
+static void vblank_irq(int cause) {
+    if (cause == 2) {
+        if (g_vsync_f1) ee_wr(g_vsync_f1, 4, 1);
+        if (g_vsync_f2) ee_wr(g_vsync_f2, 8, gs_priv_rd(0x12001000u) & 0x2000);
+    }
+    LOGN(3, "ee: VBLANK %s handlers at EE cycle %llu", cause == 2 ? "start" : "end", (unsigned long long)g_ee.cycles);
+    intc_dispatch(cause);
     irq_return();
 }
-void ee_kernel_vblank(void) {
+static void vblank_raise(int cause) {
     if (g_ended) return;
-    ee_intc_raise((1u << 2) | (1u << 3));
-    if (irq_masked()) { g_irq_wait |= (1u << 2) | (1u << 3); return; }
-    vblank_irq();
+    ee_intc_raise(1u << cause);
+    if (irq_masked()) { g_irq_wait |= 1u << cause; return; }
+    vblank_irq(cause);
 }
+void ee_kernel_vblank_start(void) { vblank_raise(2); }
+void ee_kernel_vblank_end(void) { vblank_raise(3); }
 
 /* the DMAC interrupt: each channel with D_STAT status and mask set runs its handlers, then the status bit is cleared */
 void ee_kernel_dmac_irq(void) {
@@ -395,8 +401,8 @@ static void deliver_waiting(int dmac) {
     g_irq_wait = 0;
     for (int c = 0; c < 16; c++) {
         if (c == 1 && dmac && dmac_line()) { ee_kernel_dmac_irq(); continue; }
-        if (!((w >> c) & 1) || c == 3) continue;
-        if (c == 2) vblank_irq();
+        if (!((w >> c) & 1)) continue;
+        if (c == 2 || c == 3) vblank_irq(c);
         else ee_kernel_intc_irq(c);
     }
 }

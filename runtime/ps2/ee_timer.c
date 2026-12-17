@@ -13,14 +13,15 @@
  * follows the video mode the program set with SetGsCrt (g_gs_vmode): PAL
  * (mode 3) 9436 bus cycles = 18872 EE cycles, anything else the NTSC 9370 =
  * 18740 (the VESA and DTV modes are not modelled). The line counter restarts
- * at the start of every video frame (timer_vblank(0)).
+ * at the start of every video field (timer_vblank(0), the VBLANK end).
  * The counters follow the EE's executed cycles between calls to timer_run, so
  * a program polling COUNT sees it move smoothly.
  *
  * Approximations: the HBLANK gate is treated as a pulse per line (modes 1-3
  * reset the counter on every line; mode 0 counts all the time); the VBLANK
- * gate level follows timer_vblank, which the core calls once at each end of a
- * frame; HOLD is never written (there is no SBUS interrupt yet); a timer
+ * gate level follows timer_vblank, which the core calls at the VBLANK start
+ * (line 240, PAL 286) and end (line 0) of each field (ps2tek Timers, VBOFF and
+ * VBON); HOLD is never written (there is no SBUS interrupt yet); a timer
  * interrupt from the middle of a slice reaches the kernel at its end. */
 #include <string.h>
 #include "ee.h"

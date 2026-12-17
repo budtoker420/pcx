@@ -170,40 +170,74 @@ static void ps2_title_info(char *out, int n) {
 }
 
 static int g_substeps = 40;   /* PCX_SUBSTEPS overrides (1 = the old one pass per slice) */
+#define SLICE 20000
+
+/* n EE cycles (at most one slice) of the EE and the units beside it.
+ * DMA, VU and VIF hand data to each other: a VIF1 packet waits for the VU1 program before it, a DMA chain waits
+ * for room in the VIF FIFO (eight quadwords). One pass per slice let a short VU1 program cost a whole slice
+ * (68 us, 10000 VU cycles) however few cycles it needed, which capped a game that starts a program per
+ * mesh at one mesh per slice. The three run in sub-steps of the slice instead, each after the EE's own share:
+ * with the EE running the whole slice first, a DMA it started could land up to 20000 cycles late, on top of
+ * data the program had written after starting it (on the console a short copy is over in a few hundred).
+ * A slice cut short (at a VBLANK edge) has the same sub-steps, the last one shorter. */
+static void run_slice(int n) {
+    const int sub = SLICE / g_substeps;
+    for (int done = 0; done < n; done += sub) {
+        int c = n - done < sub ? n - done : sub;
+        ee_kernel_irq_poll(); gs_priv_irq();
+        if (!g_ee.idle && !g_ee.halted) ee_run_slice(c);
+        dmac_run(c); vu_run(c); vif_run(c);
+    }
+    timer_run(n);
+    ipu_run(n); ee_kernel_run(n); iop_run(n);
+}
+
+/* run from *pos to end (EE cycles into the field) in slices, the last one cut at end */
+static void run_to(int *pos, int end) {
+    while (*pos < end && !g_ee.halted && !ee_kernel_ended()) {
+        int n = end - *pos < SLICE ? end - *pos : SLICE;
+        run_slice(n);
+        *pos += n;
+    }
+}
+
+/* One pass of ps2_run is one video field (ps2tek Timers, Vertical Timings): NTSC 262 lines, 240 shown (VBOFF) and 22 of
+ * VBLANK (VBON); PAL 312, 286 and 26; a line is 9370 / 9436 bus cycles = 18740 / 18872 EE cycles. The field starts at
+ * the line where VBLANK ends and active display begins, VBLANK starts at line 240 (286) and lasts to the field's end.
+ * Interlaced (SMODE2.INT), a frame is 525 (625) lines as in the broadcast standards, so the fields alternate 263 and 262
+ * (313 and 312) lines (assumed: the field that starts with CSR.FIELD = 1 is the long one, its extra line is blanking). */
+static int g_field_cycles = 262 * 18740;   /* the last field's length (frame pacing) */
+static int field_lines(int pal) {
+    int interlaced = (int)(gs_priv_rd(0x12000020u) & 1), odd = (int)((gs_priv_rd(0x12001000u) >> 13) & 1);
+    return (pal ? 312 : 262) + (interlaced && odd);
+}
 
 static void ps2_run(void) {
-    { const char *e = getenv("PCX_SUBSTEPS"); if (e && atoi(e) > 0 && 20000 % atoi(e) == 0) g_substeps = atoi(e); }
+    { const char *e = getenv("PCX_SUBSTEPS"); if (e && atoi(e) > 0 && SLICE % atoi(e) == 0) g_substeps = atoi(e); }
     QueryPerformanceFrequency(&g_qpf);
     LARGE_INTEGER t0, t1, t2, t3;
     QueryPerformanceCounter(&t3);
-    const int slice = 20000;
     for (;;) {
         t0 = t3;
-        int per_frame = g_gs_vmode == 3 ? 5898240 : 4915200;   /* 294.912 MHz / 50 (PAL) or / 60 */
-        /* VBLANK ends at the start of the frame and starts at its end (the blanking length is approximate) */
+        int pal = g_gs_vmode == 3, per_line = pal ? 18872 : 18740, lines = field_lines(pal);
+        int vb_start = (pal ? 286 : 240) * per_line, per_field = lines * per_line, pos = 0;
+        g_field_cycles = per_field;
+        /* line 0: VBLANK ends, active display begins (INTC 3, IOP INTC 11, the timers' VBLANK gate falls) */
+        LOGN(3, "ps2: field of %d lines: VBLANK end at line 0, EE cycle %llu", lines, (unsigned long long)g_ee.cycles);
         gs_vblank(0); timer_vblank(0); iop_vblank(0);
-        for (int done = 0; done < per_frame && !g_ee.halted && !ee_kernel_ended(); done += slice) {
-            /* DMA, VU and VIF hand data to each other: a VIF1 packet waits for the VU1 program before it, a DMA chain waits
-             * for room in the VIF FIFO (eight quadwords). One pass per slice let a short VU1 program cost a whole slice
-             * (68 us, 10000 VU cycles) however few cycles it needed, which capped a game that starts a program per
-             * mesh at one mesh per slice. The three run in sub-steps of the slice instead, each after the EE's own share:
-             * with the EE running the whole slice first, a DMA it started could land up to 20000 cycles late, on top of
-             * data the program had written after starting it (on the console a short copy is over in a few hundred). */
-            for (int k = 0; k < g_substeps; k++) {
-                ee_kernel_irq_poll(); gs_priv_irq();
-                if (!g_ee.idle && !g_ee.halted) ee_run_slice(slice / g_substeps);
-                dmac_run(slice / g_substeps); vu_run(slice / g_substeps); vif_run(slice / g_substeps);
-            }
-            timer_run(slice);
-            ipu_run(slice); ee_kernel_run(slice); iop_run(slice);
-        }
+        ee_kernel_vblank_end();
+        run_to(&pos, vb_start);
+        /* line 240 (PAL 286): VBLANK starts (INTC 2, GS VSINT and FIELD, IOP INTC 0, the gate rises) */
+        LOGN(3, "ps2: VBLANK start at line %d, EE cycle %llu", pos / per_line, (unsigned long long)g_ee.cycles);
+        gs_vblank(1); timer_vblank(1); iop_vblank(1);
+        ee_kernel_vblank_start();
+        run_to(&pos, per_field);
         if (g_ee.halted || ee_kernel_ended()) {
             LOG("ee: program ended (%s) after %llu instructions", ee_kernel_ended() ? "exit" : "stopped", (unsigned long long)g_ee.cycles);
             ee_tty_flush();
             if (host_headless()) return;
         }
-        gs_vblank(1); timer_vblank(1); iop_vblank(1);
-        ee_kernel_vblank();
+        /* the end of the field's blanking: the picture of the next field is read out (pcrtc.c) */
         QueryPerformanceCounter(&t1);
         host_present();
         QueryPerformanceCounter(&t2);
@@ -231,7 +265,7 @@ void ps2_core_state(StIO *s) {
 }
 
 static void ps2_stats(char *out, int n) { snprintf(out, n, "%s | ee pc=%08X", g_stats_text, g_ee.pc); }
-static uint32_t ps2_frame_cycles(void) { return 294912000u / (g_gs_vmode == 3 ? 50 : 60); }
+static uint32_t ps2_frame_cycles(void) { return (uint32_t)g_field_cycles; }
 static void ps2_shutdown(void) { ee_tty_flush(); }
 
 const Core ps2_core = {
