@@ -657,8 +657,10 @@ static void gen_special(Gen *g, uint32_t op) {
     }
 }
 
-/* MMI: the moves, the logic and the packing and unpacking ops as SSE2 (both operands loaded first: legacy SSE memory
- * operands would need 16-byte alignment); the rest calls ee_mmi(). 0 if not done here. */
+/* MMI: the moves, the logic, the compares, the shifts by a constant, the word and halfword minimum and maximum, the
+ * packing, unpacking and reordering ops, PMFHL's LW, UW and LH forms and the halfword multiplies PMULTH and PMADDH
+ * as SSE2 (both operands loaded first: legacy SSE memory operands would need 16-byte alignment); the rest calls
+ * ee_mmi(). 0 if not done here. */
 static void xop(Em *e, unsigned op, int d, int s) { e1(e, 0x66); rr(e, 0, 0x0F00 | op, d, s); }                      /* 66 0F op */
 static void xsh(Em *e, unsigned op, int ext, int x, int n) { e1(e, 0x66); rr(e, 0, 0x0F00 | op, ext, x); e1(e, (unsigned)n); }   /* shift by n */
 static int gen_mmi(Gen *g, uint32_t op) {
@@ -671,14 +673,40 @@ static int gen_mmi(Gen *g, uint32_t op) {
     case 18: if (rd) { ld64(e, RAX, OFF(lo) + 8); st64(e, GPR(rd), RAX); } return 1;   /* MFLO1 */
     case 17: get64(e, RAX, rs); st64(e, OFF(hi) + 8, RAX); return 1;                    /* MTHI1 */
     case 19: get64(e, RAX, rs); st64(e, OFF(lo) + 8, RAX); return 1;                    /* MTLO1 */
+    case 52: case 54: case 55: case 60: case 62: case 63: {   /* PSLLH, PSRLH, PSRAH, PSLLW, PSRLW, PSRAW: rt shifted by sa */
+        int word = f >= 60, ext = (f & 3) == 0 ? 6 : (f & 3) == 2 ? 2 : 4;   /* psll, psrl, psra */
+        if (!rd) return 1;
+        mem(e, 0, 0x0F10, 0, RBX, -1, GPR(rt));
+        xsh(e, word ? 0x72 : 0x71, ext, 0, word ? sa : sa & 15);
+        mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd));
+        return 1;
+    }
+    case 48:   /* PMFHL: LW (the low word of each half of LO and HI), UW (the high word), LH (the even halfwords) */
+        if (sa != 0 && sa != 1 && sa != 3) return 0;
+        if (!rd) return 1;
+        mem(e, 0, 0x0F10, 0, RBX, -1, OFF(lo)); mem(e, 0, 0x0F10, 1, RBX, -1, OFF(hi));
+        if (sa == 3) {   /* each word's low half sign-extended and packed (never saturates): LO's four, then HI's; then by halves */
+            xsh(e, 0x72, 6, 0, 16); xsh(e, 0x72, 4, 0, 16); xsh(e, 0x72, 6, 1, 16); xsh(e, 0x72, 4, 1, 16); xop(e, 0x6B, 0, 1);
+            xop(e, 0x70, 0, 0); e1(e, 0xD8);
+        } else {
+            xop(e, 0x70, 0, 0); e1(e, sa ? 0xDD : 0x88); xop(e, 0x70, 1, 1); e1(e, sa ? 0xDD : 0x88);
+            xop(e, 0x62, 0, 1);   /* punpckldq: lo, hi, lo, hi */
+        }
+        mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd));
+        return 1;
     case 8:   /* MMI0 */
         switch (sa) {
         case 0: x = 0xFE; break;   /* PADDW */
         case 1: x = 0xFA; break;   /* PSUBW */
+        case 2: x = 0x66; break;   /* PCGTW: pcmpgtd rs, rt */
+        case 3: sp = 300; break;   /* PMAXW */
         case 4: x = 0xFD; break;   /* PADDH */
         case 5: x = 0xF9; break;   /* PSUBH */
+        case 6: x = 0x65; break;   /* PCGTH */
+        case 7: x = 0xEE; break;   /* PMAXH: pmaxsw */
         case 8: x = 0xFC; break;   /* PADDB */
         case 9: x = 0xF8; break;   /* PSUBB */
+        case 10: x = 0x64; break;  /* PCGTB */
         case 18: x = 0x62; sw = 1; break;   /* PEXTLW: punpckldq rt, rs */
         case 22: x = 0x61; sw = 1; break;   /* PEXTLH */
         case 26: x = 0x60; sw = 1; break;   /* PEXTLB */
@@ -688,6 +716,11 @@ static int gen_mmi(Gen *g, uint32_t op) {
         break;
     case 40:   /* MMI1 */
         switch (sa) {
+        case 2: x = 0x76; break;   /* PCEQW */
+        case 3: sp = 301; break;   /* PMINW */
+        case 6: x = 0x75; break;   /* PCEQH */
+        case 7: x = 0xEA; break;   /* PMINH: pminsw */
+        case 10: x = 0x74; break;  /* PCEQB */
         case 18: x = 0x6A; sw = 1; break;   /* PEXTUW: punpckhdq rt, rs */
         case 22: x = 0x69; sw = 1; break;   /* PEXTUH */
         case 26: x = 0x68; sw = 1; break;   /* PEXTUB */
@@ -698,13 +731,17 @@ static int gen_mmi(Gen *g, uint32_t op) {
         switch (sa) {
         case 8: case 9: sp = 100 + sa; break;   /* PMFHI, PMFLO */
         case 14: x = 0x6C; sw = 1; break;   /* PCPYLD: punpcklqdq rt, rs */
+        case 16: case 28: sp = 310 + (sa == 28); break;   /* PMADDH, PMULTH */
         case 18: x = 0xDB; break;   /* PAND */
         case 19: x = 0xEF; break;   /* PXOR */
+        case 30: sw = 1; sp = 303; break;   /* PEXEW */
+        case 31: sw = 1; sp = 302; break;   /* PROT3W */
         default: return 0;
         }
         break;
     case 41:   /* MMI3 */
         switch (sa) {
+        case 10: sw = 1; sp = 304; break;   /* PINTEH */
         case 14: x = 0x6D; break;   /* PCPYUD: punpckhqdq rs, rt */
         case 18: x = 0xEB; break;   /* POR */
         case 19: sp = 200; break;   /* PNOR */
@@ -714,12 +751,36 @@ static int gen_mmi(Gen *g, uint32_t op) {
         break;
     default: return 0;
     }
+    if (sp == 310 || sp == 311) {   /* PMADDH, PMULTH: the eight signed halfword products as words, 0-3 in xmm1 and 4-7 in xmm2;
+                                     * products 0, 1, 4, 5 go to (PMADDH: are added to) LO's words, 2, 3, 6, 7 to HI's; rd gets
+                                     * the low word of each half of the new LO and HI, as PMFHL.LW gives them */
+        mem(e, 0, 0x0F10, 0, RBX, -1, GPR(rs)); mem(e, 0, 0x0F10, 1, RBX, -1, GPR(rt));
+        xop(e, 0x6F, 2, 0); xop(e, 0xD5, 2, 1); xop(e, 0xE5, 0, 1);   /* pmullw, pmulhw: the products' low and high halves */
+        xop(e, 0x6F, 1, 2); xop(e, 0x61, 1, 0); xop(e, 0x69, 2, 0);   /* punpcklwd, punpckhwd */
+        xop(e, 0x6F, 0, 1); xop(e, 0x6C, 0, 2); xop(e, 0x6D, 1, 2);   /* punpcklqdq: 0, 1, 4, 5; punpckhqdq: 2, 3, 6, 7 */
+        if (sp == 310) {
+            mem(e, 0, 0x0F10, 2, RBX, -1, OFF(lo)); xop(e, 0xFE, 0, 2);
+            mem(e, 0, 0x0F10, 2, RBX, -1, OFF(hi)); xop(e, 0xFE, 1, 2);
+        }
+        mem(e, 0, 0x0F11, 0, RBX, -1, OFF(lo)); mem(e, 0, 0x0F11, 1, RBX, -1, OFF(hi));
+        if (rd) {
+            xop(e, 0x70, 0, 0); e1(e, 0x88); xop(e, 0x70, 1, 1); e1(e, 0x88); xop(e, 0x62, 0, 1);
+            mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd));
+        }
+        return 1;
+    }
     if (!rd) return 1;   /* these only write rd */
     if (sp == 108 || sp == 109) { mem(e, 0, 0x0F10, 0, RBX, -1, sp == 108 ? OFF(hi) : OFF(lo)); mem(e, 0, 0x0F11, 0, RBX, -1, GPR(rd)); return 1; }
     mem(e, 0, 0x0F10, 0, RBX, -1, GPR(sw ? rt : rs));
-    if (sp != 201) mem(e, 0, 0x0F10, 1, RBX, -1, GPR(sw ? rs : rt));
+    if (sp != 201 && sp != 302 && sp != 303) mem(e, 0, 0x0F10, 1, RBX, -1, GPR(sw ? rs : rt));
     switch (sp) {
     case 0: xop(e, x, 0, 1); break;
+    case 300: case 301:   /* PMAXW, PMINW: (rs & m) | (rt & ~m), m = rs > rt or rt > rs */
+        if (sp == 300) { xop(e, 0x6F, 2, 0); xop(e, 0x66, 2, 1); } else { xop(e, 0x6F, 2, 1); xop(e, 0x66, 2, 0); }
+        xop(e, 0xDB, 0, 2); xop(e, 0xDF, 2, 1); xop(e, 0xEB, 0, 2); break;
+    case 302: xop(e, 0x70, 0, 0); e1(e, 0xC9); break;   /* PROT3W: rt's words 1, 2, 0, 3 */
+    case 303: xop(e, 0x70, 0, 0); e1(e, 0xC6); break;   /* PEXEW: rt's words 2, 1, 0, 3 */
+    case 304: xsh(e, 0x72, 6, 0, 16); xsh(e, 0x72, 2, 0, 16); xsh(e, 0x72, 6, 1, 16); xop(e, 0xEB, 0, 1); break;   /* PINTEH: rt's even halfwords below rs's */
     case 19: rr(e, 0, 0x0FC6, 0, 1); e1(e, 0x88); break;   /* PPACW: shufps xmm0, xmm1, 0x88: rt.w0, rt.w2, rs.w0, rs.w2 */
     case 23:   /* PPACH: the even halfwords, sign-extended to words, packed (never saturates) */
         xsh(e, 0x72, 6, 0, 16); xsh(e, 0x72, 4, 0, 16); xsh(e, 0x72, 6, 1, 16); xsh(e, 0x72, 4, 1, 16); xop(e, 0x6B, 0, 1); break;
