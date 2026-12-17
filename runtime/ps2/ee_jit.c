@@ -745,8 +745,11 @@ static void gen_cop2(Gen *g, uint32_t op) {
     if (rs >= 16) {
         if (f == 0x38 || f == 0x39) { call_sync(g, TF_COP2, op); return; }
         c = vu0_idle(g, TF_COP2, op);
-        movi32(e, RCX, op);
-        if (f < 0x30 || (f >= 0x3C && sh < 12)) call(e, (const void *)vu_macro_upper);
+        int upper = f < 0x30 || (f >= 0x3C && sh < 12);
+        const void *fn = upper ? vu_macro_fn(op & 0x01FFFFFFu) : NULL;   /* an FMAC operation: its own routine */
+        movi32(e, RCX, fn ? op & 0x01FFFFFFu : op);
+        if (fn) call(e, fn);
+        else if (upper) call(e, (const void *)vu_macro_upper);
         else call(e, g_check ? (const void *)jx_vu_lower : (const void *)vu_macro_lower);
     } else if (rs == 1 || rs == 2 || rs == 5 || (rs == 6 && rd != 28 && rd != 31)) {
         c = vu0_idle(g, TF_COP2, op);   /* with or without the I bit: a running VU0 is first brought up to now */

@@ -300,10 +300,11 @@ static uint32_t f_abs(uint32_t x) { return x & 0x7FFFFFFFu; }
  * low four digits to be left out and allow up to nine: four is used (assumed). */
 #define EFU_MUL_DIGITS 4
 static uint32_t eadd(uint32_t a, uint32_t b) { return fadd_g(a, b, 1); }
+/* Digit i is bits 2i+2, 2i+1, 2i of mb << 1; it is negative when its top bit is set and it is not 7 (-0), and each
+ * negative one of the low digits leaves out 2^(2i). All of them at once: bit 2i of (t >> 2) & ~(t & t >> 1). */
 static __forceinline uint64_t emul_m(uint64_t ma, uint64_t mb) {   /* the 48-bit product of two mantissas, as the EFU gets it */
-    uint64_t t = mb << 1, e = 0;
-    for (int i = 0; i < EFU_MUL_DIGITS; i++) { unsigned d = (unsigned)(t >> (2 * i)) & 7; if (d >= 4 && d != 7) e += 1ull << (2 * i); }
-    return ma * mb - e;
+    uint64_t t = mb << 1;
+    return ma * mb - ((t >> 2) & ~(t & (t >> 1)) & (0x5555555555555555ull & ((1ull << (2 * EFU_MUL_DIGITS)) - 1)));
 }
 static uint32_t emul(uint32_t a, uint32_t b) {
     int s = sgn(a) ^ sgn(b);
@@ -433,6 +434,34 @@ static void fdiv_start(Vu *u, uint32_t q, uint32_t flg, int lat) {
     u->q_new = q; u->q_flg = flg; u->q_rdy = u->cyc + lat; u->q_busy = 1;
 }
 
+/* The divider and the EFU's length and root instructions, each on its own: lower_exec's cases, and what the
+ * recompiler calls for them (vu_jx_lo_fn) instead of going through lower_exec's decoding. */
+static __forceinline void lo_div(Vu *u, uint32_t lo) {
+    uint32_t a = u->vf[(lo >> 11) & 31][(lo >> 21) & 3], b = u->vf[(lo >> 16) & 31][(lo >> 23) & 3], q, fl = 0;
+    if (iszero(b)) { fl = iszero(a) ? 0x10 : 0x20; q = ((uint32_t)(sgn(a) ^ sgn(b)) << 31) | FMAX; }
+    else q = iszero(a) ? (uint32_t)(sgn(a) ^ sgn(b)) << 31 : ee_f_div(a, b);
+    fdiv_start(u, q, fl, 7);
+}
+static __forceinline void lo_sqrt(Vu *u, uint32_t lo) {
+    uint32_t b = u->vf[(lo >> 16) & 31][(lo >> 23) & 3];
+    fdiv_start(u, iszero(b) ? 0 : ee_f_sqrt(f_abs(b)), sgn(b) && !iszero(b) ? 0x10 : 0, 7);
+}
+static __forceinline void lo_rsqrt(Vu *u, uint32_t lo) {
+    uint32_t a = u->vf[(lo >> 11) & 31][(lo >> 21) & 3], b = u->vf[(lo >> 16) & 31][(lo >> 23) & 3], q, fl = 0;
+    if (iszero(b)) { fl = iszero(a) ? 0x10 : 0x20; q = ((uint32_t)sgn(a) << 31) | FMAX; }
+    else { if (sgn(b)) fl = 0x10; q = iszero(a) ? (uint32_t)sgn(a) << 31 : ee_f_rsqrt_vu(a, f_abs(b)); }
+    fdiv_start(u, q, fl, 13);
+}
+#define LO_FS(lo) (u->vf[((lo) >> 11) & 31])
+#define LO_FSF(lo) (u->vf[((lo) >> 11) & 31][((lo) >> 21) & 3])
+static __forceinline void lo_esadd(Vu *u, uint32_t lo) { efu_set(u, f_esadd(LO_FS(lo)), 11); }
+static __forceinline void lo_ersadd(Vu *u, uint32_t lo) { efu_set(u, f_ersadd(LO_FS(lo)), 18); }
+static __forceinline void lo_eleng(Vu *u, uint32_t lo) { efu_set(u, f_eleng(LO_FS(lo)), 18); }
+static __forceinline void lo_erleng(Vu *u, uint32_t lo) { efu_set(u, f_erleng(LO_FS(lo)), 24); }
+static __forceinline void lo_esqrt(Vu *u, uint32_t lo) { efu_set(u, f_esqrt(f_abs(LO_FSF(lo))), 12); }
+static __forceinline void lo_ersqrt(Vu *u, uint32_t lo) { efu_set(u, f_ersqrt(f_abs(LO_FSF(lo))), 18); }
+static __forceinline void lo_ercpr(Vu *u, uint32_t lo) { efu_set(u, f_ercpr(LO_FSF(lo)), 12); }
+
 /* the lower op in lo (bit 31 set: special format); returns 1 and sets *tgt when a branch is taken */
 static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
     int unit = u->unit, dest = (lo >> 21) & 15, lm = lmask(dest);
@@ -495,19 +524,9 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 13 << 2 | 1: vq_wr(unit, u->vi[it], lm, u->vf[fs]); if (it) u->vi[it]++; break;      /* SQI */
         case 13 << 2 | 2: if (is) u->vi[is]--; vq_rd(unit, u->vi[is], t); VFW(ft, lm, t); break;  /* LQD */
         case 13 << 2 | 3: if (it) u->vi[it]--; vq_wr(unit, u->vi[it], lm, u->vf[fs]); break;      /* SQD */
-        case 14 << 2 | 0: {                                                                       /* DIV */
-            uint32_t a = u->vf[fs][fsf], b = u->vf[ft][ftf], q, fl = 0;
-            if (iszero(b)) { fl = iszero(a) ? 0x10 : 0x20; q = ((uint32_t)(sgn(a) ^ sgn(b)) << 31) | FMAX; }
-            else q = iszero(a) ? (uint32_t)(sgn(a) ^ sgn(b)) << 31 : ee_f_div(a, b);
-            fdiv_start(u, q, fl, 7); break; }
-        case 14 << 2 | 1: {                                                                       /* SQRT */
-            uint32_t b = u->vf[ft][ftf];
-            fdiv_start(u, iszero(b) ? 0 : ee_f_sqrt(f_abs(b)), sgn(b) && !iszero(b) ? 0x10 : 0, 7); break; }
-        case 14 << 2 | 2: {                                                                       /* RSQRT */
-            uint32_t a = u->vf[fs][fsf], b = u->vf[ft][ftf], q, fl = 0;
-            if (iszero(b)) { fl = iszero(a) ? 0x10 : 0x20; q = ((uint32_t)sgn(a) << 31) | FMAX; }
-            else { if (sgn(b)) fl = 0x10; q = iszero(a) ? (uint32_t)sgn(a) << 31 : ee_f_rsqrt_vu(a, f_abs(b)); }
-            fdiv_start(u, q, fl, 13); break; }
+        case 14 << 2 | 0: lo_div(u, lo); break;                                                   /* DIV */
+        case 14 << 2 | 1: lo_sqrt(u, lo); break;                                                  /* SQRT */
+        case 14 << 2 | 2: lo_rsqrt(u, lo); break;                                                 /* RSQRT */
         case 14 << 2 | 3: break;                                                                  /* WAITQ (the stall is taken before the pair runs) */
         case 15 << 2 | 0: VIW(it, u->vf[fs][fsf]); break;                                         /* MTIR */
         case 15 << 2 | 1: for (int l = 0; l < 4; l++) t[l] = (uint32_t)(int32_t)(int16_t)u->vi[is]; VFW(ft, lm, t); break;   /* MFIR */
@@ -521,19 +540,19 @@ static int lower_exec(Vu *u, uint32_t lo, uint32_t *tgt) {
         case 26 << 2 | 0: VIW(it, vif_top() & 0x3FF); break;                                      /* XTOP */
         case 26 << 2 | 1: VIW(it, vif_itop(unit) & (unit ? 0x3FF : 0xFF)); break;                 /* XITOP */
         case 27 << 2 | 0: if (unit) xgkick((uint32_t)u->vi[is] << 4); break;                      /* XGKICK */
-        case 28 << 2 | 0: efu_set(u, f_esadd(u->vf[fs]), 11); break;                               /* ESADD */
-        case 28 << 2 | 1: efu_set(u, f_ersadd(u->vf[fs]), 18); break;                              /* ERSADD */
-        case 28 << 2 | 2: efu_set(u, f_eleng(u->vf[fs]), 18); break;                               /* ELENG */
-        case 28 << 2 | 3: efu_set(u, f_erleng(u->vf[fs]), 24); break;                              /* ERLENG */
+        case 28 << 2 | 0: lo_esadd(u, lo); break;                                                 /* ESADD */
+        case 28 << 2 | 1: lo_ersadd(u, lo); break;                                                /* ERSADD */
+        case 28 << 2 | 2: lo_eleng(u, lo); break;                                                 /* ELENG */
+        case 28 << 2 | 3: lo_erleng(u, lo); break;                                                /* ERLENG */
         case 29 << 2 | 0: case 29 << 2 | 1: {                                                     /* EATANxy, EATANxz */
             uint32_t x = u->vf[fs][0], y = u->vf[fs][c ? 2 : 1];
             efu_set(u, f_atan(eadd(y, x ^ 0x80000000u), eadd(y, x)), 54); break; }
         case 29 << 2 | 2: {                                                                       /* ESUM */
             const uint32_t *w = u->vf[fs]; g_ov = g_un = 0;
             efu_set(u, eadd(eadd(eadd(w[0], w[1]), w[2]), w[3]), 12); break; }
-        case 30 << 2 | 0: efu_set(u, f_esqrt(f_abs(u->vf[fs][fsf])), 12); break;                    /* ESQRT */
-        case 30 << 2 | 1: efu_set(u, f_ersqrt(f_abs(u->vf[fs][fsf])), 18); break;                   /* ERSQRT */
-        case 30 << 2 | 2: efu_set(u, f_ercpr(u->vf[fs][fsf]), 12); break;                           /* ERCPR */
+        case 30 << 2 | 0: lo_esqrt(u, lo); break;                                                 /* ESQRT */
+        case 30 << 2 | 1: lo_ersqrt(u, lo); break;                                                /* ERSQRT */
+        case 30 << 2 | 2: lo_ercpr(u, lo); break;                                                 /* ERCPR */
         case 30 << 2 | 3: break;                                                                  /* WAITP */
         case 31 << 2 | 0: efu_set(u, f_sin(u->vf[fs][fsf]), 29); break;                           /* ESIN */
         case 31 << 2 | 1: { uint32_t x = u->vf[fs][fsf]; efu_set(u, f_atan(eadd(x, ONE ^ 0x80000000u), eadd(x, ONE)), 54); break; }   /* EATAN */
@@ -657,6 +676,25 @@ static UpRes g_jx_tmp;   /* an upper result held back while the lower instructio
 void vu_jx_up_tmp(Vu *u, uint32_t hi) { upper_exec(u, hi, &g_jx_tmp); }
 void vu_jx_up_commit(Vu *u) { upper_commit(u, &g_jx_tmp, u->cyc + 4); }
 void vu_jx_lo(Vu *u, uint32_t lo) { uint32_t t; lower_exec(u, lo, &t); }
+#define JL(name) static void jl_##name(Vu *u, uint32_t lo) { lo_##name(u, lo); }
+JL(div) JL(sqrt) JL(rsqrt) JL(esadd) JL(ersadd) JL(eleng) JL(erleng) JL(esqrt) JL(ersqrt) JL(ercpr)
+/* a routine (Vu *, uint32_t lo) that does what vu_jx_lo does for this lower instruction, or NULL */
+const void *vu_jx_lo_fn(uint32_t lo) {
+    if (!(lo & 0x80000000u) || (lo & 0x3C) != 0x3C) return NULL;
+    switch ((((lo >> 6) & 31) << 2) | (lo & 3)) {
+    case 14 << 2 | 0: return (const void *)jl_div;
+    case 14 << 2 | 1: return (const void *)jl_sqrt;
+    case 14 << 2 | 2: return (const void *)jl_rsqrt;
+    case 28 << 2 | 0: return (const void *)jl_esadd;
+    case 28 << 2 | 1: return (const void *)jl_ersadd;
+    case 28 << 2 | 2: return (const void *)jl_eleng;
+    case 28 << 2 | 3: return (const void *)jl_erleng;
+    case 30 << 2 | 0: return (const void *)jl_esqrt;
+    case 30 << 2 | 1: return (const void *)jl_ersqrt;
+    case 30 << 2 | 2: return (const void *)jl_ercpr;
+    default: return NULL;
+    }
+}
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc) {
     uint32_t t = 0;
     u->pc = pc;   /* what the branch and link offsets count from */
@@ -848,6 +886,29 @@ const void *vu_jx_up_fn(uint32_t hi) {
     if (kind == UK_ITOF) return (const void *)fm_itof;
     if (kind == UK_FTOI) return (const void *)fm_ftoi;
     return (const void *)g_fm[kind][toacc][src];
+}
+/* Macro mode: vu_macro_upper's steps around each of those routines (the due results landed, the operation with the
+ * cycle count 4 lower, everything landed), one routine per form, so that the EE recompiler calls the form itself:
+ * no decoding per call, and each call site has one target. */
+#define MM_RUN(CALL) Vu *u = &g_vu[0]; pump(u); u->cyc -= 4; CALL; u->cyc += 4; drain(u);
+#define MM1(K, A, S) static void mm_##K##_##A##_##S(uint32_t op) { MM_RUN(fmac4(u, op, K, A, S)) }
+#define MM4(K, A) MM1(K, A, SRC_BC) MM1(K, A, SRC_I) MM1(K, A, SRC_Q) MM1(K, A, SRC_FT)
+#define MM8(K) MM4(K, 0) MM4(K, 1)
+MM8(K_ADD) MM8(K_SUB) MM8(K_MUL) MM8(K_MADD) MM8(K_MSUB) MM8(K_MAX) MM8(K_MINI)
+static void mm_itof(uint32_t op) { MM_RUN(fm_itof(u, op)) }
+static void mm_ftoi(uint32_t op) { MM_RUN(fm_ftoi(u, op)) }
+#define MMP4(K, A) { mm_##K##_##A##_SRC_BC, mm_##K##_##A##_SRC_I, mm_##K##_##A##_SRC_Q, mm_##K##_##A##_SRC_FT }
+#define MMP8(K) { MMP4(K, 0), MMP4(K, 1) }
+typedef void (*MacroFn)(uint32_t op);
+static const MacroFn g_mm[7][2][4] = { MMP8(K_ADD), MMP8(K_SUB), MMP8(K_MUL), MMP8(K_MADD), MMP8(K_MSUB), MMP8(K_MAX), MMP8(K_MINI) };
+/* a routine (uint32_t op) that does what vu_macro_upper(op) does for this COP2 operation (op masked to its low 25
+ * bits), or NULL: the rest, the interpreter's FMAC routines (PCX_VU_INTERP) and the checker go through vu_macro_upper */
+const void *vu_macro_fn(uint32_t op) {
+    int toacc, src, kind = vu_jx_up_decode(op, &toacc, &src);
+    if (!g_vu_jit || g_vu_check || kind < 0) return NULL;
+    if (kind == UK_ITOF) return (const void *)mm_itof;
+    if (kind == UK_FTOI) return (const void *)mm_ftoi;
+    return (const void *)g_mm[kind][toacc][src];
 }
 /* an upper instruction whose result is held back (recompiler): the flags go on their way now, the four lanes to out */
 void vu_jx_up_stash(Vu *u, uint32_t hi, uint32_t *out) {

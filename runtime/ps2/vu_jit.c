@@ -919,8 +919,9 @@ static void emit_pair(Gen *g, int j) {
     }
     if (!in->lo_nop && !emit_lower(g, in)) {
         int host = lo_hostfp(in->lo);
+        const void *lf = host ? NULL : vu_jx_lo_fn(in->lo);   /* the divider and the EFU's roots: their own routines */
         if (host) mxcsr_host(e);
-        call_u_imm(g, (const void *)vu_jx_lo, in->lo);
+        call_u_imm(g, lf ? lf : (const void *)vu_jx_lo, in->lo);
         if (host) mxcsr_vu(e);
     }
     if (in->tmp) { if (stashed) emit_unstash(e, in->hi); else { call_u(g, (const void *)vu_jx_up_commit); emit_tail(e); } }

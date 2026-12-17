@@ -28,6 +28,7 @@ void vu0_wait_m(void);                        /* QMTC2.I/CTC2.I: run VU0 until a
 void vu0_sync(void);                          /* run VU0 up to the EE's current cycle (before the EE looks at it) */
 void vu_macro_upper(uint32_t op);             /* a COP2 CO upper operation, executed at once */
 void vu_macro_lower(uint32_t op);             /* a COP2 CO lower operation */
+const void *vu_macro_fn(uint32_t op);         /* a routine (uint32_t op) doing vu_macro_upper's work for this operation, or NULL */
 uint32_t vu0_cfc(int n);                      /* CFC2 / CTC2 register numbers 0-31 */
 void vu0_ctc(int n, uint32_t v);
 void vu0_cop2(uint32_t op);                   /* vu0_macro.c: COP2 opcode 18 */
@@ -47,6 +48,7 @@ void vu_jx_up(Vu *u, uint32_t hi);             /* upper instruction, result writ
 void vu_jx_up_tmp(Vu *u, uint32_t hi);         /* upper instruction, result held until vu_jx_up_commit */
 void vu_jx_up_commit(Vu *u);
 void vu_jx_lo(Vu *u, uint32_t lo);             /* lower instruction other than a branch */
+const void *vu_jx_lo_fn(uint32_t lo);          /* a routine (Vu *, uint32_t lo) for the lower instruction alone, or NULL */
 void vu_jx_br(Vu *u, uint32_t lo, uint32_t pc);/* a branch at pc: sets br_pending/br_target when taken */
 const void *vu_jx_up_fn(uint32_t hi);          /* a four-lane routine (Vu *, uint32_t hi) for the upper instruction, or NULL */
 enum { UK_ADD, UK_SUB, UK_MUL, UK_MADD, UK_MSUB, UK_MAX, UK_MINI, UK_ITOF, UK_FTOI };   /* vu_jx_up_decode's kinds */
