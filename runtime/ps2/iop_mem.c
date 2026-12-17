@@ -7,11 +7,13 @@
  *
  * Approximations: DMA transfers finish within one device step (CDVD, SIF and
  * the others move what they can per step; the bus is not timed); timer
- * gating (mode bits 0-2) is ignored; the pixel-clock and HBLANK timer sources
- * run at fixed NTSC rates. */
+ * gating (mode bits 0-2) is ignored. The pixel clock is 13.5 MHz in every
+ * video mode (ps2tek); the HBLANK source (timers 1 and 3) counts NTSC or PAL
+ * scanlines as the video mode set with SetGsCrt says (ps2tek Timers). */
 #include <intrin.h>
 #include "iop.h"
 #include "ps2_state.h"
+#include "gs_priv.h"
 
 static uint32_t g_istat, g_imask, g_ictrl;
 static uint32_t g_dpcr, g_dicr, g_dpcr2, g_dicr2, g_dmaen;
@@ -184,8 +186,9 @@ static void tm_advance(int i, uint64_t ticks) {
     }
     t->count = (uint32_t)cnt;
 }
-/* the clock sources: ticks = (frac + cycles x mul) / div, the remainder kept in frac. The two odd rates divide by a
- * constant; the others (the IOP clock divided by 1, 8, 16 or 256) shift. Run every 32 IOP cycles, so no 64-bit divide. */
+/* the clock sources: ticks = (frac + cycles x mul) / div, the remainder kept in frac. The two odd rates divide (the
+ * HBLANK line length follows the video mode); the others (the IOP clock divided by 1, 8, 16 or 256) shift. Run every
+ * 32 IOP cycles, so no 64-bit divide. */
 static void tm_run(int cycles) {
     static const uint8_t pre_shift[4] = { 0, 3, 4, 8 };
     for (int i = 0; i < 6; i++) {
@@ -194,9 +197,12 @@ static void tm_run(int cycles) {
         if (i == 0 && (t->mode & 0x100)) {                                     /* pixel clock, about 13.5 MHz */
             uint64_t total = t->frac + (uint64_t)cycles * 3662;
             t->frac = total % 10000; ticks = total / 10000;
-        } else if (i == 1 && (t->mode & 0x100)) {                              /* horizontal blank */
-            uint64_t total = t->frac + (uint64_t)cycles;
-            t->frac = total % 2343; ticks = total / 2343;
+        } else if ((i == 1 || i == 3) && (t->mode & 0x100)) {                  /* horizontal blank (timers 1 and 3) */
+            /* a scanline is 9370 bus cycles in NTSC, 9436 in PAL (ps2tek Timers) and the IOP clock is bus / 4: count
+             * in quarter IOP cycles, so NTSC's 2342.5 IOP cycles a line stays exact */
+            uint32_t line = g_gs_vmode == 3 ? 9436u : 9370u;
+            uint32_t total = (uint32_t)t->frac + (uint32_t)cycles * 4u;
+            t->frac = total % line; ticks = total / line;
         } else {
             int sh = i < 2 ? 0 : i == 2 ? ((t->mode & 0x200) ? 3 : 0) : pre_shift[(t->mode >> 13) & 3];
             uint64_t total = t->frac + (uint64_t)cycles;
