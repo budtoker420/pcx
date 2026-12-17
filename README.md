@@ -22,9 +22,10 @@ with sound, goes through its title screen and main menu, formats a memory card
 and creates its save file (or skips saving), plays the new-game cutscene and
 reaches gameplay with the player character walking the level, below real speed.
 A second disc, a PAL fighting game, goes through its menus and options, saves
-and loads on the memory card, and plays arcade fights stage after stage with
-music and sound effects, as well as its practice, training, story and 3D action
-modes.
+and loads on the memory card, and plays its arcade mode through all eight
+stages, final included, and its story mode through the final fight and the
+staff roll, with music and sound effects; its practice, training and 3D action
+modes play too.
 
 | Round | Part | Status |
 |---|---|---|
