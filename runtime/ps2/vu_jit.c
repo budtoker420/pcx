@@ -371,23 +371,25 @@ static void emit_land_p(Em *e, int c) {   /* P, when due by cycle c */
 static void emit_land(Em *e) {
     g_land = e->p;
     ld32(e, RCX, OFF(pq_n)); test32(e, RCX, RCX); uint8_t *empty = jcc(e, CC_E);
-    ld32(e, RAX, OFF(pq_head)); mov32(e, R8, RAX); shl_ri(e, R8, 4);
+    ld32(e, R8, OFF(pq_head)); shl_ri(e, R8, 4);
     mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); uint8_t *later = jcc(e, CC_A);   /* pq[head].rdy > cycle: nothing is due */
-    /* eax = head, ecx = count, r8 = 16 * head, r10d = the MAC values landed ORed together, r11d = the last (-1: none) */
+    /* ecx = count, r8 = 16 * head, r10d = the MAC entries landed ORed together, r11d = the last (-1: none); an entry's
+     * word is mac | kind << 16 | clip << 24, so of both only the low half counts */
     alu_rr(e, 0x31, R10, R10); movi32(e, R11, 0xFFFFFFFFu);
     uint8_t *loop = e->p;                                                     /* the entry at r8 is due */
-    alu_ri(e, 0, RAX, 1); alu_ri(e, 4, RAX, 15); alu_ri(e, 5, RCX, 1);
     mem_bi(e, 0, 0x80, 7, R8, OFF(pq) + 10); e1(e, 1);                      /* cmp byte [kind], 1 */
     uint8_t *clip = jcc(e, CC_NE);
-    mem_bi(e, 0, 0x0FB7, R11, R8, OFF(pq) + 8);                             /* movzx r11d, word [mac] */
+    mem_bi(e, 0, 0x8B, R11, R8, OFF(pq) + 8);                               /* mov r11d, [mac, kind, clip] */
     alu_rr(e, 0x09, R10, R11);
     uint8_t *next = e->p;
-    test32(e, RCX, RCX); uint8_t *done = jcc(e, CC_E);
-    mov32(e, R8, RAX); shl_ri(e, R8, 4);
+    alu_ri(e, 0, R8, 16); alu_ri(e, 4, R8, 0xF0);
+    alu_ri(e, 5, RCX, 1); uint8_t *done = jcc(e, CC_E);
     mem_bi(e, 1, 0x39, RDX, R8, OFF(pq)); jcc_to(e, CC_BE, loop);
     patch(done, e->p);
-    st32(e, RAX, OFF(pq_head)); st32(e, RCX, OFF(pq_n));
+    rr(e, 0, 0xC1, 5, R8); e1(e, 4);                                         /* shr r8d, 4 */
+    st32(e, R8, OFF(pq_head)); st32(e, RCX, OFF(pq_n));
     test32(e, R11, R11); uint8_t *nomac = jcc(e, 8);                        /* js: no MAC result among them */
+    alu_ri(e, 4, R11, 0xFFFF);
     st32(e, R11, OFF(mac));
     /* any() of both at once: the last value in bits 0-15, the OR in bits 16-31. x |= x >> 2, x |= x >> 1 leaves in
      * bit 4k the OR of nibble k (bits from the upper half only reach bits 14 and 15 of the lower, never a bit 4k);
@@ -404,9 +406,9 @@ static void emit_land(Em *e) {
     st32(e, RCX, OFF(status));
     uint8_t *qp = jmp(e);
     patch(clip, e->p);                                                        /* clip = (clip << 6 | c) & 0xFFFFFF */
-    mem_bi(e, 0, 0x0FB6, R8, R8, OFF(pq) + 11);                              /* movzx r8d, byte [clip] */
+    mem_bi(e, 0, 0x0FB6, RAX, R8, OFF(pq) + 11);                             /* movzx eax, byte [clip] */
     mem_op(e, 0, 0xC1, 4, OFF(clip)); e1(e, 6);                              /* shl dword [clip], 6 */
-    mem_op(e, 0, 0x09, R8, OFF(clip));                                       /* or [clip], r8d */
+    mem_op(e, 0, 0x09, RAX, OFF(clip));                                      /* or [clip], eax */
     mem_op(e, 0, 0x81, 4, OFF(clip)); e4(e, 0xFFFFFF);                       /* and dword [clip], 0xFFFFFF */
     jmp_to(e, next);
     patch(empty, e->p); patch(later, e->p); patch(nomac, e->p); patch(qp, e->p);
@@ -704,9 +706,12 @@ static void emit_clip(Gen *g, uint32_t hi) {
  * The generated code runs with MXCSR = MXCSR_VU, so a float multiply or add gives the exactly computed result cut
  * toward zero to 24 bits, as the VU does, with operands whose exponent is 0 read as zero (DAZ) and results under
  * 2^-126 coming out as signed zeros (FTZ; exponent-0 results are also zeroed here). What the host floats cannot
- * hold goes to the C routine (vu.c, exact double arithmetic): a lane in the dest mask with an operand of exponent
- * 255 or a result of 0x7F7FFFFF or more (where round toward zero stops). For an add the smaller operand first loses
- * the bits more than two places below the larger one's last (the VU's two guard bits), as in fadd. */
+ * hold goes to the C routine (vu.c, exact double arithmetic): a lane in the dest mask whose product or sum comes
+ * out as 0x7F7FFFFF or more. That is where round toward zero stops (an overflow gives 0x7F7FFFFF), and it is also
+ * what an operand of exponent 255 gives: to the host that is an infinity or a NaN, a product or sum of one is one
+ * again (exponent 255), and the cut below never touches it (it is never the smaller operand). So the test looks at
+ * the results only. For an add the smaller operand first loses the bits more than two places below the larger
+ * one's last (the VU's two guard bits), as in fadd. */
 static void kmov(Em *e, int x, int k) { xk(e, 0x66, MOVDQA, x, k); }
 static void kop(Em *e, uint32_t op, int x, int k) { xk(e, 0x66, op, x, k); }
 static void xmov(Em *e, int d, int s) { x66(e, MOVDQA, d, s); }
@@ -716,24 +721,22 @@ static void xsrc(Em *e, int x, uint32_t hi, int src) {   /* x = the second opera
     xrm(e, 0x66, MOVD, x, RBX, src == US_BC ? OFF_VF(ft, hi & 3) : src == US_I ? OFF(i) : OFF(q));
     xrri(e, 0x66, PSHUFD, x, x, 0);
 }
-/* x6 = a * b (a in x0, b in x1), x4 = the largest |operand|, x5 = underflow lanes, x7 = zero lanes; x0-x3 are free after */
+/* x6 = a * b (a in x0, b in x1), x4 = |a * b| as the host gave it, x5 = underflow lanes, x7 = zero lanes; x0-x3 are free after */
 static void fm_mul(Em *e) {
     xmov(e, 3, 0); xrr(e, 0, MULPS, 3, 1);
-    xmov(e, 4, 0); kop(e, PAND, 4, K_ABS);
+    xmov(e, 5, 0); kop(e, PAND, 5, K_ABS);
     xmov(e, 6, 1); kop(e, PAND, 6, K_ABS);
-    xmov(e, 5, 4); x66(e, PMINUD, 5, 6); x66(e, PMAXUD, 4, 6);
-    xmov(e, 6, 3); kop(e, PAND, 6, K_ABS); x66(e, PMAXUD, 4, 6);
+    x66(e, PMINUD, 5, 6);
+    xmov(e, 6, 3); kop(e, PAND, 6, K_ABS); xmov(e, 4, 6);
     kmov(e, 7, K_MIN); x66(e, PCMPGTD, 7, 6);                    /* zero result */
     kop(e, PCMPGTD, 5, K_MANT); x66(e, PAND, 5, 7);              /* both operands nonzero, result zero: underflow */
     xmov(e, 6, 7); kop(e, PAND, 6, K_ABS); x66(e, PANDN, 6, 3);   /* the zero lanes keep their sign only */
 }
-/* a += b: x4 (largest |operand|) and x5 (underflow lanes) are updated (set when first), x7 = zero lanes; t0-t3 are
- * free registers */
+/* a += b: x4 (the largest |result| so far, as the host gave it) and x5 (underflow lanes) are updated (set when first),
+ * x7 = zero lanes; t0-t3 are free registers */
 static void fm_add(Em *e, int a, int b, int first, int t0, int t1, int t2, int t3) {
     xmov(e, t0, a); kop(e, PAND, t0, K_ABS);
     xmov(e, t1, b); kop(e, PAND, t1, K_ABS);
-    if (first) xmov(e, 4, t0); else x66(e, PMAXUD, 4, t0);
-    x66(e, PMAXUD, 4, t1);
     xmov(e, t2, t0); xsh(e, PSHIFT, 2, t2, 23); xmov(e, t3, t1); xsh(e, PSHIFT, 2, t3, 23); x66(e, PSUBD, t2, t3);   /* d = ea - eb */
     x66(e, PMINUD, t0, t1); kop(e, PCMPGTD, t0, K_MANT);        /* t0: both nonzero */
     x66(e, PXOR, t1, t1); x66(e, PCMPGTD, t1, t2);               /* t1: a is the smaller */
@@ -745,7 +748,8 @@ static void fm_add(Em *e, int a, int b, int first, int t0, int t1, int t2, int t
     x66(e, PCMPEQD, t2, t2); x66(e, PXOR, t1, t2); x66(e, POR, t1, t3); x66(e, PAND, a, t1);
     xmov(e, t1, a); x66(e, PXOR, t1, b); kop(e, PCMPEQD, t1, K_SIGN); x66(e, PANDN, t1, t0);   /* t1: nonzero, not x - x */
     xrr(e, 0, ADDPS, a, b);
-    xmov(e, t0, a); kop(e, PAND, t0, K_ABS); x66(e, PMAXUD, 4, t0);
+    xmov(e, t0, a); kop(e, PAND, t0, K_ABS);
+    if (first) xmov(e, 4, t0); else x66(e, PMAXUD, 4, t0);
     kmov(e, 7, K_MIN); x66(e, PCMPGTD, 7, t0);                   /* zero result */
     xmov(e, t2, 7); kop(e, PAND, t2, K_ABS); x66(e, PANDN, t2, a); xmov(e, a, t2);
     x66(e, PAND, t1, 7);                                         /* a zero from two nonzero operands that do not cancel: underflow */
@@ -818,7 +822,8 @@ static int emit_fmac(Gen *g, const JIns *in) {
     xmov(e, t, 7); x66(e, PACKSSDW, t, r); x66(e, PACKSSDW, 5, 5); x66(e, PACKSSWB, t, 5);
     kop(e, PSHUFB, t, K_REV); xrr(e, 0x66, PMOVMSKB, RAX, t);
     int rl = ((lm & 1) << 3) | ((lm & 2) << 1) | ((lm & 4) >> 1) | ((lm & 8) >> 3);
-    alu_ri(e, 4, RAX, (uint32_t)rl * 0x111u); alu_ri(e, 1, RAX, 1u << 16);
+    if (rl != 15) alu_ri(e, 4, RAX, (uint32_t)rl * 0x111u);   /* (K_REV left the top four bytes clear) */
+    alu_ri(e, 1, RAX, 1u << 16);
     fm_store(e, r, dst, lm, tmp, t);
     emit_pend(e);
     g->slow[n].back = e->p;
