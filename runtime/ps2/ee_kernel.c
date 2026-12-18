@@ -209,7 +209,14 @@ static void ret_to_thread(Thread *t, uint64_t v) { t->r[2].d[0] = (uint64_t)(int
  * is assumed. The test disc's SIF command handler copies each packet
  * to its stack frame with LQ/SQ and reads the command id back with LW; on a stack 8 bytes off the id read 0, an RPC end
  * was taken for user command 0 and dropped, the RPC's packet stayed allocated, the EE's card library saw its card check as still running, so
- * the game stopped checking the cards and never sent the format. */
+ * the game stopped checking the cards and never sent the format.
+ * The DMAC, the VUs and the VIFs go on while a handler runs (they are not the CPU: ps2tek DMAC, a transfer runs on its
+ * own once started): every CB_SIDE_STEP EE cycles of handler time they get those cycles, as in a sub-step of the main
+ * loop (ps2_core.c). A shorter handler sees no change. The PAL fighting game's VBLANK handler starts a GIF transfer of
+ * a whole movie picture and then waits in the handler for CHCR.STR to clear before it starts the next; with the DMAC
+ * standing still the wait never ended, the handler was cut off every field before it cleared the flag the main thread
+ * waits for, and the ending movie stayed black. */
+#define CB_SIDE_STEP 500
 uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2) {
     EE saved = g_ee;
     g_ee.idle = 0;
@@ -218,7 +225,16 @@ uint32_t ee_call_guest(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2) {
     g_ee.r[31].d[0] = (uint64_t)(int64_t)(int32_t)(STUB_ADDR + 8);
     ee_set_pc(addr);
     g_in_cb++;
-    for (int i = 0; i < 1000000 && g_ee.pc != STUB_ADDR + 8 && !g_ee.halted && !g_ended; i++) ee_run_slice(1);
+    uint64_t side = g_ee.cycles;
+    int i;
+    for (i = 0; i < 1000000 && g_ee.pc != STUB_ADDR + 8 && !g_ee.halted && !g_ended; i++) {
+        ee_run_slice(1);
+        if (g_ee.cycles - side >= CB_SIDE_STEP) { int c = (int)(g_ee.cycles - side); side = g_ee.cycles; dmac_run(c); vu_run(c); vif_run(c); }
+    }
+    if (i == 1000000) {
+        static int warned;
+        if (!warned) { warned = 1; LOG("ee: handler %08X did not return after 1000000 instructions (pc %08X): cut off", addr, g_ee.pc); }
+    }
     g_in_cb--;
     uint64_t cycles = g_ee.cycles;
     int halted = g_ee.halted;
