@@ -559,8 +559,8 @@ commands), `ipu_vlc.c` (the variable length code tables), `ipu_dct.c` (scans, qu
 | Output FIFO (8 quadwords): DMA channel 3 and 128-bit reads of 0x10007000 | implemented | a macroblock's output waits in an internal buffer and moves into the FIFO as it drains; the command ends when everything is in the FIFO. A CPU read of an empty FIFO runs the IPU until data appears, else reads zero |
 | BCLR | implemented | clears the FIFO and the buffer, sets BP |
 | IDEC | implemented | one slice: macroblock address increment (none before the first macroblock, whose stream starts at its macroblock type: the PAL fighting game's intra movies misparse otherwise), intra macroblock type (table B-2), optional DCT type bit (DTD), quantiser_scale_code, six blocks, IDCT, colour conversion to RGB32 or RGB16 (OFM), DTE dithering (RGB16), SGN; QSC from the command, updated by macroblock_quant; DC predictors reset at the start of the command; ends when the next 23 bits are zero (SCD set), or (assumed from the PAL fighting game's intra movies, which end each picture in one more address increment and zeros up to a byte-aligned start code, then skip the start code with FDEC) when the bits up to the next byte boundary are followed by a start code: the bit pointer is left on the start code |
-| BDEC | implemented | one macroblock: intra (MBI) or non-intra (reads the coded_block_pattern code, table B-9, and decodes only the coded blocks); DCR resets the DC predictors; DT (field DCT) puts the luma lines back in frame order; output is 6 blocks of 64 signed 16-bit samples (Y0 Y1 Y2 Y3 Cb Cr, 48 quadwords), intra samples clipped to 0..255, non-intra residuals to -256..255 |
-| VDEC | implemented | tables: macroblock address increment (34 = escape, add 33), macroblock type for I/P/B/D pictures (PCT), motion code (signed, sign bit read), DMV. Result bits: see "approximate" below |
+| BDEC | implemented | one macroblock: intra (MBI) or non-intra (reads the coded_block_pattern code, table B-9, and decodes only the coded blocks); DCR resets the DC predictors; DT (field DCT) puts the luma lines back in frame order; output is RAW16, 384 signed 16-bit samples (48 quadwords): luma as a 16x16 raster, then Cb and Cr 8x8 (assumed from the PAL fighting game's ending movie: its library adds its prediction to this and sends the sum to CSC; with the luma raster all 74 pictures checked match an independent MPEG-2 decoder within IDCT rounding, with four 8x8 luma blocks every moving macroblock drifted and the CSC input was scrambled); intra samples clipped to 0..255, non-intra residuals to -256..255 |
+| VDEC | implemented | tables: macroblock address increment (35 = macroblock_escape, add 33; 34 = MPEG-1 stuffing), macroblock type for I/P/B/D pictures (PCT), motion code (signed, sign bit read), DMV. Result: the value in bits 0-15 (signed), the code length in bits 16-31, 0 for an invalid code (assumed, see below) |
 | FDEC | implemented | skips FB bits, result = next 32 bits (not consumed) |
 | SETIQ | implemented | 64 bytes in zigzag order into the intra (IQM 0) or non-intra matrix; defaults are the MPEG-2 default matrices |
 | SETVQ, PACK | approximate | SETVQ reads the 16-entry RGB16 palette (32 bytes). PACK takes RGB32 macroblocks and writes RGB16 (DTE dither) or INDX4 (nearest palette entry by squared RGB distance, low nibble first) |
@@ -572,8 +572,11 @@ commands), `ipu_vlc.c` (the variable length code tables), `ipu_dct.c` (scans, qu
 | Timing | approximate | IDEC 900 EE cycles a macroblock, BDEC 600, CSC and PACK 350, SETIQ 100, others at once; the output and input DMA beats cost 2 EE cycles each. Register reads while BUSY advance the IPU by the EE cycles that passed |
 
 Approximate or unverified against hardware (ps2tek does not give them): the bit layout of the VDEC macroblock-type
-result (this implementation returns flags: 1 intra, 2 pattern, 4 backward, 8 forward, 16 quant) and the value
-returned for the macroblock address escape; whether BDEC outputs field-DCT luma in frame order; the dither matrix
+value (this implementation returns flags: 1 intra, 2 pattern, 4 backward, 8 forward, 16 quant), the VDEC result
+word (value in bits 0-15, code length in bits 16-31, 0 = error) and the values 35 (escape) and 34 (stuffing) for
+the macroblock address increment, and the RAW16 luma raster of BDEC: all four are what the PAL fighting game's MPEG
+library expects (it reads the value from bits 0-15 and takes 0 as an error), and with them its ending movie's I, P
+and B pictures match an independent MPEG-2 decoder; whether BDEC outputs field-DCT luma in frame order; the dither matrix
 ({-4,0,-3,1},{2,-2,3,-1},{-3,1,-4,0},{3,-1,2,-2}); the RGB16 alpha bit (taken from alpha bit 6); the PACK nearest-colour
 rule; that IDEC's first macroblock has no address increment and that a slice also ends at a byte-aligned start code (both from one game's movies, not a hardware test); the CSC rounding (BT.601 with 7-bit coefficients, chroma replicated); that IPU_CTRL.RST keeps the quantiser
 matrices and thresholds; the busy times. Not implemented: D (DC-only) pictures beyond the one-bit macroblock type,
@@ -588,7 +591,10 @@ difference of 3 against the reference YCbCr converted by the same colour convers
 VDEC, FDEC and BDEC with a small motion compensator written in the harness (half-sample vectors, bidirectional
 prediction, skipped macroblocks): ten-frame streams match the reference within 2 levels on every sample, with no
 parse error. A guest program run in PCX (hand-assembled, DMA through channels 4 and 3, FDEC, IDEC, an INTC check) produced
-the same bytes as the harness.
+the same bytes as the harness. In a game: the PAL fighting game's ending movie (MPEG-2, 640x448 interlaced, I, P and B
+pictures decoded by its own library with VDEC, FDEC, BDEC and CSC): the CSC input of its first 74 pictures (its own
+reconstruction) matches an independent decoder run on the movie's video sectors, I pictures exactly, P and B within 1
+level (mean difference 0.03).
 
 ## Performance (R7)
 

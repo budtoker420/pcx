@@ -23,9 +23,10 @@ and creates its save file (or skips saving), plays the new-game cutscene and
 reaches gameplay with the player character walking the level, below real speed.
 A second disc, a PAL fighting game, goes through its menus and options, saves
 and loads on the memory card, and plays its arcade mode through all eight
-stages, final included, and its story mode through the final fight and the
-staff roll, with music and sound effects; its practice, training and 3D action
-modes play too.
+stages, final included, and its story mode through the final fight, the
+ending movie and the staff roll, with music and sound effects; its opening
+movie plays at start-up, and its practice, training and 3D action modes play
+too.
 
 | Round | Part | Status |
 |---|---|---|
@@ -36,7 +37,7 @@ modes play too.
 | R5 | I/O processor, disc drive, the game's own IOP modules | done: the test disc reaches its boot screen |
 | R6 | Controllers, memory cards, sound | done: DualShock 2 (keyboard and XInput), 8 MB memory cards (`saves\<serial>\Mcd001.ps2`) at the card port's own clock (formatting takes about 3 s, the first save about 6 s), SPU2 sound chip; the test disc loads its sound bank |
 | R7 | GS completeness: the test disc in game | in progress: intro, title, menu, memory card format and save file, new-game cutscene and gameplay are reached; the player stays on the ground and the streaks across gameplay are gone |
-| R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; the PAL fighting game decodes its intro pictures with it |
+| R8 | Video decoding (IPU) | done: MPEG-1/2 decoder, checked against a reference decoder; the PAL fighting game plays its opening movie and its story-mode ending movie (I, P and B pictures, matching a reference decoder) |
 | R9+ | Speed (recompilers) and a Direct3D 11 GS renderer | in progress: x64 recompilers for the EE and both vector units are done (checked against the interpreters), the software GS renderer draws on several threads; the Direct3D 11 renderer is not started |
 
 ### Current roadblocks

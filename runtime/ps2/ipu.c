@@ -136,7 +136,7 @@ static int idec_unit(int *cost) {
      * increment (the PAL fighting game's intra movies; read with an increment first, their pictures misparse in the first
      * macroblock, which only sometimes falls back into step) */
     if (!g.first) {
-        while ((inc = ipu_vlc_mbai()) == 34) {}
+        while ((inc = ipu_vlc_mbai()) >= 34) {}
         if (g_ipu_starved) return 0;
         if (!inc) { g_ipu_err = 1; return 1; }
     }
@@ -173,9 +173,14 @@ static int bdec_unit(int *cost) {
     for (int i = 0; i < 6; i++)
         if (!ipu_block(blk[i], i, mbi, g.dcpred, (int)g.idp, (int)g.ivf, (int)g.as, (int)g.mp1, qs, mbi || (cbp >> (5 - i) & 1))) return g_ipu_starved ? 0 : 1;
     if (g_ipu_starved) return 0;
+    /* RAW16 out: luma as a 16x16 raster (256 samples, field DCT lines back in frame order), then Cb and Cr 8x8. Assumed
+     * (ps2tek gives no layout) from the PAL fighting game's ending movie: its MPEG library adds its motion-compensated
+     * prediction to this output and sends the sum to CSC. With the luma raster every P and B picture matches an
+     * independent MPEG-2 decoder within IDCT rounding; with the luma as four 8x8 blocks they drifted in every moving
+     * macroblock and the CSC input was scrambled */
     place_y(blk, g.cmd >> 25 & 1, y16);
     int16_t o[384];
-    for (int b = 0; b < 4; b++) for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) o[b * 64 + r * 8 + c] = y16[((b >> 1) * 8 + r) * 16 + (b & 1) * 8 + c];
+    memcpy(o, y16, 512);
     memcpy(o + 256, blk[4], 128); memcpy(o + 320, blk[5], 128);
     if (mbi) for (int i = 0; i < 384; i++) o[i] = (int16_t)clip255(o[i]);
     emit(o, 48);
@@ -207,13 +212,18 @@ static int do_unit(int *cost) {
     case OP_BDEC: return bdec_unit(cost);
     case OP_VDEC: {
         ipu_skip(g.fb);
-        int tbl = g.cmd >> 26 & 3, v = 0;
+        int tbl = g.cmd >> 26 & 3, v = 0, b0 = g.bit;
         if (tbl == 0) v = ipu_vlc_mbai();
         else if (tbl == 1) v = ipu_vlc_mbtype((int)g.pct);
         else if (tbl == 2) { v = ipu_vlc_motion(); if (v == 99) { g_ipu_err = 1; v = 0; } }
         else v = ipu_vlc_dmv();
         if (g_ipu_starved) return 0;
-        g.result = (uint32_t)v; g.result_valid = 1; g.done = 1;
+        /* the decoded value in bits 0-15 (signed), the code length in bits 16-31; an invalid code reads no bits and
+         * gives 0. Assumed: ps2tek gives only "bits 0-31: result". The PAL fighting game's MPEG library takes the
+         * value from bits 0-15 and treats a result of 0 as a decode error, so a valid code (motion code 0 included)
+         * must leave bits 16-31 non-zero; with this its P and B pictures match an independent decoder */
+        { int len = g.bit - b0; g.result = len > 0 ? ((uint32_t)v & 0xFFFFu) | (uint32_t)len << 16 : 0; }
+        g.result_valid = 1; g.done = 1;
         return 1;
     }
     case OP_FDEC:

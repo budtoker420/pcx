@@ -99,7 +99,11 @@ int ipu_vlc_mbai(void) {
     int i = find(k_mbai, 33, 11);
     if (i >= 0) return i + 1;
     if (g_ipu_starved) return 0;
-    if (ipu_peek(11) == 8) { g_ipu_err = 0; ipu_skip(11); return 34; }   /* macroblock_escape "00000001000" */
+    /* the two 11-bit codes past the table: 35 = macroblock_escape "00000001000" (add 33 and go on), 34 =
+     * macroblock_stuffing "00000001111" (MPEG-1; read it and go on). Those values are what the PAL fighting game's
+     * MPEG library tests the VDEC result for (assumed to be the hardware's; ps2tek gives no VDEC result values) */
+    uint32_t c = ipu_peek(11);
+    if (c == 8 || c == 15) { g_ipu_err = 0; ipu_skip(11); return c == 8 ? 35 : 34; }
     return 0;
 }
 

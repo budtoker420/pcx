@@ -14,7 +14,7 @@ enum { MBT_INTRA = 1, MBT_PATTERN = 2, MBT_BWD = 4, MBT_FWD = 8, MBT_QUANT = 16 
 
 /* ipu_vlc.c: every function consumes the code it decodes */
 void ipu_vlc_init(void);
-int ipu_vlc_mbai(void);                         /* 1-33, 34 = escape (add 33 and go on), 0 = invalid */
+int ipu_vlc_mbai(void);                         /* 1-33, 34 = stuffing, 35 = escape (add 33), 0 = invalid */
 int ipu_vlc_mbtype(int pct);                    /* flags, -1 invalid; pct 1 = I, 2 = P, 3 = B */
 int ipu_vlc_motion(void);                       /* signed motion_code, 99 = invalid */
 int ipu_vlc_dmv(void);
