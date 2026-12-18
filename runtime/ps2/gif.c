@@ -52,7 +52,7 @@ static Pk P = { .at_eop = 1 };
 static Pk g_p3save;             /* the PATH3 IMAGE packet paused for PATH1/PATH2 (IMT) */
 static int g_p3saved;
 static uint32_t g_tag_w[4];     /* GIF_TAG0-3 */
-static uint32_t g_q_bits = 0x3F800000u;   /* the Q of the last ST (1.0f after a tag) */
+static uint32_t g_q_bits = 0x3F800000u;   /* the GS Q register: the Q of the last PACKED ST (1.0f after a tag), for the next RGBA */
 static uint64_t g_rgbaq;        /* the last RGBAQ value sent to the GS */
 static int g_in_proc;
 
@@ -89,9 +89,13 @@ static __forceinline void packed_qw(int d, uint64_t lo, uint64_t hi) {
         reg_write(0x01, (lo & 0xFF) | ((lo >> 32 & 0xFF) << 8) | ((hi & 0xFF) << 16) | ((hi >> 32 & 0xFF) << 24) | ((uint64_t)g_q_bits << 32));
         break;
     case 0x2:                                                                              /* ST + Q */
+        /* The Q goes to the GS Q register (ps2tek: set to 1.0f when a GIFtag is read) and reaches RGBAQ with the
+         * next PACKED RGBA write, not at once: a vertex kicked between the ST and that write keeps the Q RGBAQ
+         * already holds. Assumed from the test disc's shadow, which sends RGBA, ST, XYZF2, ST, XYZF2, ST, XYZF2
+         * with Q bits 0x0000000E (a GIF tag word its micro program left in the register) in the first ST; taken at
+         * once, that Q of about 0 throws the first vertex's texture coordinates out (docs/ps2-hardware.md, GIF) */
         g_q_bits = (uint32_t)hi;
         reg_write(0x02, lo);
-        reg_write(0x01, (g_rgbaq & 0xFFFFFFFFull) | ((uint64_t)g_q_bits << 32));          /* the Q lands in the GS's RGBAQ */
         break;
     case 0x3: reg_write(0x03, (lo & 0x3FFF) | ((lo >> 32 & 0x3FFF) << 16)); break;        /* UV */
     case 0x4: case 0xC: {                                                                  /* XYZF2 / XYZF3 (ADC = bit 111) */

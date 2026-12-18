@@ -109,7 +109,7 @@ not included in this repository).
 | Feature | Status | Notes |
 | --- | --- | --- |
 | GIFtag: NLOOP, EOP, PRE/PRIM (PACKED only), FLG, NREG (0 = 16), NLOOP = 0 | implemented | Q is 1.0 after a tag |
-| PACKED: PRIM, RGBAQ (Q from the last ST), ST+Q, UV, XYZF2/XYZ2 with ADC (bit 111 selects XYZF3/XYZ3), FOG, A+D, NOP, TEX0/CLAMP (low 64 bits) | implemented | XYZF3/XYZ3 descriptors (0xC, 0xD) are read in the same packed layout, always no-kick (not documented) |
+| PACKED: PRIM, RGBAQ (Q from the last ST), ST+Q, UV, XYZF2/XYZ2 with ADC (bit 111 selects XYZF3/XYZ3), FOG, A+D, NOP, TEX0/CLAMP (low 64 bits) | implemented | XYZF3/XYZ3 descriptors (0xC, 0xD) are read in the same packed layout, always no-kick (not documented). ST's Q goes to the GS Q register and reaches RGBAQ only with the next PACKED RGBA, so vertices kicked before that keep the old Q (assumed: ps2tek's STQ text can be read either way; the NTSC test disc's shadow sends RGBA, ST, XYZF2, ST, XYZF2, ST, XYZF2 with Q bits 0x0000000E in the first ST and only draws right this way. Console test booked) |
 | REGLIST, IMAGE (to HWREG, two words per quadword) | implemented | an odd REGLIST count drops the last doubleword |
 | PATH3: DMA channel 2 and the GIF FIFO (0x10006000) into a queue; M3R mask, VIF1 mask hook (`gif_set_vif_path3_mask`), IMT | implemented | a mask only acts between packets (and in IMAGE data with IMT); this is an approximation |
 | GIF_CTRL (reset, temporary stop), GIF_MODE, GIF_STAT (masks, IMT, stop, PATH3 queued, output busy / active path, direction, FIFO count), GIF_TAG0-3, GIF_CNT | implemented | GIF_P3CNT/P3TAG read 0 (PATH3 is never interrupted mid-packet) |
