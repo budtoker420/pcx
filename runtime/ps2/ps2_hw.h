@@ -36,7 +36,7 @@ void gs_present(HostFrame *f);              /* PCRTC: read out the displayed fra
 int gs_present_start(HostFrame *f);         /* the same, by the GS threads while the EE goes on: 0 = not possible, use gs_present */
 void gs_present_wait(void);                 /* until the rows of the picture gs_present_start began are read (any thread) */
 const uint32_t *gs_picture_row(int y, int *n);   /* then: its rows as the program displays them (pcrtc.c), NULL past the last */
-void gs_present_finish(const HostFrame *f);              /* and the output picture, in f->px */
+void gs_present_finish(const HostFrame *f, int fresh);   /* and the output picture, in f->px; fresh: it is a new one */
 
 /* ---- GS drawing and local memory: gs_mem.c, gs_draw.c */
 #define GS_MEM_SIZE (4u << 20)

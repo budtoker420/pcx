@@ -11,7 +11,7 @@
  *
  * The picture has the size of the source pixels, without any analogue scaling: the rectangle around both circuits, with
  * BGCOLOR where neither is. Field-read interlace (FFMD = 0) shows the whole frame buffer at
- * once; frame-read interlace repeats each row. The output alpha (AMOD) and the EXT inputs
+ * once; frame-read interlace puts the fields together in gs_present_finish. The output alpha (AMOD) and the EXT inputs
  * are not modelled.
  *
  * The registers are taken at the call (setup). The rows are then read either at once (gs_present) or by the GS
@@ -53,27 +53,36 @@ static struct {
     int w, h, rows;                 /* the output picture; rows read into px */
     int x0, y0, sh, sv;             /* its first pixel in DISPLAY's units, and the size of a pixel in them */
     int cx, cy, cw, ch;             /* the circuits' part of it: the rest is border */
-    int frame;                      /* a frame-mode picture: px gets every other row, each for two lines */
+    int frame, first;               /* one field of a frame-mode picture: px gets its rows, the output's first, first + 2, ... */
 } P;
 static volatile LONG g_left;            /* rows not read yet */
 static HANDLE g_ready;                  /* set when there are none left */
 
-static uint32_t *g_fld;                 /* the rows of a frame-mode picture */
+/* the last four fields of a frame-mode picture (g_cur the newest), and which of them had a new picture */
+static uint32_t *g_fld[4];
 static size_t g_fld_size;
+static int g_cur;
+static unsigned g_fresh;
 
-static int field_room(size_t n) {       /* room for a field of n pixels: 0 = no memory */
-    if (n > g_fld_size) { free(g_fld); g_fld = malloc(n * 4); g_fld_size = g_fld ? n : 0; }
+static int next_field(size_t n) {       /* room for a field of n pixels: 0 = no memory */
+    if (n > g_fld_size) {
+        for (int i = 0; i < 4; i++) { free(g_fld[i]); g_fld[i] = calloc(n, 4); }
+        g_fld_size = g_fld[0] && g_fld[1] && g_fld[2] && g_fld[3] ? n : 0;
+        g_fresh = 0;
+    }
+    g_cur = (g_cur + 1) & 3;
     return g_fld_size != 0;
 }
 
 static void setup(HostFrame *f) {
     uint64_t pmode = gs_priv_rd(0x12000000u), smode2 = gs_priv_rd(0x12000020u), bg = gs_priv_rd(0x120000E0u);
+    const int was[] = { P.frame, P.first, P.w, P.h, P.y0, P.cx, P.cy, P.cw, P.ch };
     int interlaced = (int)(smode2 & 1);
     P.bgc = (uint32_t)(bg & 0xFF) << 16 | (uint32_t)(bg >> 8 & 0xFF) << 8 | (uint32_t)(bg >> 16 & 0xFF);
     P.c[0] = get_circuit(0); P.c[1] = get_circuit(1);
     P.alp = (int)(pmode >> 8 & 0xFF); P.mmod = (int)(pmode >> 5 & 1); P.slbg = (int)(pmode >> 7 & 1);
     P.px = f->px; f->aspect = 4.0 / 3.0;
-    P.frame = 0;
+    P.frame = 0; P.first = 0;
     P.off = !P.c[0].en && !P.c[1].en;
     if (P.off) {                                                       /* nothing enabled yet: the video mode's size, background colour */
         P.w = 640; P.h = g_gs_vmode == 3 ? 512 : g_gs_vmode == 0x1A || g_gs_vmode == 0x50 ? 480 : 448;
@@ -81,7 +90,7 @@ static void setup(HostFrame *f) {
         snprintf(f->info, sizeof f->info, "PCRTC: display off");
     } else {
         /* The output pixel is the smaller circuit pixel, on that circuit's grid (hx, hy); a frame-mode picture is laid
-         * out in raster lines. */
+         * out in raster lines, as its two fields do not show the same ones. */
         const Circuit *hx = NULL, *hy = NULL, *c;
         int x0 = 4096, y0 = 2048, x1 = 0, y1 = 0, ax, ay, bx, by;
         P.frame = interlaced && (smode2 >> 1 & 1);
@@ -111,9 +120,15 @@ static void setup(HostFrame *f) {
     }
     P.rows = P.h;
     if (P.frame) {
-        P.rows = (P.h + 1) / 2;
-        if (field_room((size_t)P.w * P.rows)) P.px = g_fld;
-        else { P.frame = 0; P.off = 1; P.rows = P.h; }
+        /* Raster line r belongs to the field CSR.FIELD = r & 1: the read-out is at the end of the blanking, so FIELD (it
+         * flips where the blanking starts) is already that of the field about to be shown. */
+        P.first = ((int)(gs_priv_rd(0x12001000u) >> 13) ^ P.y0) & 1;
+        P.rows = (P.h - P.first + 1) / 2;
+        if (P.rows > 0 && next_field((size_t)P.w * ((P.h + 1) / 2))) {
+            const int now[] = { P.frame, P.first ^ 1, P.w, P.h, P.y0, P.cx, P.cy, P.cw, P.ch };
+            if (memcmp(now, was, sizeof now)) g_fresh = 0;             /* the fields before are of no use */
+            P.px = g_fld[g_cur];
+        } else { P.frame = 0; P.off = 1; P.rows = P.h; }
     }
     f->w = P.w; f->h = P.h;
 }
@@ -142,7 +157,7 @@ static uint32_t merge(uint32_t a, uint32_t b, int alpha) {
 
 /* one row of the picture (of the field, in frame mode), from local memory as it is now */
 void pcrtc_row(int y) {
-    const int w = P.w, r = P.frame ? P.y0 + 2 * y : P.y0 + y * P.sv;
+    const int w = P.w, r = P.frame ? P.y0 + P.first + 2 * y : P.y0 + y * P.sv;
     uint32_t src[2][4096], tmp[4096], *row = P.px + (size_t)y * w;
     int from[2] = { 0, 0 }, to[2] = { 0, 0 }, n, x;     /* each circuit's part of the row */
     for (n = 0; n < 2 && !P.off; n++) {
@@ -183,18 +198,38 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 const uint32_t *gs_picture_row(int y, int *n) {
     *n = P.cw;
     if (y >= (P.frame ? P.ch & ~1 : P.ch)) return NULL;
-    return P.px + (size_t)(P.frame ? ((P.cy + 1) >> 1) + (y >> 1) : P.cy + y) * P.w + P.cx;
+    return P.px + (size_t)(P.frame ? ((P.cy - P.first + 1) >> 1) + (y >> 1) : P.cy + y) * P.w + P.cx;
 }
 
-/* Once the rows are read: puts the output picture together. */
-void gs_present_finish(const HostFrame *f) {
-    const int w = P.w, first_row = (P.cy + 1) >> 1, last_row = (P.cy + P.ch - 1) >> 1;
-    int y, x;
+/* Once the rows are read: puts the output picture together. fresh: the picture is not the one of the field before.
+ *
+ * Frame-mode interlace: a console shows this field's rows on every other line and the next field's on the lines between.
+ *  - A program that draws a new picture for every field draws the two half a source row apart, or lets them bob. This
+ *    field's rows go to their own lines. A line between them keeps the row the last field put there where nothing moves
+ *    (that row, the one above and the one below are what they were a frame before): a still scene stands still, with
+ *    all of its lines. Where something moves it repeats the row above, as a television's own deinterlacer would.
+ *  - A program that shows each picture for two fields or more gets both lines of a pair from the one row, in either
+ *    field, so its picture does not move with the field; on a console the eye makes the same of the two.
+ * Three new pictures in the last four fields make it the first kind (assumed: one held field is a late picture). */
+void gs_present_finish(const HostFrame *f, int fresh) {
+    const int w = P.w;
+    int y, x, field, first_row, last_row;
     if (!P.frame) return;
+    g_fresh = (g_fresh << 1 | (unsigned)(fresh != 0)) & 15;
+    field = 0xE880 >> g_fresh & 1;      /* three or four of the four bits set */
+    first_row = (P.cy - P.first + 1) >> 1; last_row = (P.cy + P.ch - 1 - P.first) >> 1;
     for (y = 0; y < P.h; y++) {
         uint32_t *o = f->px + (size_t)y * w;
+        const uint32_t *now = g_fld[g_cur];
         if (y < P.cy || y >= P.cy + P.ch) { for (x = 0; x < w; x++) o[x] = P.bgc; continue; }
-        memcpy(o, g_fld + (size_t)clampi(first_row + ((y - P.cy) >> 1), first_row, last_row) * w, (size_t)w * 4);
+        if (!field) memcpy(o, now + (size_t)clampi(first_row + ((y - P.cy) >> 1), first_row, last_row) * w, (size_t)w * 4);
+        else if (!((y ^ P.first) & 1)) memcpy(o, now + (size_t)((y - P.first) >> 1) * w, (size_t)w * 4);
+        else {
+            const uint32_t *last = g_fld[(g_cur + 3) & 3], *now2 = g_fld[(g_cur + 2) & 3], *last2 = g_fld[(g_cur + 1) & 3];   /* one, two and three fields ago */
+            size_t m = (size_t)(y >> 1) * w, a = (size_t)clampi((y - P.first - 1) >> 1, first_row, last_row) * w;
+            size_t b = (size_t)clampi((y - P.first + 1) >> 1, first_row, last_row) * w;
+            for (x = 0; x < w; x++) o[x] = ((now[a + x] ^ now2[a + x]) | (now[b + x] ^ now2[b + x]) | (last[m + x] ^ last2[m + x])) ? now[a + x] : last[m + x];
+        }
     }
 }
 

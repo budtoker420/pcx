@@ -264,8 +264,9 @@ static void ps2_run(void) {
 /* f's rows are read: puts the picture together. 1 when it differs from the one before */
 static int picture_new(const HostFrame *f) {
     uint64_t h = hash_picture();
-    gs_present_finish(f);
-    if (h == g_pic_hash) return 0;
+    int fresh = h != g_pic_hash;
+    gs_present_finish(f, fresh);
+    if (!fresh) return 0;
     g_pic_hash = h; InterlockedIncrement(&g_pictures);
     return 1;
 }
