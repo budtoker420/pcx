@@ -1,6 +1,6 @@
 /* Developer self-test for the PS2 GS local memory and software rasteriser.
  * Not part of pcx.exe. Build (from a VS developer prompt, in the repo root):
- *   cl /nologo /W3 /Iruntime /D_CRT_SECURE_NO_WARNINGS tools\gs_selftest.c ^
+ *   cl /nologo /W3 /Iruntime /Iruntime\ps2 /D_CRT_SECURE_NO_WARNINGS tools\gs_selftest.c ^
  *      runtime\ps2\gs_mem.c runtime\ps2\gs_draw.c runtime\ps2\gs_thread.c /Fe:<out>\gs_selftest.exe
  * Run: gs_selftest.exe <output folder>   (writes scene*.bmp there, prints PASS/FAIL).
  * The memory tests check that every pixel format round-trips through the
@@ -13,9 +13,14 @@
 #include <string.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
+#include "ps2_state.h"
 
 void gs_priv_event(int reg, uint64_t v) { (void)reg; (void)v; }
 void gs_priv_reset(void) {}
+int g_log_level;
+void log_msg(const char *fmt, ...) { (void)fmt; }
+void st_io(StIO *s, void *p, size_t n) { (void)s; (void)p; (void)n; }
+void st_fail(StIO *s, const char *why) { (void)s; (void)why; }
 
 static int g_fail;
 static void check(int ok, const char *what) {
@@ -54,6 +59,7 @@ static void upload(int psm, uint32_t bp, int bw, int x0, int y0, int w, int h, c
     R(0x53, 0);
     nb = (n + 7) & ~(size_t)7;
     for (k = 0; k < nb; k += 8) { uint64_t q = 0; memcpy(&q, bytes + k, 8); gs_write_hwreg(q); }
+    gs_sync();                                           /* the tests read local memory directly: the drawing thread must be done */
     free(bytes);
 }
 
@@ -129,7 +135,7 @@ static void fmt_tests(void) {
         gs_reset();
         upload(GS_PSMCT32, 0, 1, 0, 0, 32, 16, ref);
         R(0x50, (0ull) | (1ull << 16) | (0ull << 24) | (256ull << 32) | (1ull << 48) | (0ull << 56));
-        R(0x51, 0); R(0x52, 32ull | (16ull << 32)); R(0x53, 2);
+        R(0x51, 0); R(0x52, 32ull | (16ull << 32)); R(0x53, 2); gs_sync();
         for (y = 0; y < 16; y++) for (x = 0; x < 32; x++)
             if (gs_mem_rd(GS_PSMCT32, 256, 1, x, y) != ref[y * 32 + x]) ok = 0;
         check(ok, "local-to-local copy CT32");
@@ -281,8 +287,50 @@ static void scene(const char *dir) {
     dump(dir, "scene16", GS_PSMCT16, 3200, 1, 64, 32, 8);
 }
 
+/* CLUT palettes: each is uploaded at CBP the way gsKit (gsKit_texture_upload) and librw do it, 8x2 for a 4-bit texture and
+ * 16x16 with entries 8-15 and 16-23 of each 32 exchanged for an 8-bit one, whatever the palette's format, then a texture
+ * whose texels are their own index is drawn one to one; every pixel must have its own entry's colour. CSM2: one row.
+ * With csa the 256 entries are loaded for an 8-bit texture first; the 4-bit one loads nothing (CLD 0) and picks its 16 by
+ * CSA (ps2tek: "CLUT entry offset/16"). What a load itself reads with a CSA of not 0 is assumed and not tested here. */
+static void clut_case(int tpsm, int cpsm, int csm2, int csa, const char *name) {
+    static const uint32_t cbp = 5000, tbp = 4096;
+    int n = tpsm == GS_PSMT4 && !csa ? 16 : 256, is32 = cpsm == GS_PSMCT32, i, ok = 1;
+    uint32_t pal[256], up[256], tex[256];
+    gs_reset();
+    for (i = 0; i < 64 * 64; i++) gs_mem_wr(cpsm, cbp, 1, i & 63, i >> 6, 0xDEAD);     /* what lies around the palette shows when read */
+    for (i = 0; i < 256; i++) { tex[i] = (uint32_t)(i & (tpsm == GS_PSMT4 ? 15 : 255)); pal[i] = is32 ? 0x80000000u | (uint32_t)(i * 0x010203 + 0x100) : 0x8000u | (uint32_t)(i * 97 + 5); }
+    for (i = 0; i < n; i++) up[n == 256 && !csm2 ? swap34(i) : i] = pal[i];
+    if (csm2) upload(cpsm, cbp, 1, 0, 0, n, 1, up);
+    else upload(cpsm, cbp, 1, 0, 0, n == 16 ? 8 : 16, n == 16 ? 2 : 16, up);
+    upload(tpsm, tbp, 2, 0, 0, 16, 16, tex);
+    R(0x4C, 1ull << 16); R(0x4E, 40ull | (1ull << 32)); R(0x18, 0); R(0x40, (15ull << 16) | (15ull << 48));
+    R(0x1A, 1); R(0x46, 1); R(0x47, 0); R(0x14, 0); R(0x08, 0); R(0x3B, 0x80ull << 32);
+    R(0x1C, 1);                                          /* TEXCLUT: CBW 1, row 0 (CSM2) */
+    for (i = csa ? 0 : 1; i < 2; i++)
+        R(0x06, tbp | (2ull << 14) | ((uint64_t)(i ? tpsm : GS_PSMT8) << 20) | (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35) |
+                ((uint64_t)cbp << 37) | ((uint64_t)cpsm << 51) | ((uint64_t)csm2 << 55) | ((uint64_t)(i ? csa : 0) << 56) | ((uint64_t)(i ? !csa : 1) << 61));
+    R(0x00, 6 | 16 | 256); uv(0, 0); vtx(0, 0, 0); uv(16, 16); vtx(16, 16, 0);
+    for (i = 0; i < 256; i++) {
+        uint32_t p = pal[csa * 16 + tex[i]], want = is32 ? p : ((p & 31) << 3) | ((p >> 5 & 31) << 11) | ((p >> 10 & 31) << 19) | 0x80000000u;
+        if (gs_read_pixel(GS_PSMCT32, 0, 1, i & 15, i >> 4) != want) ok = 0;
+    }
+    check(ok, name);
+}
+static void clut_tests(void) {
+    clut_case(GS_PSMT4, GS_PSMCT32, 0, 0, "CLUT T4, CT32 palette 8x2");
+    clut_case(GS_PSMT4, GS_PSMCT16, 0, 0, "CLUT T4, CT16 palette 8x2");
+    clut_case(GS_PSMT4, GS_PSMCT16S, 0, 0, "CLUT T4, CT16S palette 8x2");
+    clut_case(GS_PSMT8, GS_PSMCT32, 0, 0, "CLUT T8, CT32 palette 16x16");
+    clut_case(GS_PSMT8, GS_PSMCT16, 0, 0, "CLUT T8, CT16 palette 16x16");
+    clut_case(GS_PSMT8, GS_PSMCT16S, 0, 0, "CLUT T8, CT16S palette 16x16");
+    clut_case(GS_PSMT4, GS_PSMCT16, 1, 0, "CLUT T4, CSM2 palette 16x1");
+    clut_case(GS_PSMT4, GS_PSMCT32, 0, 5, "CLUT T4, CSA 5 of a loaded CT32 palette");
+    clut_case(GS_PSMT4, GS_PSMCT16, 0, 15, "CLUT T4, CSA 15 of a loaded CT16 palette");
+}
+
 int main(int argc, char **argv) {
     fmt_tests();
+    clut_tests();
     if (argc > 1) scene(argv[1]);
     printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail != 0;

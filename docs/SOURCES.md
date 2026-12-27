@@ -220,11 +220,26 @@ psx-spx.
   against recorded hardware output. No emulator source (GPL or otherwise)
   was read or copied.
 - **ps2sdk / gsKit headers** (ps2dev): register numbers and PSM values only.
+- **gsKit** (ps2dev, AFL 2.0, `gsTexture.c`, `gsTexManager.c`,
+  `gsToolkit.c`; <https://github.com/ps2dev/gsKit>) and **librw** (aap, MIT,
+  `ps2raster.cpp`; <https://github.com/aap/librw>), libraries that run on the
+  console: palettes are uploaded to CBP as 8x2 pixels for a 4-bit texture and
+  16x16 for an 8-bit one, with 32-bit and 16-bit palettes alike, and only the
+  8-bit ones have entries 8-15 and 16-23 of each 32 exchanged. Facts only, no
+  code.
+- For CSA, read but not settled: the MIT tools **noclip.website** (`GS.ts`,
+  <https://github.com/magcius/noclip.website>) and **PDTools**
+  (`TextureSetPS2Base.cs`, `GSStructs.cs`,
+  <https://github.com/Nenkai/PDTools>), which find a 4-bit texture's palette
+  CSA * 16 entries into the 16 pixel wide picture at CBP. A PDTools comment
+  says a load goes to the CSA position of the CLUT buffer; neither says from
+  where in local memory the console then reads.
 - **themaister, "PlayStation 2 GS emulation - the final frontier of Vulkan
   compute emulation"** (2024,
   <https://themaister.net/blog/2024/07/03/playstation-2-gs-emulation-the-final-frontier-of-vulkan-compute-emulation/>):
   pixel centres on integer coordinates, top-left triangle rule, texel centres
-  at +0.5, points snap to the nearest pixel. Facts only, no code.
+  at +0.5, points snap to the nearest pixel; the CLUT is 1 KiB, one 256-entry
+  32-bit palette or 32 of 16 entries at 16 bits. Facts only, no code.
 - **PCSX2 GS discussion #5604, "TEX1 MTBA Info"**
   (<https://github.com/PCSX2/pcsx2/discussions/5604>): where MTBA puts mip
   levels 1-3 (packed after level 0, the texture taken as square at its width,

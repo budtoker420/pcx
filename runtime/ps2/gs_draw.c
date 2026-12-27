@@ -50,6 +50,10 @@ static int psm_indexed(int psm) {
 }
 static inline int swap34(int e) { return (e & ~0x18) | ((e & 8) << 1) | ((e & 0x10) >> 1); }
 
+/* CSM1 palettes lie at CBP as a picture 16 pixels wide in which entries 8-15 of each 32 are in the row below entries 0-7
+ * (swap34), in every palette format: 16x16 for an 8-bit texture, 8x2 for a 4-bit one (gsKit gsTexture.c uploads them so,
+ * whatever the palette's format; a test disc's 16-bit palettes are stored so). With a CSA of not 0 a 4-bit texture's
+ * palette is read where that entry of the 16 wide picture lies, not at CBP itself: assumed, console test booked. */
 static void clut_load(uint64_t t0) {
     int psm = (int)((t0 >> 20) & 63), cld = (int)((t0 >> 61) & 7);
     uint32_t cbp = (uint32_t)((t0 >> 37) & 0x3FFF);
@@ -81,12 +85,7 @@ static void clut_load(uint64_t t0) {
         for (i = 0; i < n; i++) {
             int dst = is8 ? i : ((csa & (is32 ? 15 : 31)) * 16 + i), x, y;
             uint32_t raw;
-            if (csm == 0) {
-                int e;
-                if (is32) e = swap34(dst);
-                else e = is8 ? swap34(i) : dst;
-                x = e & 15; y = e >> 4;
-            } else { x = cou * 16 + i; y = cov; }
+            if (csm == 0) { int e = swap34(dst); x = e & 15; y = e >> 4; } else { x = cou * 16 + i; y = cov; }
             raw = g_gs_mem ? surf_rd(&cs, rpsm, x, y) : 0;   /* what gs_mem_rd gives (x and y are not negative) */
             if (g_clut[dst & 511] != raw) { g_clut[dst & 511] = raw; changed = 1; }
         }
