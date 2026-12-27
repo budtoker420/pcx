@@ -68,7 +68,10 @@ where fxc >nul 2>nul && (
   echo shaders: precompiled with fxc
 ) || echo note: fxc not found, shaders will be compiled at run time
 
-cl /nologo /c /Brepro /O2 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c runtime\ps2\*.c obj\profiles.c || goto :err
+rem /Ob3 inlines more. Never add /GL (link-time code generation, and pgo, which
+rem needs it): MSVC 19.52 then takes read_event's static sector buffer
+rem (cdrom.c) for all zeros although fread fills it, and PS1 discs lose XA sound
+cl /nologo /c /Brepro /O2 /Ob3 /MP /W3 /Iruntime /Iobj /D_CRT_SECURE_NO_WARNINGS %SHADER_DEF% %DBG_CL% /Fo"obj\\" runtime\*.c runtime\ps2\*.c obj\profiles.c || goto :err
 if not defined PSX_EXE set "PSX_EXE=build\pcx.exe"
 rem a running exe cannot be overwritten (link stops with LNK1104 and writes
 rem neither file) but it can be renamed. Without this a build while the game
@@ -80,7 +83,7 @@ if exist "%PSX_EXE%" (
   del /q "%PSX_EXE%" 2>nul
   if exist "%PSX_EXE%" move /y "%PSX_EXE%" "%PSX_EXE%.old" >nul && echo note: %PSX_EXE% is running: it was renamed to %PSX_EXE%.old
 )
-rem the exe's file properties (version from runtimeersion.h)
+rem the exe's file properties (version from runtime\version.h)
 rc /nologo /Iruntime /fo obj\pcx.res runtime\pcx.rc || goto :err
 link /nologo /Brepro %DBG_LINK% /NOIMPLIB /NOEXP /OUT:"%PSX_EXE%" /MAP:"%PSX_EXE:.exe=.map%" /SUBSYSTEM:WINDOWS /STACK:67108864 "obj\*.obj" obj\pcx.res user32.lib gdi32.lib winmm.lib d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib bcrypt.lib || goto :err
 echo Build OK: %PSX_EXE%

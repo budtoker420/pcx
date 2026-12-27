@@ -735,6 +735,16 @@ window the test disc went from about 11 to about 36 frames per second. Everythin
   `(t >> 2) & ~(t & t >> 1)` for `t = b << 1`, checked against the loop for every 12-bit pattern. Five pairs run at
   the same time, 1500 gameplay frames: main-thread CPU time 3.7% less (3.2-4.5%); `vu.c` went from 12.1% to 8.9% of
   the main thread's samples.
+- **Compiler flags** (`build.bat`), each measured as builds run at the same time from the gameplay state, 700 frames,
+  two drawing threads, main-thread cycles. `/Ob3` (more inlining): 1.2% less, six runs of six (1.0-1.4%), kept.
+  `/GS-`: nothing (four runs, 0.9% less to 0.6% more). `/Gw` gives an exe of the same size and was not timed alone;
+  `/Gy` and `/OPT:REF,ICF` were already on by default. `/GL` with `/LTCG`: 1.6% less (2.1% with `/Ob3`), but
+  **not usable**: MSVC 19.52 then takes the static sector buffer of `read_event` (`cdrom.c`) for all zeros although
+  `fread` fills it one call down, drops the XA test, and PS1 discs lose XA sound. The PS2 checks all passed with that
+  build; only the PS1 comparison showed it. Profile-guided optimisation needs `/GL`: 5.3-6.9% less on the whole
+  program (PAL fight 8.7%, heavy stage 8.4%), 8.1% on the main-thread PS2 files alone, which leaves `cdrom.c`
+  out. It is not in the build: the compiler fault's exact trigger is not known, and with `gs_draw.c` in the profile
+  the linker twice grew past 14 GB without finishing.
 
 Not done and what is next: the EE and VU recompilers (`ee_jit.c`, `vu_jit.c`) and the cached next-wake time in
 `hle_tick()` came after R7, so the EE interpreter and the IOP thread scheduler are no longer the limit. The rasteriser
