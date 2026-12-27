@@ -306,10 +306,23 @@ static uint32_t h_RegisterVblank(void) {
 static uint32_t h_ReleaseVblank(void) { for (int i = 0; i < 16; i++) if (g_vbh[i].used && g_vbh[i].startend == (int)ARG(0) && g_vbh[i].fn == ARG(1)) { g_vbh[i].used = 0; return 0; } return (uint32_t)KE_NOTFOUND_HANDLER; }
 static HleExp g_vblank[] = { { 3, h_noop }, { 4, h_WaitVblankStart }, { 5, h_WaitVblankEnd }, { 6, h_WaitVblank }, { 7, h_WaitNonVblank }, { 8, h_RegisterVblank }, { 9, h_ReleaseVblank }, { 0, NULL } };
 void init_vblank(void) { hle_lib("vblank", 0x101, g_vblank); memset(g_vbh, 0, sizeof g_vbh); }
+/* VBLANK is an interrupt like the others: with the CPU's interrupts off (SR bit 0, CpuSuspendIntr) it waits. Run in the
+ * middle of such a section, the test disc's sound driver called sceSifSetDma from its VBLANK handler while a thread was
+ * inside the same routine: the thread's transfer, an RPC's answer, was lost and the game waited for it forever.
+ * g_vb_wait is not in save states: a state is taken at the end of a field, 22 lines (1.4 ms) after the last edge, and
+ * nothing keeps the interrupts off that long (assumed). */
+int g_vb_wait;
 void hle_vblank(int start) {
+    if (!iop_takes_irq()) { g_vb_wait |= start ? 2 : 1; return; }
     thr_vblank_wake(start);
     for (int i = 0; i < 16; i++) if (g_vbh[i].used && g_vbh[i].startend == (start ? 1 : 0)) iop_call_guest(g_vbh[i].fn, g_vbh[i].arg, 0, 0, 0);
     thr_post();
+}
+void hle_vblank_late(void) {
+    int w = g_vb_wait;
+    g_vb_wait = 0;
+    if (w & 2) hle_vblank(1);
+    if (w & 1) hle_vblank(0);
 }
 
 /* ---- TIMRMAN: allocates the hardware counters; modes and counts go straight to the registers */
@@ -339,11 +352,12 @@ static HleExp g_timrman[] = { { 3, h_noop }, { 4, h_AllocHardTimer }, { 5, h_lc_
     { 11, h_SetTimerCompare }, { 12, h_GetTimerCompare }, { 13, h_noop }, { 14, h_noop }, { 15, h_noop }, { 16, h_GetIntrCode }, { 17, h_GetTimerMode }, { 18, h_noop }, { 0, NULL } };
 void init_timeman(void) { hle_lib("timrman", 0x101, g_timrman); memset(g_tm_used, 0, sizeof g_tm_used); }
 
-void hle_libs_reset(void) { memset(g_vbh, 0, sizeof g_vbh); memset(g_heap_used, 0, sizeof g_heap_used); memset(g_tm_used, 0, sizeof g_tm_used); }
+void hle_libs_reset(void) { g_vb_wait = 0; memset(g_vbh, 0, sizeof g_vbh); memset(g_heap_used, 0, sizeof g_heap_used); memset(g_tm_used, 0, sizeof g_tm_used); }
 
 /* save states: boot callbacks, interrupt handlers (the one C handler, SIFMAN's, stored as a flag), SSBUS delays,
  * the ctype table address, heaps, VBLANK handlers, hardware timers in use */
 void iop_hle_lib_state(StIO *s) {
+    if (st_loading(s)) g_vb_wait = 0;
     ST(s, g_boot_cb); ST(s, g_boot_cb_n);
     for (int i = 0; i < 64; i++) {
         IntrH *h = &g_ih[i];

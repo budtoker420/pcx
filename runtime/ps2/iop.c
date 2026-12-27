@@ -43,7 +43,8 @@ void iop_run(int ee_cycles) {
         iop_dev_run(chunk);
         sif_hle_poll();
         hle_tick();
-        if (iop_irq_line() && ((g_iop.sr & 1) || g_iop.idle) && (g_iop.idle || g_iop.npc == g_iop.pc + 4)) hle_irq();
+        if (g_vb_wait && iop_takes_irq()) hle_vblank_late();
+        if (iop_irq_line() && iop_takes_irq() && (g_iop.idle || g_iop.npc == g_iop.pc + 4)) hle_irq();
         if (g_iop.idle) { g_iop.cycles += (uint64_t)chunk; n -= chunk; continue; }
         uint64_t c0 = g_iop.cycles;
         iop_steps(chunk);   /* then a branch's delay slot, before anything else touches the context */

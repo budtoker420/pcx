@@ -568,7 +568,7 @@ static uint64_t earliest_due(void) {
 void hle_tick_scan(void) {
     for (int i = 1; i < MAXT; i++)
         if (g_t[i].used && (g_t[i].state & TS_WAIT) && g_t[i].wtype == TSW_DELAY && g_t[i].wake_at <= g_iop.cycles) thr_release(i, 0);
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < 32 && iop_takes_irq(); i++)   /* alarms run from the timer interrupt: they wait while interrupts are off */
         if (g_al[i].on && g_al[i].when <= g_iop.cycles) {
             uint32_t next = iop_call_guest(g_al[i].fn, g_al[i].arg, 0, 0, 0);
             if (next) g_al[i].when += next; else g_al[i].on = 0;

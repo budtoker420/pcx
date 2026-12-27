@@ -83,6 +83,9 @@ int hle_trap(uint32_t code);                    /* a BREAK with code >= IOP_BREA
 void hle_irq(void);                             /* an unmasked INTC source is pending and the CPU can take it */
 void hle_exception(int code, uint32_t badva);   /* a CPU exception that is not an interrupt */
 void hle_vblank(int start);
+extern int g_vb_wait;                           /* VBLANK interrupts held back while the IOP has its interrupts off (bit 0 end, bit 1 start) */
+void hle_vblank_late(void);                     /* interrupts are back on: run them */
+static __forceinline int iop_takes_irq(void) { return (g_iop.sr & 1) || g_iop.idle; }
 int hle_runnable(void);                         /* a thread can run */
 void iop_hle_boot_from_image(const char *arg);  /* UDNL reboot: the module image path from the disc ("" = ROM modules only) */
 void iop_reset_request(const char *arg);        /* the EE asked for an IOP reset (SifIopReset) */
