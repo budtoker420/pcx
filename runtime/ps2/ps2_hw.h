@@ -33,6 +33,8 @@ void gs_priv_wr(uint32_t pa, uint64_t v);
 void gs_priv_event(int reg, uint64_t v);    /* the drawing side saw SIGNAL (0x60), FINISH (0x61) or LABEL (0x62) */
 void gs_vblank(int start);                  /* CSR VSINT/field, IMR, INTC raise; called by the core */
 void gs_present(HostFrame *f);              /* PCRTC: read out the displayed framebuffer(s) into f */
+int gs_present_start(HostFrame *f);         /* the same, by the GS threads while the EE goes on: 0 = not possible, use gs_present */
+void gs_present_wait(void);                 /* until the picture gs_present_start began is complete (any thread) */
 
 /* ---- GS drawing and local memory: gs_mem.c, gs_draw.c */
 #define GS_MEM_SIZE (4u << 20)

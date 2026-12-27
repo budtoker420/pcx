@@ -21,6 +21,10 @@ int g_log_level;
 void log_msg(const char *fmt, ...) { (void)fmt; }
 void st_io(StIO *s, void *p, size_t n) { (void)s; (void)p; (void)n; }
 void st_fail(StIO *s, const char *why) { (void)s; (void)why; }
+int pcrtc_height(void) { return 0; }        /* no PCRTC read-out here */
+int pcrtc_area(int n, Surf *s, int *x0, int *y0, int *x1, int *y1) { (void)n; (void)s; (void)x0; (void)y0; (void)x1; (void)y1; return 0; }
+void pcrtc_row(int y) { (void)y; }
+void pcrtc_rows_done(int n) { (void)n; }
 
 static int g_fail;
 static void check(int ok, const char *what) {

@@ -45,6 +45,7 @@ extern int g_gpu_hw;   /* 1 while the hardware renderer is active */
 void d3d_set_adapter(const char *s);          /* pcx.ini [video] adapter: auto | warp | index | name part */
 int  d3d_init(void *hwnd);                    /* 1 on success */
 int  d3d_active(void);                        /* window output through D3D11 (else GDI) */
+int  d3d_ready(void);                         /* active, and the device is not lost: the next present recreates nothing */
 void d3d_resize(void);
 int  d3d_present_soft(const uint32_t *px, int w, int h, double aspect);  /* 0x00RRGGBB; 0: not shown, use GDI */
 

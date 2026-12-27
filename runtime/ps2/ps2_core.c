@@ -147,7 +147,8 @@ static int ps2_boot(const char *disc_path) {
  * reads 15 however fast the loop turns. The times are host milliseconds per VBlank. */
 static LARGE_INTEGER g_qpf;
 static double g_ms_run, g_ms_present, g_ms_wait;   /* since the last status line */
-static int g_vblanks, g_pictures;
+static int g_vblanks;
+static volatile LONG g_pictures;                    /* counted by the thread that shows them */
 static uint64_t g_pic_hash;
 static char g_stats_text[256];
 #define FIELD_MS_N 256
@@ -165,15 +166,16 @@ static int cmp_ms(const void *a, const void *b) { double x = *(const double *)a,
 
 static void ps2_title_info(char *out, int n) {
     if (g_vblanks <= 0) { out[0] = 0; return; }
-    double v = g_vblanks, gb, gw;
+    double v = g_vblanks, gb, gw, pw = host_picture_wait_ms();
+    int pics = (int)InterlockedExchange(&g_pictures, 0);
     gs_thread_times(&gb, &gw);
-    snprintf(out, n, "%d pictures/s", g_pictures);   /* the counters cover about one second */
+    snprintf(out, n, "%d pictures/s", pics);         /* the counters cover about one second */
     int k = g_vblanks < FIELD_MS_N ? g_vblanks : FIELD_MS_N;
     qsort(g_field_ms, (size_t)k, sizeof g_field_ms[0], cmp_ms);
-    snprintf(g_stats_text, sizeof g_stats_text, "frame %d: pictures %d / vblanks %d | per vblank (ms): run %.1f, present %.1f, wait %.1f, p95 %.1f, p99 %.1f | gs worker busy %.1f, main waited for it %.1f",
-             g_frame_no, g_pictures, g_vblanks, g_ms_run / v, g_ms_present / v, g_ms_wait / v,
-             g_field_ms[(k - 1) * 95 / 100], g_field_ms[(k - 1) * 99 / 100], gb / v, gw / v);
-    g_vblanks = g_pictures = 0; g_ms_run = g_ms_present = g_ms_wait = 0;
+    snprintf(g_stats_text, sizeof g_stats_text, "frame %d: pictures %d / vblanks %d | per vblank (ms): run %.1f, present %.1f, wait %.1f, p95 %.1f, p99 %.1f | gs worker busy %.1f, main waited for it %.1f, for the last picture %.1f",
+             g_frame_no, pics, g_vblanks, g_ms_run / v, g_ms_present / v, g_ms_wait / v,
+             g_field_ms[(k - 1) * 95 / 100], g_field_ms[(k - 1) * 99 / 100], gb / v, gw / v, pw / v);
+    g_vblanks = 0; g_ms_run = g_ms_present = g_ms_wait = 0;
 }
 
 static int g_substeps = 40;   /* PCX_SUBSTEPS overrides (1 = the old one pass per slice) */
@@ -257,11 +259,24 @@ static void ps2_run(void) {
     }
 }
 
+/* 1 when the complete picture f differs from the one before */
+static int picture_new(const HostFrame *f) {
+    uint64_t h = hash_picture(f->px, (size_t)f->w * f->h);
+    if (h == g_pic_hash) return 0;
+    g_pic_hash = h; InterlockedIncrement(&g_pictures);
+    return 1;
+}
+static int picture_finish(const HostFrame *f) { gs_present_wait(); return picture_new(f); }
+
+/* The EE goes on with the next field while the GS threads finish this one's drawing and read it out in queue order, and
+ * the host's picture thread hashes and shows it. Everything that reads the result (host_state_get before g_pic_hash is
+ * saved, the held presses, the next present) waits for that thread first, so it sees what it saw when all this
+ * was done here (PCX_GS_THREAD=0 and the GDI output still do it here). */
 static void ps2_present(HostFrame *f, int capture) {
     (void)capture;
+    if (f->may_defer && gs_present_start(f)) { f->finish = picture_finish; return; }
     gs_present(f);
-    uint64_t h = hash_picture(f->px, (size_t)f->w * f->h);
-    if (h != g_pic_hash) { g_pic_hash = h; g_pictures++; host_picture_shown(); }
+    if (picture_new(f)) host_picture_shown();
 }
 
 /* save states: the host's frame counter and held presses, and the hash that decides when a new picture was shown */

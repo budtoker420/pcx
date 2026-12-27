@@ -40,6 +40,8 @@ static int g_fullscreen;
 static WINDOWPLACEMENT g_wp = { sizeof g_wp };
 static int g_fast_forward, g_turbo;
 static int g_keys[256];
+static volatile LONG g_show_busy; /* the picture thread is at work (it alone uses the D3D device then) */
+static int g_resize_due;          /* the window changed size meanwhile */
 static int g_state_req;           /* save-state hotkey: 1 save (F5), 2 load (F7), served at the end of host_present */
 
 static void toggle_fullscreen(void);
@@ -206,7 +208,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp < 256) g_keys[wp] = 0;
         return 0;
     case WM_KILLFOCUS: memset(g_keys, 0, sizeof g_keys); g_fast_forward = 0; return 0;
-    case WM_SIZE: if (g_d3d && d3d_active()) d3d_resize(); return 0;
+    case WM_SIZE:
+        if (g_show_busy) g_resize_due = 1;   /* the picture thread has the device: picture_collect does it */
+        else if (g_d3d && d3d_active()) d3d_resize();
+        return 0;
     case WM_PAINT:
         if (g_d3d && d3d_active()) { ValidateRect(h, NULL); return 0; }   /* next frame repaints */
         { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); paint(dc); EndPaint(h, &ps); return 0; }
@@ -306,24 +311,107 @@ static double g_press_sum;          /* seconds, since the last status line */
 static int g_press_n;
 static unsigned pic_count(void);
 
-static void press_shown(void) {
-    LARGE_INTEGER now, f;
+static void press_shown(LARGE_INTEGER now) {
+    LARGE_INTEGER f;
     if (!g_press_t.QuadPart || pic_count() == g_press_pic) return;
-    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+    QueryPerformanceFrequency(&f);
     g_press_sum += (double)(now.QuadPart - g_press_t.QuadPart) / (double)f.QuadPart; g_press_n++;
     g_press_t.QuadPart = 0;
 }
 
+/* Deferred pictures (HostFrame.finish): a thread waits for the picture, shows it as soon as it is complete and says
+ * whether it was a new one, while the main thread runs the next field. At most one is out: the next host_present waits
+ * for it first (picture_collect), and so does everything else that needs its outcome: the picture count (held
+ * presses, save states), g_frame (a --shot), the device (a resize, recreating a lost one) and the process's exit. The
+ * count is therefore exact whenever it is read, however late the picture was.
+ *
+ * The thread owns the D3D device from show_start until it clears g_show_busy, the main thread the rest of the time.
+ * DXGI can send messages to the window (owned by the main thread) and wait for the answer, so picture_collect answers
+ * sent messages while it waits; the window procedure never waits for the thread. */
+static HANDLE g_show_go, g_show_done;
+static int g_show_out;            /* a picture is out, its outcome not taken yet (main thread) */
+static HostFrame g_show;
+static int g_show_new;
+static LARGE_INTEGER g_show_t;    /* when its present returned */
+static LONGLONG g_show_wait_q;    /* QPC ticks picture_collect waited (stats only) */
+
+static void show_picture(void) {
+    g_show_new = g_show.finish(&g_show);
+    d3d_present_soft(g_show.px, g_show.w, g_show.h, g_show.aspect);
+    QueryPerformanceCounter(&g_show_t);
+}
+
+static DWORD WINAPI show_main(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        WaitForSingleObject(g_show_go, INFINITE);
+        show_picture();
+        InterlockedExchange(&g_show_busy, 0);
+        SetEvent(g_show_done);
+    }
+}
+
+/* wait for the picture that is out, if any, and take its outcome (main thread) */
+static void picture_collect(void) {
+    if (!g_show_out) return;
+    if (g_show_busy) {
+        LARGE_INTEGER a, b;
+        QueryPerformanceCounter(&a);
+        while (g_show_busy)
+            if (MsgWaitForMultipleObjectsEx(1, &g_show_done, INFINITE, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+                MSG m;
+                PeekMessage(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
+        QueryPerformanceCounter(&b);
+        g_show_wait_q += b.QuadPart - a.QuadPart;
+    }
+    g_show_out = 0;
+    if (g_resize_due) { g_resize_due = 0; d3d_resize(); }
+    if (g_show_new) host_picture_shown();
+    press_shown(g_show_t);
+}
+
+static void show_start(const HostFrame *f) {
+    static int tried;
+    static HANDLE thread;
+    if (!tried) {
+        tried = 1;
+        g_show_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+        g_show_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+        if (g_show_go && g_show_done) thread = CreateThread(NULL, 0, show_main, NULL, 0, NULL);
+        atexit(picture_collect);        /* the process never ends inside a present */
+    }
+    g_show = *f;
+    g_show_out = 1;
+    if (!thread) { show_picture(); return; }
+    g_show_busy = 1;
+    SetEvent(g_show_go);
+}
+
+double host_picture_wait_ms(void) {
+    LARGE_INTEGER f;
+    double ms;
+    QueryPerformanceFrequency(&f);
+    ms = (double)g_show_wait_q * 1000.0 / (double)f.QuadPart;
+    g_show_wait_q = 0;
+    return ms;
+}
+
 void host_present(void) {
     HostFrame f;
+    picture_collect();
     f.px = g_frame; f.w = g_fw; f.h = g_fh; f.aspect = g_aspect; f.presented = 0; f.info[0] = 0;
+    f.may_defer = g_d3d && d3d_ready(); f.finish = NULL;
     int shot_due = g_shot_every && (g_frame_no + 1) % g_shot_every == 0;
     g_core->present(&f, shot_due);
     g_fw = f.w; g_fh = f.h; g_aspect = f.aspect;
-    if (!f.presented) {
+    if (f.finish) {
+        show_start(&f);
+        if (shot_due) picture_collect();
+    } else if (!f.presented) {
         if (!g_d3d || !d3d_present_soft(g_frame, g_fw, g_fh, g_aspect)) { HDC dc = GetDC(g_hwnd); paint(dc); ReleaseDC(g_hwnd, dc); }
     }
-    press_shown();
+    if (!f.finish) { LARGE_INTEGER now; QueryPerformanceCounter(&now); press_shown(now); }
     pump_messages();
     if (g_core->post_present) g_core->post_present(g_frame_no);
     g_frame_no++;
@@ -474,6 +562,7 @@ static unsigned pic_count(void) { return g_pic_count; }
 
 /* save states: what decides the presses a game sees */
 void host_state_get(HostState *s) {
+    picture_collect();
     memset(s, 0, sizeof *s);
     s->frame_no = g_frame_no; s->pic_count = g_pic_count; s->pic_reported = g_pic_reported;
     s->hold_prev = g_hold_prev; s->hold_held = g_hold_held;
@@ -486,9 +575,12 @@ void host_state_set(const HostState *s) {
 }
 
 static uint16_t hold_presses(uint16_t live) {
+    LARGE_INTEGER t = { 0 };
+    /* a button going down records the picture count, one let go is held on by it: the only two readers */
+    if ((live & ~g_hold_prev) | (g_hold_held & ~live)) { QueryPerformanceCounter(&t); picture_collect(); }
     for (int b = 0; b < 16; b++) {
         uint16_t m = (uint16_t)(1u << b);
-        if ((live & m) && !(g_hold_prev & m)) { g_hold_held |= m; g_hold_pic_at[b] = g_pic_count; g_hold_frame_at[b] = g_frame_no; if (!g_press_t.QuadPart) { QueryPerformanceCounter(&g_press_t); g_press_pic = g_pic_count; } }
+        if ((live & m) && !(g_hold_prev & m)) { g_hold_held |= m; g_hold_pic_at[b] = g_pic_count; g_hold_frame_at[b] = g_frame_no; if (!g_press_t.QuadPart) { g_press_t = t; g_press_pic = g_pic_count; } }
         else if ((g_hold_held & m) && !(live & m)
                  && (!g_pic_reported || g_pic_count - g_hold_pic_at[b] >= HOLD_PICTURES || g_frame_no - g_hold_frame_at[b] >= HOLD_MAX))
             g_hold_held &= (uint16_t)~m;

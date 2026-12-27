@@ -79,7 +79,8 @@ static __forceinline void surf_wr(const Surf *s, int psm, int x, int y, uint32_t
  * index byte/nibble, ...). bp is in 64-word blocks, bw in 64-pixel units. */
 uint32_t gs_mem_rd(int psm, uint32_t bp, int bw, int x, int y);
 void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v);
-/* n pixels of a row as gs_read_pixel (ps2_hw.h) gives them: the PCRTC read-out */
+/* what gs_read_pixel (ps2_hw.h) gives, for a caller that knows the drawing it must see is done; n pixels of a row */
+uint32_t gs_pixel(int psm, uint32_t bp, int bw, int x, int y);
 void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out);
 
 /* The drawing thread (gs_thread.c). gs_write_reg and gs_write_hwreg (ps2_hw.h) queue their work for it; these two
@@ -89,6 +90,17 @@ void gs_exec_reg(int reg, uint64_t v);
 void gs_exec_hwreg(uint64_t v);
 void gs_sync(void);
 void gs_thread_times(double *busy_ms, double *wait_ms);   /* stats: since the last call */
+
+/* the PCRTC read-out by the GS threads: queued behind the writes so far as a pseudo register write (the GIF's register
+ * numbers have eight bits), carried out by gs_readout (gs_draw.c); pcrtc.c has the picture */
+#define GS_REG_READOUT 0x100
+int gs_queue_on(void);                      /* the GS thread runs */
+void gs_queue_readout(void);
+void gs_readout(void);
+int pcrtc_height(void);
+int pcrtc_area(int n, Surf *s, int *x0, int *y0, int *x1, int *y1);
+void pcrtc_row(int y);
+void pcrtc_rows_done(int n);
 
 /* transfer registers (BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53) */
 void gs_trx_reg(int reg, uint64_t v);

@@ -302,6 +302,7 @@ void d3d_resize(void) {
 }
 
 int d3d_active(void) { return swap != NULL; }
+int d3d_ready(void) { return swap && !lost; }
 
 void d3d_set_adapter(const char *s) {
     snprintf(cfg_adapter, sizeof cfg_adapter, "%s", s && *s ? s : "auto");
@@ -728,7 +729,7 @@ static void blit(ID3D11ShaderResourceView *srv, int vw, int vh, int tw, int th, 
             force_at = e ? atoi(e) : 0;
             force_nodevice = e && strstr(e, ",nodevice") != NULL;
         }
-        if (force_at > 0 && g_frame_no == force_at) {
+        if (force_at > 0 && g_frame_no >= force_at) {   /* (a picture shown from the host's thread can see the count one ahead) */
             force_at = 0;
             lost = 1; lost_hr = DXGI_ERROR_DEVICE_REMOVED; lost_where = "Present"; lost_simulated = 1; lost_frame = g_frame_no;
             return;

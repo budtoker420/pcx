@@ -3,8 +3,9 @@
  * (gs_exec_reg in gs_draw.c: state changes, vertex kicks that draw, host-to-local image data), so the
  * rasteriser runs beside the CPU emulation instead of inside it. Nothing the guest or the screen can see changes:
  * the worker applies exactly the writes the old code applied inline, in the same order, and the main thread
- * calls gs_sync (wait until the queue is empty) before it reads anything the worker writes: local memory (the
- * PCRTC read-out, local-to-host transfers) and the transfer state.
+ * calls gs_sync (wait until the queue is empty) before it reads anything the worker writes: local memory
+ * (local-to-host transfers) and the transfer state. The PCRTC read-out goes through the queue itself
+ * (gs_queue_readout): the worker reaches it after the field's drawing and before anything written later.
  *
  * The SIGNAL, FINISH and LABEL writes (registers 0x60-0x62) only touch the privileged-register state, which the
  * main thread owns, so they are handled at once (in the same place relative to the other writes as before: the
@@ -157,6 +158,9 @@ void gs_write_reg(int reg, uint64_t v) {
     if (g_mode == 2) { gs_exec_reg(reg, v); return; }
     push(reg, v);
 }
+
+int gs_queue_on(void) { return g_gsq_on; }
+void gs_queue_readout(void) { push(GS_REG_READOUT, 0); publish(); }
 
 void gs_write_hwreg(uint64_t v) { gs_write_reg(0x54, v); }
 

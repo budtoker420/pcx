@@ -1268,12 +1268,20 @@ general:
     }
 }
 
+#define CMD_PCRTC 8                 /* Cmd.type: the rows of the picture (pcrtc.c) that lie in the thread's strips */
+static void readout_rows(const Band *bd) {
+    int y, n = 0, h = pcrtc_height();
+    for (y = 0; y < h; y++) if (band_row(bd, y)) { pcrtc_row(y); n++; }
+    pcrtc_rows_done(n);
+}
+
 static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
     switch (type) {
     case 0: draw_point(bd, d, &q[0]); break;
     case 1: case 2: draw_line(bd, d, &q[0], &q[1]); break;
     case 3: case 4: case 5: draw_tri(bd, d, &q[0], &q[1], &q[2]); break;
     case 6: draw_sprite(bd, d, &q[0], &q[1]); break;
+    case CMD_PCRTC: readout_rows(bd); break;
     }
 }
 
@@ -1308,8 +1316,10 @@ static void run_prim(Band *bd, const Draw *d, int type, const Vtx *q) {
  *    per-page work (block_enter).
  *  - The dispatching thread's own memory work waits for the commands it overlaps: CLUT loads (the pages they read),
  *    host-to-local transfers (the pages they write, also between two IMAGE words when a command touching them was
- *    queued in between), local-to-local copies (everything). Reads from outside (PCRTC, local-to-host, gs_sync) wait
+ *    queued in between), local-to-local copies (everything). Reads from outside (local-to-host, gs_sync) wait
  *    for every command.
+ *  - The PCRTC read-out is a command too (CMD_PCRTC, gs_readout): each thread reads the picture's rows that lie in its
+ *    strips. It waits for the writes to the pages the picture is in, and a later write to them waits for it.
  * PCX_GS_THREADS=1 draws in the dispatching thread as before. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1373,7 +1383,7 @@ static uint64_t bands_min_done(void) {
     return m;
 }
 
-/* The thread that syncs (gs_bands_sync, the EE at a PCRTC read-out) and the dispatching thread (bands_wait) spin a
+/* The thread that syncs (gs_bands_sync, the EE) and the dispatching thread (bands_wait) spin a
  * little, then sleep on an event that the band thread which gets there sets, instead of polling with SwitchToThread /
  * Sleep(0), which kept a core busy that the band threads need on a loaded machine. Each band thread publishes its count
  * with a full barrier (a LOCK-prefixed exchange) before it looks at the flags, and a waiter raises its flag with one
@@ -2083,6 +2093,31 @@ static void bands_dispatch(int type) {
     push_cmd(type, y0, y1, seq, -1);
 }
 
+/* The PCRTC read-out, in the dispatching thread at its place in the queue: a command for the band threads that reads the
+ * picture's pages as a texture read does. */
+void gs_readout(void) {
+    int i, n = 0, c, x0, y0, x1, y1;
+    uint64_t seq, wait = 0;
+    Surf s;
+    if (!g_nb) { readout_rows(&g_band_all); return; }
+    stamp_next();
+    for (c = 0; c < 2; c++) if (pcrtc_area(c, &s, &x0, &y0, &x1, &y1)) n = rect_pages(&s, x0, y0, x1, y1, g_mkT, g_stamp, g_lsT, n);
+    if (g_dl_pend - g_min_done >= DL_SIZE) bands_wait(g_dl_pend - DL_SIZE + 1);   /* the ring is full */
+    seq = g_dl_pend + 1;
+    for (i = 0; i < n; i++) {
+        int p = g_lsT[i];
+        uint64_t w = last_write(p);
+        if (w > wait) wait = w;
+        if (g_lastS[p] > wait) wait = g_lastS[p];
+        g_lastR[p] = seq;
+        if (g_trx_on && g_mkX[p] == g_trx_stamp) g_trx_wait = seq;   /* an open host-to-local transfer into the picture */
+    }
+    if (wait > g_min_done && wait > g_after) g_after = wait;
+    push_cmd(CMD_PCRTC, 0, pcrtc_height() - 1, seq, -1);
+    g_dirty = 1;                            /* a new block: one in block mode would not look at these reads before it writes */
+    gs_bands_flush();
+}
+
 static void do_draw(int type) {
     static Draw d;
     if (!g_bands_ready) bands_start();
@@ -2291,6 +2326,7 @@ void gs_exec_reg(int reg, uint64_t v) {
     case 0x4E: case 0x4F: set_ctx(&S.zbuf[reg - 0x4E], v, reg - 0x4E, 0); break;
     case 0x50: case 0x51: case 0x52: case 0x53: gs_trx_reg(reg, v); break;
     case 0x54: gs_exec_hwreg(v); break;
+    case GS_REG_READOUT: gs_readout(); break;
     case 0x60: case 0x61: case 0x62: gs_priv_event(reg, v); break;
     default: break;
     }

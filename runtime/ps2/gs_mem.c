@@ -165,8 +165,8 @@ void gs_mem_wr(int psm, uint32_t bp, int bw, int x, int y, uint32_t v) {
  * pixels are expanded by shifting each 5-bit channel left by 3, the alpha
  * bit becomes 0x80 or 0; 24-bit pixels get alpha 0x80. bp is in 64-word
  * blocks (a frame buffer pointer FBP is 32 blocks). */
-uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) {
-    gs_sync();
+uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) { gs_sync(); return gs_pixel(psm, bp, bw, x, y); }
+uint32_t gs_pixel(int psm, uint32_t bp, int bw, int x, int y) {   /* without the wait */
     uint32_t v = gs_mem_rd(psm, bp, bw, x, y);
     switch (psm) {
     case GS_PSMCT24: case GS_PSMZ24: return 0x80000000u | v;
@@ -176,16 +176,15 @@ uint32_t gs_read_pixel(int psm, uint32_t bp, int bw, int x, int y) {
     }
 }
 
-/* n pixels of one row starting at (x, y), each as gs_read_pixel gives it. The formats a display uses (CT32, CT24, CT16, CT16S) work block by block:
+/* n pixels of one row starting at (x, y), each as gs_pixel gives it (no wait either). The formats a display uses (CT32, CT24, CT16, CT16S) work block by block:
  * the block is located once for the (up to 16) pixels of the row that fall in it. The other formats, and negative coordinates, take the per-pixel path, so the result is always the same. */
 void gs_read_row(int psm, uint32_t bp, int bw, int x, int y, int n, uint32_t *out) {
     const Fmt *f; int i = 0;
-    gs_sync();
     mem_init();
     f = (psm >= 0 && psm < 64) ? &g_fmt[psm] : NULL;
     if (!g_gs_mem || !f || !g_valid[psm] || x < 0 || y < 0 ||
         (psm != GS_PSMCT32 && psm != GS_PSMCT24 && psm != GS_PSMCT16 && psm != GS_PSMCT16S)) {
-        for (; i < n; i++) out[i] = gs_read_pixel(psm, bp, bw, x + i, y);
+        for (; i < n; i++) out[i] = gs_pixel(psm, bp, bw, x + i, y);
         return;
     }
     while (i < n) {

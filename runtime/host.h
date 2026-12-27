@@ -23,6 +23,7 @@ typedef struct PadState { uint16_t buttons; uint8_t lx, ly, rx, ry; int analog; 
 /* ---- services the host gives a core */
 void host_poll(PadState *p0);
 void host_picture_shown(void);                 /* the displayed image changed: a short key press is held until the game has drawn 2 */
+double host_picture_wait_ms(void);             /* stats: how long the main thread waited for a deferred picture since the last call */
 void host_present(void);                       /* the core's frame is ready: present it */
 void host_audio_push(const int16_t *stereo, int frames);   /* 44.1 kHz */
 void host_frame_pace(void);                    /* once per emulated video frame */
@@ -63,6 +64,10 @@ typedef struct HostFrame {
     double aspect;       /* display aspect ratio */
     int presented;       /* the core showed the picture itself (e.g. a GPU path): skip the blit */
     char info[96];       /* shown in the --shot log line */
+    int may_defer;       /* set by the host: it can show the picture later, from a thread of its own */
+    int (*finish)(const struct HostFrame *f);   /* set by a core that then returns before px is complete (w, h, aspect and
+                            info are final): called once on that thread, returns when px is, 1 when the picture is a new
+                            one (the host then does host_picture_shown's part itself). present is not called again before. */
 } HostFrame;
 
 /* ---- a console. Every hook but name and boot may be NULL. */

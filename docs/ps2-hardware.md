@@ -117,7 +117,7 @@ not included in this repository).
 | Privileged registers: PMODE, SMODE1/2, SRFSH, SYNCH1/2, SYNCV, DISPFB1/2, DISPLAY1/2, EXTBUF/EXTDATA/EXTWRITE, BGCOLOR, SIGLBLID, BUSDIR | implemented | read back what was written; only the PCRTC uses the display ones |
 | CSR: SIGNAL/FINISH/HSINT/VSINT flags (write 1 to clear), FIELD, FIFO (empty), revision 0x1B / ID 0x55, RESET; IMR (bits 8-14, 0x7F00 at reset) | implemented | VSINT is set and FIELD flips at the VBLANK start, line 240 (PAL 286) of the field; revision/ID values are from memory of public emulator notes and not verified; HSINT is set once per scanline as the EE timers count lines (they sync once per 20000-cycle slice, so two line ends in one slice are one event: 246 HSINT handler runs in a 262-line field); EDWINT, NFIELD never set |
 | SIGNAL (SIGID under IDMSK, sets CSR.SIGNAL; a second SIGNAL stalls the GIF until CSR.SIGNAL is cleared), FINISH, LABEL (LBLID under IDMSK) | implemented | checked against the recorded gs/signal and gs/label results |
-| PCRTC: two circuits from DISPFB/DISPLAY through the drawing side's `gs_read_pixel`, merge per PMODE (ALP, SLBG, MMOD; Cs*A/128 with A capped at 128) and BGCOLOR, interlace weave (field read) or line repeat (frame read) | implemented | picture size is (DW+1)/(MAGH+1) by (DH+1)/(MAGV+1), 4:3; no analogue scaling, no AMOD/EXT inputs |
+| PCRTC: two circuits from DISPFB/DISPLAY through the drawing side's `gs_read_row`/`gs_pixel` (by the GS threads in queue order, see "EE and GS overlap"), merge per PMODE (ALP, SLBG, MMOD; Cs*A/128 with A capped at 128) and BGCOLOR, interlace weave (field read) or line repeat (frame read) | implemented | picture size is (DW+1)/(MAGH+1) by (DH+1)/(MAGV+1), 4:3; no analogue scaling, no AMOD/EXT inputs |
 ## VIF0 and VIF1 (R4: runtime/ps2/vif.c)
 
 Sources: ps2tek "VIF" (public), ps2sdk's vif_registers.h, and the recorded
@@ -780,7 +780,8 @@ set-up blocks, a full ring) makes it wait itself.
 | CLUT load (TEX0/TEX2 CLD) | waits for writes to the CLUT's pages; the expanded entries a texture reaches (256, or the 16 at its CSA offset) live in 2048 copies, more than the 1024 set-up blocks, so running primitives keep theirs and re-using a copy never waits |
 | Host-to-local IMAGE | TRXDIR waits for drawing on the destination pages; a later IMAGE word waits for a primitive queued in between that touches them |
 | Local-to-local copy | waits for all drawing |
-| PCRTC read-out, local-to-host, `gs_sync` | wait for all drawing |
+| PCRTC read-out | a command of its own, read by every band thread in its strips; waits for the writes to the picture's pages, a later write or IMAGE word into them waits for it |
+| Local-to-host, `gs_sync` | wait for all drawing |
 | Save state load | new set-up block; an IMAGE transfer still open waits for all drawing until the next TRXDIR |
 
 `PCX_GS_STATS=1` logs, with each status line, the band threads' summed busy time and how much of it they spent
@@ -800,7 +801,7 @@ setting up primitives (~25 ms) and the EE (~40 ms) are now the limit, not the dr
 before it sleeps: 300 was clearly slower (wake-ups), 20000 the same as 2000. Each case gave the same screenshots as
 the single thread.
 
-The EE waits for the GS thread and the band threads only at a sync (PCRTC read-out once per VBlank, local-to-host,
+The EE waits for the GS thread and the band threads only at a sync (local-to-host,
 save states): it spins 4000 pauses, then sleeps on an event that the last thread to get there sets (it polled with
 SwitchToThread and Sleep(1)/Sleep(0) before, which kept a core busy). The GS thread's own waits for the band threads
 do the same (they polled with SwitchToThread/Sleep(0)): 4000 pauses, then an event set by the band thread that gets
@@ -817,14 +818,42 @@ itself and calls `gs_write_reg` only when that would do more (no room, a publish
 SIGNAL/FINISH/LABEL: the same entries and the same publishes as before. Pairs run at the same time, 1000 gameplay
 frames, 2 band threads, 4 pairs: main thread CPU 34.7-36.7 -> 34.1-34.8 s (every pair less, 1.7-5.5%).
 
+EE and GS overlap (`gs_present_start` in `pcrtc.c`, `gs_readout` in `gs_draw.c`, "Deferred pictures" in `host.c`). At
+the end of a field the EE no longer waits for the GS threads, converts, hashes, uploads and presents the picture: it
+takes the PCRTC registers, puts the read-out in the GS queue and goes on with the next field. A host thread waits for
+the read-out, hashes the picture and presents it as soon as it is complete. At most one picture is out: the next field
+end waits for the one before. All exact:
+
+| Point | Why nothing changes |
+| --- | --- |
+| What the read-out sees | it has its place in the queue, behind the field's writes and before later ones; for the band threads it is a command that reads the picture's pages (both circuits) as a texture: it waits for their pending writes, later writes and an open host-to-local transfer wait for it, and the primitive after it starts a new block, so block mode cannot skip that check |
+| Registers | PMODE, SMODE2, DISPFB, DISPLAY, BGCOLOR and the video mode are read at the field's end, as before |
+| Picture count (decides how long a short press is held, the only way a picture reaches the guest) | read in two places, a button going down and one let go but still held on, plus save states; each first takes the outcome of the picture that is out, so the count is always the one the old code had |
+| Screenshots, save states, exit | wait for the picture that is out first |
+| Done in the main thread as before | with `PCX_GS_THREAD=0`, GDI output, and the present that recreates a lost device |
+
+The host thread has the D3D device only while its picture is out; a window resize in that time is made when the
+picture is taken. The main thread answers messages sent to the window while it waits (DXGI may send some from a
+present), so neither can block the other. The status line's "for the last picture" is that wait; "main waited for it"
+is the rest of the waits for the GS.
+
+Runs one after the other, headless, 6 band threads, above-normal priority on a machine with other work, old -> new
+VBlanks/s: NTSC gameplay 38.8 -> 41.5 and 39.2 -> 43.6, PAL fight 27.2 -> 37.0 and 27.7 -> 46.3 (the load changed
+during that last one), the heavy effect stage 14.5 -> 17.4; present 2.2, 9.9 and 51.0 -> 0.0, 0.0 and 38.4 ms per
+VBlank, the main thread's own cycles 4-7% less in the NTSC and heavy scenes. Pairs run at the same time at normal
+priority on a machine with more busy threads than cores: PAL 18.6 -> 22.9 and heavy 11.1 -> 12.4, but NTSC 29.9 ->
+26.4: there the main thread never sleeps any more, so Windows gives its core away more often. The hash of every picture,
+the shots and the end states are the same in every case (1, 2 and 6 band threads; but for the PAL disc's CDVD clock
+bytes, which differ between any two runs).
+
 Set-up and page tracking (later): a set-up block is built only when a register it reads changes; a block's pages are
 checked once from its fifth primitive (block mode); sprites reading ahead in their own frame buffer draw from a copy.
 Against the code before these, back to back on a quiet machine (runs within 5%): 3000 frames of gameplay from a save
 state, GS thread busy 20.7 -> 12.4 ms per VBlank, the EE waiting for it 4.9 -> 2.1 ms, 95 -> 82 s wall, the EE's
 waiting 14.8% -> 7.3% of its samples (`PSX_PROFILE`); the 3600-frame boot, GS thread busy 19.0 -> 12.1 ms, the EE
 waiting 4.2 -> 1.7 ms, 25.6 -> 30.7 pictures/s, 88 -> 73 s wall. The event wait alone measured the same as the
-polling on a quiet machine. The rest of the EE's wait is the GS thread finishing the frame before the read-out:
-removing it would mean reading out a frame later.
+polling on a quiet machine. The rest of the EE's wait was the GS thread finishing the frame before the read-out
+(gone since, see "EE and GS overlap").
 
 Sprite fill (`draw_sprite`, `frag`). The PAL fighting game's heavy effect stages draw about 400 large blended sprites a
 picture (about 26 million pixels), bilinear from a 64x64 PSMT8 texture, depth-tested; the band threads spent about 90%
@@ -885,7 +914,7 @@ band threads busy 45.2 -> 43.0 and 41.7 -> 39.3 ms per VBlank, VBlanks/s the sam
 and end states as above.
 
 Strips move between band threads (`band_steal`, `band_give`, `bands_home`). A drain (the GS thread waiting at a
-host-to-local transfer or CLUT load, the EE at the read-out) ends when the slowest band thread is done, and the threads
+host-to-local transfer or CLUT load, the EE at a sync) ends when the slowest band thread is done, and the threads
 did not end together: with 6 threads a 448-row picture is 56 strips, so threads 0 and 1 own 10 and the rest 9 (their busy
 time ran 8-12% above the others' in the PAL fighting game's heavy effect stage), and on a shared machine the threads do
 not run at the same speed anyway. While the GS thread or the EE waits for the band threads, a band thread with nothing
