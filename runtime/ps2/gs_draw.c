@@ -281,6 +281,32 @@ static __forceinline void ifloor2_frac16(double u, double v, int *iu, int *iv, i
     *wu = _mm_cvtsi128_si32(w); *wv = _mm_cvtsi128_si32(_mm_shuffle_epi32(w, 1));
 }
 
+/* the texels u0..u1 of texel row v as texel_at gives them (u, v already wrapped): the row's part of each address once */
+static __forceinline void texel_row_k(const Tex *t, int lvl, int v, int u0, int u1, uint32_t *__restrict o, int PSM) {
+    const Surf *s = &t->ms[lvl];
+    const uint8_t *const mem = t->mem;
+    const uint32_t *const cl = t->clutx;
+    const int pw = TPW(PSM), ph = TPH(PSM), idx = PSM == GS_PSMT8 || PSM == GS_PSMT4;
+    const uint16_t *const l = s->loc + ((v & ((1 << ph) - 1)) << pw);
+    const uint32_t pg = s->bp + (uint32_t)((v >> ph) * s->ppr) * 32;
+    int u;
+    for (u = u0; u <= u1; u++) {
+        const uint32_t e = l[u & ((1 << pw) - 1)], a = (((pg + (uint32_t)(u >> pw) * 32 + (e >> 9)) & 0x3FFF) << 8) + (e & 255);
+        const uint32_t raw = surf_rd_at(mem, s, PSM, a | ((e & 256) << 15));
+        *o++ = idx ? cl[raw] : expand_px(t, PSM, raw);
+    }
+}
+static void texel_row(const Tex *t, int lvl, int v, int u0, int u1, uint32_t *o) {
+    switch (t->psm) {
+    case GS_PSMCT32: texel_row_k(t, lvl, v, u0, u1, o, GS_PSMCT32); break;
+    case GS_PSMCT24: texel_row_k(t, lvl, v, u0, u1, o, GS_PSMCT24); break;
+    case GS_PSMCT16: texel_row_k(t, lvl, v, u0, u1, o, GS_PSMCT16); break;
+    case GS_PSMT8: texel_row_k(t, lvl, v, u0, u1, o, GS_PSMT8); break;
+    case GS_PSMT4: texel_row_k(t, lvl, v, u0, u1, o, GS_PSMT4); break;
+    default: for (; u0 <= u1; u0++) *o++ = texel_at(t, lvl, u0, v); break;
+    }
+}
+
 static __forceinline void sample_level_k(const Tex *t, int lvl, double u, double v, int bilinear, int o[4], int PSM) {
     if (lvl) { double sc = 1.0 / (double)(1 << lvl); u *= sc; v *= sc; }   /* level 0: sc is 1.0, multiplying changes nothing */
     if (!bilinear) {
@@ -342,6 +368,15 @@ static void tex_sample(const Tex *t, double u, double v, double q, int o[4]) {
     }
 }
 
+/* The columns of a sprite for spr_hrow_y, padded by eight on either side with the first and the last one (u0, u1, w), and
+ * per group x & ~7 .. x | 7 where its texels lie in a row of the decoded box: from b0 (u0) and b1 (u1) on, eight texels
+ * and the lanes i0, i1 to take from them (in the order 0 1 4 5 2 3 6 7), or b0 < 0 when a group's texels spread wider. */
+typedef struct {
+    __m256i i0[257], i1[257];
+    uint64_t w[2048 + 16];          /* 16 - wu and wu, four times, as bytes */
+    int u0[2048 + 16], u1[2048 + 16], b0[257], b1[257];
+} ColY;
+
 /* A sprite's texture lookups worked out once per column and once per row (draw_sprite): a sprite samples one mip level
  * with one filter (its Q is the second vertex's), and its U depends only on the column and its V only on the row, so
  * the wrapped texel columns u0/u1 and weight wu of sample_level are the same down a column, v0/v1/wv along a row. The
@@ -360,6 +395,9 @@ typedef struct {
     const uint32_t *fl32, *zl32;    /* for spr_row_v: the same lines of the 32-bit tables (loc32) */
     uint32_t *wb;                   /* for spr_row_v: the row's texture colours (per column) */
     __m128i *hb[2]; int hk[2];      /* spr_hrow's last two texel rows and their offsets (-1: none) */
+    const ColY *cy;                 /* for spr_row_avx2: the columns' set-up */
+    int a0skip;                     /* a texel alpha of 0 changes nothing (spr_row_avx2) */
+    uint64_t hn[2][5];              /* spr_hrow_y: per group of eight pixels of hb's rows, some texel's alpha is not 0 */
 } SprTex;
 
 /* surf_off_sh for a pixel of a row whose line of the layout table (l) and first page's block number (pg: the base plus
@@ -953,14 +991,126 @@ static int avx2_there(void) {
     __cpuidex(r, 7, 0);
     return r[1] >> 5 & 1;
 }
+/* draw_sprite's texel columns, their weights and the columns' range, four at a time: the same double operations lane by
+ * lane (cvttpd truncates as the scalar conversion does). 0 when a coordinate is huge or NaN or a weight is not 0-15:
+ * then nothing here is used. */
+static __declspec(noinline) int spr_cols_y(ColY *c, const Draw *d, const Vtx *a, const Vtx *b, double tq, int lvl, int bil, int x0, int n, int *umin, int *umax) {
+    const Tex *t = &d->tx;
+    const int W = t->w[lvl], mode = t->wms, dx = b->x - a->x;
+    const __m256d ax = _mm256_set1_pd((double)a->x), dd = _mm256_set1_pd((double)dx), big = _mm256_set1_pd(1e6), sgn = _mm256_set1_pd(-0.0);
+    const __m256d c0 = _mm256_set1_pd(d->fst ? (double)a->u : (double)a->s), c1 = _mm256_set1_pd(d->fst ? (double)(b->u - a->u) : (double)(b->s - a->s));
+    const __m256d dv = _mm256_set1_pd(d->fst ? 16.0 : tq), sc = _mm256_set1_pd((double)(1 << t->tw)), ls = _mm256_set1_pd(1.0 / (double)(1 << lvl));
+    const __m256d half = _mm256_set1_pd(0.5), k16 = _mm256_set1_pd(16.0);
+    const __m128i lo = _mm_set1_epi32(mode == 1 ? 0 : t->minu), hi = _mm_set1_epi32(mode == 1 ? W - 1 : t->maxu), one = _mm_set1_epi32(1), and = _mm_set1_epi32(W - 1);
+    __m256d ok = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+    __m128i mn = _mm_set1_epi32(INT_MAX), mx = _mm_set1_epi32(INT_MIN), bad = _mm_setzero_si128(), px = _mm_add_epi32(_mm_set1_epi32(x0), _mm_setr_epi32(0, 1, 2, 3));
+    int k;
+    for (k = 0; k < n; k += 4, px = _mm_add_epi32(px, _mm_set1_epi32(4))) {
+        /* spr_frac: (double)(p * 16 - a) / (double)(b - a), 0 for a sprite without width */
+        const __m256d f = dx ? _mm256_div_pd(_mm256_sub_pd(_mm256_cvtepi32_pd(_mm_slli_epi32(px, 4)), ax), dd) : _mm256_setzero_pd();
+        __m256d u = _mm256_div_pd(_mm256_add_pd(c0, _mm256_mul_pd(c1, f)), dv), g;
+        __m128i i0, i1, w;
+        if (!d->fst) u = _mm256_mul_pd(u, sc);
+        if (lvl) u = _mm256_mul_pd(u, ls);
+        if (bil) u = _mm256_sub_pd(u, half);
+        ok = _mm256_and_pd(ok, _mm256_cmp_pd(_mm256_andnot_pd(sgn, u), big, _CMP_LT_OQ));
+        i0 = _mm256_cvttpd_epi32(u); g = _mm256_cvtepi32_pd(i0);
+        i0 = _mm_add_epi32(i0, _mm256_cvtpd_epi32(_mm256_and_pd(_mm256_cmp_pd(u, g, _CMP_LT_OQ), _mm256_set1_pd(-1.0))));    /* ifloor */
+        i1 = i0; w = _mm_setzero_si128();
+        if (bil) { w = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(u, _mm256_cvtepi32_pd(i0)), k16)); i1 = _mm_add_epi32(i0, one); }
+        switch (mode) {     /* wrap_coord */
+        case 0: i0 = _mm_and_si128(i0, and); i1 = _mm_and_si128(i1, and); break;
+        case 1: case 2:
+            i0 = _mm_blendv_epi8(_mm_min_epi32(i0, hi), lo, _mm_cmplt_epi32(i0, lo)); i1 = _mm_blendv_epi8(_mm_min_epi32(i1, hi), lo, _mm_cmplt_epi32(i1, lo));
+            break;
+        default: i0 = _mm_or_si128(_mm_and_si128(i0, lo), hi); i1 = _mm_or_si128(_mm_and_si128(i1, lo), hi); break;
+        }
+        bad = _mm_or_si128(bad, _mm_andnot_si128(_mm_set1_epi32(15), w));
+        _mm_storeu_si128((__m128i *)(c->u0 + 8 + k), i0); _mm_storeu_si128((__m128i *)(c->u1 + 8 + k), i1);
+        w = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(16), w), _mm_slli_epi32(w, 8));
+        w = _mm_or_si128(w, _mm_slli_epi32(w, 16));
+        _mm256_storeu_si256((__m256i *)(c->w + 8 + k), _mm256_permute4x64_epi64(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi32(w, w)), _mm_unpackhi_epi32(w, w), 1), 0xE4));
+    }
+    /* (the last vector may run past the sprite: those lanes become copies of the last column below) */
+    if (_mm256_movemask_pd(ok) != 15 || !_mm_testz_si128(bad, bad)) { _mm256_zeroupper(); return 0; }
+    for (k = 0; k < 8; k++) {
+        c->u0[k] = c->u0[8]; c->u1[k] = c->u1[8]; c->w[k] = c->w[8];
+        c->u0[8 + n + k] = c->u0[7 + n]; c->u1[8 + n + k] = c->u1[7 + n]; c->w[8 + n + k] = c->w[7 + n];
+    }
+    for (k = 0; k < n; k += 4) {
+        const __m128i i0 = _mm_loadu_si128((const __m128i *)(c->u0 + 8 + k)), i1 = _mm_loadu_si128((const __m128i *)(c->u1 + 8 + k));
+        mn = _mm_min_epi32(mn, _mm_min_epi32(i0, i1)); mx = _mm_max_epi32(mx, _mm_max_epi32(i0, i1));
+    }
+    mn = _mm_min_epi32(mn, _mm_shuffle_epi32(mn, 0x4E)); mn = _mm_min_epi32(mn, _mm_shuffle_epi32(mn, 0xB1));
+    mx = _mm_max_epi32(mx, _mm_shuffle_epi32(mx, 0x4E)); mx = _mm_max_epi32(mx, _mm_shuffle_epi32(mx, 0xB1));
+    *umin = _mm_cvtsi128_si32(mn); *umax = _mm_cvtsi128_si32(mx);
+    {   /* the groups */
+        const __m256i order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7), n7 = _mm256_set1_epi32(~7), um = _mm256_set1_epi32(*umin);
+        const int ng = ((x0 & 7) + n + 7) >> 3, *u0 = c->u0 + 8 - (x0 & 7), *u1 = c->u1 + 8 - (x0 & 7);
+        for (k = 0; k < ng; k++, u0 += 8, u1 += 8) {
+            const int m0 = u0[0] < u0[7] ? u0[0] : u0[7], m1 = u1[0] < u1[7] ? u1[0] : u1[7];
+            const __m256i i0 = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i *)u0), _mm256_set1_epi32(m0)), i1 = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i *)u1), _mm256_set1_epi32(m1));
+            c->b0[k] = _mm256_testz_si256(_mm256_or_si256(i0, i1), n7) ? m0 - *umin : -1; c->b1[k] = m1 - *umin;
+            c->i0[k] = _mm256_permutevar8x32_epi32(i0, order); c->i1[k] = _mm256_permutevar8x32_epi32(i1, order);
+        }
+        /* the decoded box starts at umin */
+        for (k = 0; k < n + 16; k += 8) {
+            _mm256_storeu_si256((__m256i *)(c->u0 + k), _mm256_sub_epi32(_mm256_loadu_si256((const __m256i *)(c->u0 + k)), um));
+            _mm256_storeu_si256((__m256i *)(c->u1 + k), _mm256_sub_epi32(_mm256_loadu_si256((const __m256i *)(c->u1 + k)), um));
+        }
+    }
+    _mm256_zeroupper();
+    return 1;
+}
+/* spr_hrow for spr_row_y, eight columns at a time, from the group x0 lies in on: vectors 2g and 2g + 1 hold the
+ * columns 0-3 and 4-7 of group g (the columns next to the sprite's are its first and last one). The two texels' bytes
+ * side by side times 16 - wu and wu, added: the same sums. Also notes the groups with an alpha that is not 0. */
+static const __m256i *spr_hrow_y(SprTex *sp, int v, int other, int x0, int ng, const uint64_t **nz) {
+    const __m256i alane = _mm256_set1_epi64x((long long)0xFFFF000000000000ull);
+    const uint32_t *const tc = sp->tc + v;
+    const ColY *const c = sp->cy;
+    const int pad = 8 - (x0 & 7);
+    __m256i *h;
+    int s, g;
+    if (sp->hk[0] == v) s = 0;
+    else if (sp->hk[1] == v) s = 1;
+    else {
+        s = sp->hk[0] == other ? 1 : 0;
+        h = (__m256i *)sp->hb[s]; sp->hk[s] = v;
+        memset(sp->hn[s], 0, sizeof sp->hn[s]);
+        for (g = 0; g < ng; g++) {
+            const __m256i *const w = (const __m256i *)(c->w + pad + g * 8);
+            __m256i a, b, h0, h1;
+            if (c->b0[g] >= 0) {
+                a = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i *)(tc + c->b0[g])), c->i0[g]);
+                b = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i *)(tc + c->b1[g])), c->i1[g]);
+            } else {
+                const int *const u0 = c->u0 + pad + g * 8, *const u1 = c->u1 + pad + g * 8;
+                a = _mm256_setr_epi32((int)tc[u0[0]], (int)tc[u0[1]], (int)tc[u0[4]], (int)tc[u0[5]], (int)tc[u0[2]], (int)tc[u0[3]], (int)tc[u0[6]], (int)tc[u0[7]]);
+                b = _mm256_setr_epi32((int)tc[u1[0]], (int)tc[u1[1]], (int)tc[u1[4]], (int)tc[u1[5]], (int)tc[u1[2]], (int)tc[u1[3]], (int)tc[u1[6]], (int)tc[u1[7]]);
+            }
+            h0 = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(a, b), _mm256_loadu_si256(w)); h1 = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(a, b), _mm256_loadu_si256(w + 1));
+            _mm256_storeu_si256(h + g * 2, h0); _mm256_storeu_si256(h + g * 2 + 1, h1);
+            if (!_mm256_testz_si256(_mm256_or_si256(h0, h1), alane)) sp->hn[s][g >> 6] |= 1ull << (g & 63);
+        }
+    }
+    *nz = sp->hn[s];
+    return (const __m256i *)sp->hb[s];
+}
 static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, int y, uint32_t z, int a, int FAST, int Z) {
     uint8_t *const mem = g_gs_mem;
-    const int kb = x1 - x0, odd = y & 1;
-    const uint16_t *h0, *h1;
+    const int g0 = x0 & ~7, ng = (x1 - g0 + 8) >> 3, odd = y & 1;
+    const __m256i *h0 = NULL, *h1 = NULL;
+    uint64_t nz[5];                 /* the groups that can change something */
+    int wi;
     if ((d->scanmsk == 2 && !odd) || (d->scanmsk == 3 && odd)) return;
     if (d->zte && d->ztst == 0) return;     /* frag_tests drops every fragment */
-    h0 = h1 = NULL;
-    if (d->tme) { h0 = (const uint16_t *)spr_hrow(sp, sp->v0, sp->v1, kb); h1 = (const uint16_t *)spr_hrow(sp, sp->v1, sp->v0, kb); }
+    for (wi = 0; wi < 5; wi++) nz[wi] = ng >= wi * 64 + 64 ? ~0ull : ng > wi * 64 ? (1ull << (ng & 63)) - 1 : 0;
+    if (d->tme) {
+        const uint64_t *n0, *n1;
+        h0 = spr_hrow_y(sp, sp->v0, sp->v1, x0, ng, &n0); h1 = spr_hrow_y(sp, sp->v1, sp->v0, x0, ng, &n1);
+        if (sp->a0skip) for (wi = 0; wi < 5; wi++) nz[wi] &= n0[wi] | n1[wi];
+    }
     {
         const uint32_t *const lf = sp->fl32, *const lz = sp->zl32;
         const uint32_t fpg = sp->fpg, zpg = sp->zpg;
@@ -990,18 +1140,19 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
         const __m256i datm = d->datm ? zr : ones;
         const __m256i c5 = _mm256_set1_epi32(0x1F), c10 = _mm256_set1_epi32(0x3E0), c15 = _mm256_set1_epi32(0x7C00), c16 = _mm256_set1_epi32(0x8000);
         __m256i dp = zr, dn = zr;       /* the dither's positive and negative parts for x & 3 = 0 1 0 1 | 2 3 2 3 */
-        int gx;
         if (dthe) {
             const int *const m = d->dm + (y & 3) * 4;
             const __m256i v = _mm256_setr_epi32(m[0], m[1], m[0], m[1], m[2], m[3], m[2], m[3]), b3 = _mm256_set1_epi32(0x010101);
             dp = _mm256_mullo_epi32(_mm256_max_epi32(v, zr), b3); dn = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(zr, v), zr), b3);
         }
-        for (gx = x0 & ~7; gx <= x1; gx += 8) {
+        for (wi = 0; wi < 5; wi++) for (; nz[wi]; nz[wi] &= nz[wi] - 1) {
+            unsigned long bit;
+            const int gi = (_BitScanForward64(&bit, nz[wi]), wi * 64 + (int)bit), gx = g0 + gi * 8;
             const uint32_t g = (uint32_t)(gx >> 6) * 32, i = (uint32_t)gx & 63;
             __m256i *const fp = (__m256i *)(mem + ((((fpg + g) << 8) + lf[i]) & 0x3FFFC0u)), *zp = NULL;
             const __m256i f0 = _mm256_loadu_si256(fp), f1 = _mm256_loadu_si256(fp + 1);
             const __m256i raw = odd ? _mm256_unpackhi_epi64(f0, f1) : _mm256_unpacklo_epi64(f0, f1);
-            const int k = gx - x0, hi = z16 && (gx & 8);
+            const int hi = z16 && (gx & 8);
             __m256i old = raw;
             __m256i t = ones, z0 = zr, z1 = zr, zo = zr, c0, c1, w, pass, wb, n;
             if (gx < x0 || gx + 7 > x1)     /* the row's first and last pixels */
@@ -1023,7 +1174,7 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
             if (date) t = _mm256_and_si256(t, _mm256_xor_si256(_mm256_srai_epi32(old, 31), datm));
             if (_mm256_testz_si256(t, t)) continue;
             if (tme) {                      /* the texture colour: pixels 0-3 in c0, 4-7 in c1 */
-                const __m256i *const p0 = (const __m256i *)(h0 + k * 4), *const p1 = (const __m256i *)(h1 + k * 4);
+                const __m256i *const p0 = h0 + gi * 2, *const p1 = h1 + gi * 2;
                 c0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256(p0), wv0), _mm256_mullo_epi16(_mm256_loadu_si256(p1), wv1)), 8);
                 c1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256(p0 + 1), wv0), _mm256_mullo_epi16(_mm256_loadu_si256(p1 + 1), wv1)), 8);
             } else c0 = c1 = col;
@@ -1112,6 +1263,13 @@ static int spr_avx2_ok(const Draw *d) {
 static __declspec(noinline) void spr_row_avx2(const Draw *d, SprTex *sp, int x0, int x1, int y, uint32_t z, int a) {
     const int fast = d->tme && d->tx.tfx == 0 && d->tx.tcc && d->abe && d->bsel == 0 * 9 + 1 * 3 + 1 && d->clamp && fk_of(d->fpsm) == 1;
     row_base(&d->fs, y, &sp->fl, &sp->fpg); sp->fl32 = d->fl32 + (sp->fl - d->fs.loc);
+    /* a texel alpha of 0 in a whole group leaves every pixel as it is: the fragment's alpha is then 0 (a product, or the
+     * texel's own), and such a fragment is dropped, or writes neither depth nor alpha and blends with C = 0 onto Cd */
+    sp->a0skip = 0;
+    if (d->vec && d->tx.tcc && d->tx.tfx != 2) {
+        const int c0 = d->acode[0];
+        sp->a0skip = (c0 & AC_DROP) || ((c0 & AC_NOZ) && ((c0 & AC_NOFB) || ((c0 & AC_RGB) && (c0 & AC_BLEND) && d->ac == 0 && d->ad == 1)));
+    }
     if (d->zacc) { row_base(&d->zs, y, &sp->zl, &sp->zpg); sp->zl32 = d->zl32 + (sp->zl - d->zs.loc); }
     if (d->zacc) { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 1); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 1); }
     else { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 0); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 0); }
@@ -1134,7 +1292,8 @@ typedef struct {
     int su0[2048], su1[2048], swu[2048], rv0[2048], rv1[2048], rwv[2048];   /* draw_sprite's per-column and per-row lookups */
     __m128i swq[2048];
     uint32_t sww[2048 + 2];         /* spr_row_v's row of texture colours (a pair may run one past the last column) */
-    __m128i shb[2][1024 + 8];       /* spr_hrow's two texel rows (spr_row_avx2 reads up to 7 columns before and after) */
+    __m128i shb[2][1024 + 4];       /* spr_hrow's two texel rows (spr_hrow_y's in whole groups of eight columns) */
+    ColY cy;
     uint32_t *tc;                   /* its decoded box (TC_MAX texels, allocated when first needed) */
 } Band;
 static inline int band_row(const Band *bd, int y) { return bd->all || bd->own[y >> BAND_SH]; }   /* (y is 0-2047) */
@@ -1298,6 +1457,16 @@ static void draw_tri(const Band *bd, const Draw *d, const Vtx *a, const Vtx *b, 
  * interpolates (12.4 fixed point) */
 static inline double spr_frac(int p, int a, int b) { return b != a ? ((double)(p * 16 - a)) / (double)(b - a) : 0.0; }
 
+/* a sprite's S and U at each column */
+static void spr_colst(Band *bd, const Vtx *a, const Vtx *b, int x0, int x1) {
+    int px;
+    for (px = x0; px <= x1; px++) {
+        double tx = spr_frac(px, a->x, b->x);
+        bd->cs[px - x0] = a->s + (b->s - a->s) * tx;
+        bd->cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
+    }
+}
+
 static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
     int xmin = a->x < b->x ? a->x : b->x, xmax = a->x < b->x ? b->x : a->x;
     int ymin = a->y < b->y ? a->y : b->y, ymax = a->y < b->y ? b->y : a->y;
@@ -1317,7 +1486,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
         double z = b->z;
         uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
         int f = clamp255((int)(double)b->f);
-        const int v8 = !bd->all && spr_avx2_ok(d);
+        int v8 = !bd->all && spr_avx2_ok(d);
         SprTex sp;
         if (x1 - x0 >= 2048) return;    /* cannot happen: the scissor is 11 bits wide */
         sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
@@ -1329,11 +1498,6 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             }
             return;
         }
-        for (px = x0; px <= x1; px++) {
-            double tx = spr_frac(px, a->x, b->x);
-            cs[px - x0] = a->s + (b->s - a->s) * tx;
-            cu[px - x0] = (a->u + (b->u - a->u) * tx) / 16.0;
-        }
         {   /* one mip level and filter (the Q frag gives tex_sample is the same for every fragment): the lookups per column and row */
             const Tex *t = &d->tx;
             double tq = d->fst ? 1.0 : ((double)b->q != 0.0 ? (double)b->q : 1.0);
@@ -1341,7 +1505,10 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             if (tex_pick(t, tq, &lvl, &bil, &fr) == 1) {
                 int fk, zk, n = x1 - x0 + 1, k, rows = 0, umin = INT_MAX, umax = INT_MIN, vmin = INT_MAX, vmax = INT_MIN, mode = 1;
                 int W = t->w[lvl], H = t->h[lvl];
-                for (k = 0; k < n; k++) {   /* frag's U, then sample_level's */
+                if (n < 1) return;
+                v8 = v8 && spr_cols_y(&bd->cy, d, a, b, tq, lvl, bil, x0, n, &umin, &umax);
+                if (!v8) spr_colst(bd, a, b, x0, x1);
+                for (k = 0; k < n && !v8; k++) {   /* frag's U, then sample_level's */
                     double uu = d->fst ? cu[k] : cs[k] / tq * (double)(1 << t->tw);
                     int u0, u1;
                     if (lvl) { double sc = 1.0 / (double)(1 << lvl); uu *= sc; }
@@ -1379,12 +1546,12 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                     rows++;
                 }
                 if (!rows) return;
-                for (k = 0; k < n; k++) {   /* the weights are 0-15 except for huge or NaN coordinates: those take the general path */
+                for (k = 0; k < n && !v8; k++) {   /* the weights are 0-15 except for huge or NaN coordinates: those take the general path */
                     if ((unsigned)bd->swu[k] > 15u) break;
                     bd->swq[k] = _mm_set_epi16((short)bd->swu[k], (short)bd->swu[k], (short)bd->swu[k], (short)bd->swu[k],
                                                (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]), (short)(16 - bd->swu[k]));
                 }
-                if (k < n) goto general;
+                if (k < n && !v8) goto general;
                 for (py = y0; py <= y1; py++) if (band_row(bd, py) && (unsigned)bd->rwv[py - y0] > 15u) goto general;
                 /* A band thread drawing its rows of a command drawn by every thread first decodes the texels they read, the
                  * columns umin..umax of each texel row they need, when that is fewer texels than it would read (for the
@@ -1393,7 +1560,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                  * primitive that writes its own texture is drawn alone or from a copy), so each read gives what texel_at
                  * gives. */
                 if (!bd->all && vmax - vmin < 1024) {
-                    int slot[1024], bw = umax - umin + 1, nv = 0, u, v;
+                    int slot[1024], bw = umax - umin + 1, nv = 0, v;
                     int64_t box, reads = (int64_t)n * rows * (bil ? 4 : 1);
                     memset(slot, 0xFF, sizeof slot[0] * (size_t)(vmax - vmin + 1));
                     for (py = y0; py <= y1; py++) if (band_row(bd, py)) {
@@ -1402,18 +1569,25 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                         if (*s1 < 0) *s1 = nv++;
                     }
                     box = (int64_t)bw * nv;
-                    if (box <= TC_MAX && (v8 ? box <= reads * 2 : box * 2 <= reads) && (bd->tc || (bd->tc = (uint32_t *)malloc(TC_MAX * sizeof(uint32_t))) != NULL)) {
+                    if (box <= TC_MAX && (v8 ? box <= reads * 2 : box * 2 <= reads) && (bd->tc || (bd->tc = (uint32_t *)malloc((TC_MAX + 8) * sizeof(uint32_t))) != NULL)) {
                         for (v = vmin; v <= vmax; v++) if (slot[v - vmin] >= 0) {
-                            uint32_t *o = bd->tc + slot[v - vmin] * bw;
-                            for (u = umin; u <= umax; u++) *o++ = texel_at(t, lvl, u, v);
+                            texel_row(t, lvl, v, umin, umax, bd->tc + slot[v - vmin] * bw);
                         }
-                        for (k = 0; k < n; k++) { bd->su0[k] -= umin; bd->su1[k] -= umin; }
+                        for (k = 0; k < n && !v8; k++) { bd->su0[k] -= umin; bd->su1[k] -= umin; }
                         for (py = y0; py <= y1; py++)
                             if (band_row(bd, py)) { bd->rv0[py - y0] = slot[bd->rv0[py - y0] - vmin] * bw; bd->rv1[py - y0] = slot[bd->rv1[py - y0] - vmin] * bw; }
                         mode = 2;
                     }
                 }
-                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0] + 4; sp.hb[1] = bd->shb[1] + 4; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
+                if (v8 && mode == 1) {      /* too many texels to decode: a pixel at a time after all */
+                    for (k = 0; k < n; k++) {
+                        const int w1 = (int)(bd->cy.w[k + 8] >> 8 & 255);
+                        bd->su0[k] = bd->cy.u0[k + 8] + umin; bd->su1[k] = bd->cy.u1[k + 8] + umin;
+                        bd->swq[k] = _mm_unpacklo_epi64(_mm_set1_epi16((short)(16 - w1)), _mm_set1_epi16((short)w1));
+                    }
+                }
+                sp.cy = &bd->cy;
+                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0]; sp.hb[1] = bd->shb[1]; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
                 fk = fk_of(d->fpsm); zk = zk_of(d);
                 for (py = y0; py <= y1; py++) {
                     int j = py - y0;
@@ -1461,6 +1635,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             }
         }
 general:
+        spr_colst(bd, a, b, x0, x1);
         for (py = y0; py <= y1; py++) {
             double ty;
             if (!band_row(bd, py)) continue;

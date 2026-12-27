@@ -940,16 +940,29 @@ to random for the branch predictor. So the row has no branch on a pixel. All exa
 | Also for CT16 and CT16S frames | they lie like the 16-bit depth formats; a pixel is spread to RGBA (fb_decode), handled as a CT32 one and packed again (fb_encode), which gives an unwritten pixel its own bits back; the dither is a saturating byte sum with the row's four DIMX entries |
 | Also for sprites without a texture (clears, fades) | the colour is the sprite's in every pixel |
 | Also for sprites drawn one to one (screen copies): the decoded box holds only the texel rows the thread's own rows read, and may be up to twice the texels read | a texel row left out is not read; full-screen copies took 180 cycles a pixel through `frag` |
+| A group of eight pixels whose texels all have an alpha of 0 is left out (`a0skip`), when such a fragment is dropped, or writes no depth, keeps the old alpha and blends with C = As onto Cd | then nothing it writes differs from what is there. Which groups have an alpha is noted once per texel row; the bilinear sum of two rows without any is 0, and so is the fragment's alpha (a product with it, or it) |
+| Columns four at a time in double lanes (`spr_cols_y`); a texel row's sums eight columns at a time (`spr_hrow_y`): two loads of eight texels and a permutation, worked out once per group and sprite | the same double operations in the same order; huge or NaN coordinates and weights outside 0-15 take the scalar path. (16-wu)*a + wu*b as a byte multiply-add is at most 4080 |
+| The box decoded with the texture's format fixed per row (`texel_row`) | texel_at's address, its row part worked out once |
 
 `tools/gs_selftest.c` draws 8000 random sprites (every blend, test, AFAIL, mask, texture function, filter and format, odd
-starts and widths) with one thread, with the band threads and with the band threads without AVX2, and compares local memory.
+starts and widths; UV and ST, every wrap mode) with one thread, with the band threads and with the band threads without AVX2, and compares local memory.
 Shots and end states of all three scenes byte-identical at 2 and 6 band threads, with and without AVX2.
 
 Pairs run at the same time from the heavy-stage save state (both start orders, other work running), old -> new:
 6 band threads 16.7 and 16.9 -> 27.5 and 27.5 VBlanks/s, GS thread busy 60 -> 37 ms per VBlank, band threads
 321-326 -> 188 ms; 2 band threads 9.1 -> 16.9 VBlanks/s, GS thread 111 -> 59 ms, band threads 213 -> 111 ms. NTSC
-gameplay and the PAL fight the same (they hardly use this row). With the last three rows of the table, against that build:
+gameplay and the PAL fight the same (they hardly use this row). With CT16, untextured and one-to-one sprites added, against that build:
 band threads 90 -> 58 and 79 -> 66 ms per VBlank in NTSC gameplay, 143 -> 124 and 170 -> 141 in the PAL fight.
+With the last three rows of the table too, in the heavy stage: 216-224 -> 167-174 ms per VBlank (four pairs, a loaded machine;
+the VBlanks/s moved with the load, not clearly with the build).
+All of it against main before it, 6 band threads, a loaded machine: heavy stage 546 -> 173-176 ms per VBlank, 8.2 and 8.3 ->
+16.9 and 18.0 VBlanks/s; NTSC gameplay 57-58 -> 45-47 ms and the PAL fight 114 -> 87-89 ms, the VBlanks/s the same (headless
+the EE is the limit there).
+
+What is left in the heavy stage (rdtsc, 6 threads): triangles 51%, almost all at about 250 cycles a pixel through `frag`
+(Gouraud, bilinear T4 and T8, blended, Z16); sprites 47% (the row 34%, columns and rows 6%, texel box 3%, texel row sums
+3%); read-out 1%, waits for each other 1%. The big sprites cost 5.3 cycles a pixel, set-up included. In the PAL fight
+and NTSC gameplay triangles are most of the band threads' time too, so a vector row for triangles is the next step.
 
 Triangle texels (`tex_sample`): compiled per texture format (the page shape and access width as constants, the CLUT
 or TEXA expansion chosen once; gs_mem.c's pages are 64x32 for the 32-bit layouts, 64x64 for the 16-bit ones, 128x64

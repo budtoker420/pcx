@@ -37,6 +37,7 @@ static void R(int reg, uint64_t v) { gs_write_reg(reg, v); }
 #define XY(x, y) ((uint64_t)((x) * 16) | ((uint64_t)((y) * 16) << 16))
 static void vtx(double x, double y, uint32_t z) { R(0x05, (uint64_t)(int)(x * 16) | ((uint64_t)(int)(y * 16) << 16) | ((uint64_t)z << 32)); }
 static void rgba(int r, int g, int b, int a) { R(0x01, (uint64_t)r | ((uint64_t)g << 8) | ((uint64_t)b << 16) | ((uint64_t)a << 24) | 0x3F80000000000000ull); }
+static void st(double s, double t) { float f[2]; uint64_t q; f[0] = (float)s; f[1] = (float)t; memcpy(&q, f, 8); R(0x02, q); }
 static void uv(double u, double v) { R(0x03, (uint64_t)(int)(u * 16) | ((uint64_t)(int)(v * 16) << 16)); }
 
 static int psm_bpp(int psm) {
@@ -363,10 +364,10 @@ static int fuzz(void) {
             R(0x49, !(rnd() & 3)); R(0x46, (rnd() & 3) != 0); R(0x4A, !(rnd() & 3)); R(0x22, rnd() % 12 == 0 ? 2 + (rnd() & 1) : 0);
             R(0x06, (t8 ? 12000ull | (uint64_t)GS_PSMT8 << 20 : 12200ull) | (1ull << 14) | (6ull << 26) | (6ull << 30) | (uint64_t)(rnd() & 3 ? 1 : 0) << 34 |
                     (uint64_t)(rnd() & 1 ? 0 : rnd() & 3) << 35 | (13000ull << 37) | (1ull << 61));
-            R(0x14, rnd() & 3 ? 0x60 : 0); R(0x08, rnd() & 1 ? 5 : 0);
+            R(0x14, rnd() & 3 ? 0x60 : 0); R(0x08, (rnd() & 15) | (uint64_t)(rnd() & 63) << 4 | (uint64_t)(rnd() & 63) << 14 | (uint64_t)(rnd() & 63) << 24 | (uint64_t)(rnd() & 63) << 34);
             R(0x18, 0); R(0x40, (uint64_t)(rnd() % 20) | (uint64_t)(300 + rnd() % 20) << 16 | (uint64_t)(rnd() % 8) << 32 | (uint64_t)(56 + rnd() % 8) << 48);
             R(0x45, rnd() & 1); R(0x44, (uint64_t)rnd() << 40 ^ (uint64_t)rnd() << 20 ^ rnd());
-            R(0x00, 6 | (rnd() & 7 ? 16 : 0) | 256 | (rnd() & 7 ? 64 : 0));
+            R(0x00, 6 | (rnd() & 7 ? 16 : 0) | (rnd() & 1 ? 256 : 0) | (rnd() & 7 ? 64 : 0));
         }
         {
             double x = (rnd() % 5000) / 16.0, y = (rnd() % 900) / 16.0, w = (rnd() & 3 ? rnd() % 5000 : rnd() % 300) / 16.0, h = (rnd() % 1000) / 16.0;
@@ -374,7 +375,9 @@ static int fuzz(void) {
             uint32_t z = pick(zv, 9), m = rnd() & 3;
             if (!m) { du = w; dv = h; } else if (m == 1) { du = -du; dv = -dv; }     /* one to one; turned round */
             rgba((int)(rnd() & 255), (int)(rnd() & 255), (int)(rnd() & 255), rnd() & 1 ? 128 : (int)(rnd() & 255));
-            uv(u, v); vtx(x, y, z); uv(u + du, v + dv); vtx(x + w, y + h, z);
+            /* (ST: the same texels moved left and up, so that some coordinates are negative) */
+            uv(u, v); st((u - 40) / 64, (v - 40) / 64); vtx(x, y, z);
+            uv(u + du, v + dv); st((u + du - 40) / 64, (v + dv - 40) / 64); vtx(x + w, y + h, z);
         }
         if (n % 50 == 49) {
             uint32_t c = 0;
