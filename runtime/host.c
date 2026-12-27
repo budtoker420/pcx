@@ -298,6 +298,22 @@ static void dump_shots(void) {
     if (g_core->shot) g_core->shot(g_frame_no);
 }
 
+/* Press to picture: the time from the poll that first saw a button go down to the end of the present of the next picture
+ * that differs (cores that report pictures only). For the status line; nothing depends on it. */
+static LARGE_INTEGER g_press_t;
+static unsigned g_press_pic;
+static double g_press_sum;          /* seconds, since the last status line */
+static int g_press_n;
+static unsigned pic_count(void);
+
+static void press_shown(void) {
+    LARGE_INTEGER now, f;
+    if (!g_press_t.QuadPart || pic_count() == g_press_pic) return;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+    g_press_sum += (double)(now.QuadPart - g_press_t.QuadPart) / (double)f.QuadPart; g_press_n++;
+    g_press_t.QuadPart = 0;
+}
+
 void host_present(void) {
     HostFrame f;
     f.px = g_frame; f.w = g_fw; f.h = g_fh; f.aspect = g_aspect; f.presented = 0; f.info[0] = 0;
@@ -307,6 +323,7 @@ void host_present(void) {
     if (!f.presented) {
         if (!g_d3d || !d3d_present_soft(g_frame, g_fw, g_fh, g_aspect)) { HDC dc = GetDC(g_hwnd); paint(dc); ReleaseDC(g_hwnd, dc); }
     }
+    press_shown();
     pump_messages();
     if (g_core->post_present) g_core->post_present(g_frame_no);
     g_frame_no++;
@@ -339,7 +356,7 @@ void host_frame_pace(void) {
     if (now.QuadPart - g_title_t.QuadPart >= qpf.QuadPart) {
         double secs = (double)(now.QuadPart - g_title_t.QuadPart) / qpf.QuadPart;
         char t[320];
-        char ov[200], ti[96];
+        char ov[320], ti[96], press[64];
         ti[0] = 0;
         if (g_core->title_info) g_core->title_info(ti, sizeof ti);
         /* "VBlank/s" counts emulated video frames (one per pass of the frame loop), not the pictures the game shows */
@@ -350,7 +367,10 @@ void host_frame_pace(void) {
         SetWindowTextA(g_hwnd, t);
         ov[0] = 0;
         if (g_core->stats) g_core->stats(ov, sizeof ov);
-        LOG("status: %s | %s", t, ov);
+        press[0] = 0;
+        if (g_press_n) snprintf(press, sizeof press, " | press to picture %.1f ms (%d)", g_press_sum * 1000.0 / g_press_n, g_press_n);
+        LOG("status: %s | %s%s", t, ov, press);
+        g_press_sum = 0; g_press_n = 0;
         g_real_frames = 0; g_audio_peak = 0; g_audio_drops = 0; g_audio_stretched = 0;
         g_title_t = now;
     }
@@ -450,6 +470,7 @@ static uint16_t g_hold_prev, g_hold_held;          /* hold_presses: the buttons 
 static unsigned g_hold_pic_at[16];
 static int g_hold_frame_at[16];
 void host_picture_shown(void) { g_pic_count++; g_pic_reported = 1; }
+static unsigned pic_count(void) { return g_pic_count; }
 
 /* save states: what decides the presses a game sees */
 void host_state_get(HostState *s) {
@@ -467,7 +488,7 @@ void host_state_set(const HostState *s) {
 static uint16_t hold_presses(uint16_t live) {
     for (int b = 0; b < 16; b++) {
         uint16_t m = (uint16_t)(1u << b);
-        if ((live & m) && !(g_hold_prev & m)) { g_hold_held |= m; g_hold_pic_at[b] = g_pic_count; g_hold_frame_at[b] = g_frame_no; }
+        if ((live & m) && !(g_hold_prev & m)) { g_hold_held |= m; g_hold_pic_at[b] = g_pic_count; g_hold_frame_at[b] = g_frame_no; if (!g_press_t.QuadPart) { QueryPerformanceCounter(&g_press_t); g_press_pic = g_pic_count; } }
         else if ((g_hold_held & m) && !(live & m)
                  && (!g_pic_reported || g_pic_count - g_hold_pic_at[b] >= HOLD_PICTURES || g_frame_no - g_hold_frame_at[b] >= HOLD_MAX))
             g_hold_held &= (uint16_t)~m;

@@ -149,7 +149,9 @@ static LARGE_INTEGER g_qpf;
 static double g_ms_run, g_ms_present, g_ms_wait;   /* since the last status line */
 static int g_vblanks, g_pictures;
 static uint64_t g_pic_hash;
-static char g_stats_text[160];
+static char g_stats_text[256];
+#define FIELD_MS_N 256
+static double g_field_ms[FIELD_MS_N];               /* run + present of each VBlank since the last status line, for the spread */
 
 static uint64_t hash_picture(const uint32_t *px, size_t n) {
     uint64_t h = 0x9E3779B97F4A7C15ull;
@@ -159,13 +161,18 @@ static uint64_t hash_picture(const uint32_t *px, size_t n) {
 
 static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b) { return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)g_qpf.QuadPart; }
 
+static int cmp_ms(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+
 static void ps2_title_info(char *out, int n) {
     if (g_vblanks <= 0) { out[0] = 0; return; }
     double v = g_vblanks, gb, gw;
     gs_thread_times(&gb, &gw);
     snprintf(out, n, "%d pictures/s", g_pictures);   /* the counters cover about one second */
-    snprintf(g_stats_text, sizeof g_stats_text, "frame %d: pictures %d / vblanks %d | per vblank (ms): run %.1f, present %.1f, wait %.1f | gs worker busy %.1f, main waited for it %.1f",
-             g_frame_no, g_pictures, g_vblanks, g_ms_run / v, g_ms_present / v, g_ms_wait / v, gb / v, gw / v);
+    int k = g_vblanks < FIELD_MS_N ? g_vblanks : FIELD_MS_N;
+    qsort(g_field_ms, (size_t)k, sizeof g_field_ms[0], cmp_ms);
+    snprintf(g_stats_text, sizeof g_stats_text, "frame %d: pictures %d / vblanks %d | per vblank (ms): run %.1f, present %.1f, wait %.1f, p95 %.1f, p99 %.1f | gs worker busy %.1f, main waited for it %.1f",
+             g_frame_no, g_pictures, g_vblanks, g_ms_run / v, g_ms_present / v, g_ms_wait / v,
+             g_field_ms[(k - 1) * 95 / 100], g_field_ms[(k - 1) * 99 / 100], gb / v, gw / v);
     g_vblanks = g_pictures = 0; g_ms_run = g_ms_present = g_ms_wait = 0;
 }
 
@@ -244,6 +251,7 @@ static void ps2_run(void) {
         host_frame_pace();
         QueryPerformanceCounter(&t3);
         g_ms_run += qpc_ms(t0, t1); g_ms_present += qpc_ms(t1, t2); g_ms_wait += qpc_ms(t2, t3);
+        g_field_ms[g_vblanks % FIELD_MS_N] = qpc_ms(t0, t2);
         g_vblanks++;
         if (host_quit_requested()) return;
     }
