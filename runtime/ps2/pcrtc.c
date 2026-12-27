@@ -9,15 +9,15 @@
  * Cout = (Cs - Cd) * A / 128 + Cd, with Cs the circuit 1 colour and Cd the
  * circuit 2 colour (SLBG = 0) or BGCOLOR (SLBG = 1). See docs/SOURCES.md.
  *
- * Approximations: the picture is read at the source pixel size of the
- * display rectangle (DW+1)/(MAGH+1) by (DH+1)/(MAGV+1), without any
- * analogue scaling; an interlaced picture is shown as the full frame (field
- * read mode reads the frame buffer as it is; frame read mode repeats each
- * line); the output alpha (AMOD) and the EXT inputs are not modelled.
+ * The picture has the size of the source pixels, without any analogue scaling: the rectangle around both circuits, with
+ * BGCOLOR where neither is. Field-read interlace (FFMD = 0) shows the whole frame buffer at
+ * once; frame-read interlace repeats each row. The output alpha (AMOD) and the EXT inputs
+ * are not modelled.
  *
  * The registers are taken at the call (setup). The rows are then read either at once (gs_present) or by the GS
  * threads in the order of the drawing queue (gs_present_start; gs_readout in gs_draw.c), while the EE goes on. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include "ps2_hw.h"
@@ -25,20 +25,22 @@
 #include "gs_draw.h"
 
 typedef struct Circuit {
-    int en;
+    int en;                                /* on, with a rectangle of at least one pixel */
     uint32_t fbp, fbw, psm, dbx, dby;      /* DISPFB */
-    int dx, dy, magh, magv, dw, dh;        /* DISPLAY */
+    int dx, dy, dh, mh, mv, w, h;          /* DISPLAY: position and last line, clocks per pixel, lines per row; pixels in a row, rows */
 } Circuit;
 
 static Circuit get_circuit(int n) {
     uint64_t fb = gs_priv_rd(n ? 0x12000090u : 0x12000070u), dp = gs_priv_rd(n ? 0x120000A0u : 0x12000080u);
     uint64_t pm = gs_priv_rd(0x12000000u);
+    int dw = (int)(dp >> 32 & 0xFFF);
     Circuit c;
-    c.en = (int)(pm >> n & 1);
     c.fbp = (uint32_t)(fb & 0x1FF); c.fbw = (uint32_t)(fb >> 9 & 0x3F); c.psm = (uint32_t)(fb >> 15 & 0x1F);
     c.dbx = (uint32_t)(fb >> 32 & 0x7FF); c.dby = (uint32_t)(fb >> 43 & 0x7FF);
-    c.dx = (int)(dp & 0xFFF); c.dy = (int)(dp >> 12 & 0x7FF); c.magh = (int)(dp >> 23 & 0xF); c.magv = (int)(dp >> 27 & 3);
-    c.dw = (int)(dp >> 32 & 0xFFF); c.dh = (int)(dp >> 44 & 0x7FF);
+    c.dx = (int)(dp & 0xFFF); c.dy = (int)(dp >> 12 & 0x7FF); c.dh = (int)(dp >> 44 & 0x7FF);
+    c.mh = (int)(dp >> 23 & 0xF) + 1; c.mv = (int)(dp >> 27 & 3) + 1;
+    c.w = (dw + 1) / c.mh; c.h = (c.dh + 1) / c.mv;
+    c.en = (pm >> n & 1) && dw > 0 && c.dh > 0 && c.w > 0 && c.h > 0;
     return c;
 }
 
@@ -47,42 +49,76 @@ static Circuit get_circuit(int n) {
 static struct {
     Circuit c[2];
     uint32_t bgc, *px;
-    int off, ref, w, h, frame_rep, alp, mmod, slbg;
+    int off, alp, mmod, slbg;
+    int w, h, rows;                 /* the output picture; rows read into px */
+    int x0, y0, sh, sv;             /* its first pixel in DISPLAY's units, and the size of a pixel in them */
+    int cx, cy, cw, ch;             /* the circuits' part of it: the rest is border */
+    int frame;                      /* a frame-mode picture: px gets every other row, each for two lines */
 } P;
 static volatile LONG g_left;            /* rows not read yet */
 static HANDLE g_ready;                  /* set when there are none left */
 
-static uint32_t sample(const Circuit *c, int x, int y) {
-    if (P.frame_rep) y >>= 1;
-    /* FBP counts 2048-word pages = 32 blocks; FBW is the buffer width in 64-pixel units */
-    return gs_pixel((int)c->psm, c->fbp * 32u, (int)c->fbw, (int)c->dbx + x, (int)c->dby + y);
+static uint32_t *g_fld;                 /* the rows of a frame-mode picture */
+static size_t g_fld_size;
+
+static int field_room(size_t n) {       /* room for a field of n pixels: 0 = no memory */
+    if (n > g_fld_size) { free(g_fld); g_fld = malloc(n * 4); g_fld_size = g_fld ? n : 0; }
+    return g_fld_size != 0;
 }
 
 static void setup(HostFrame *f) {
     uint64_t pmode = gs_priv_rd(0x12000000u), smode2 = gs_priv_rd(0x12000020u), bg = gs_priv_rd(0x120000E0u);
+    int interlaced = (int)(smode2 & 1);
     P.bgc = (uint32_t)(bg & 0xFF) << 16 | (uint32_t)(bg >> 8 & 0xFF) << 8 | (uint32_t)(bg >> 16 & 0xFF);
     P.c[0] = get_circuit(0); P.c[1] = get_circuit(1);
-    int interlaced = (int)(smode2 & 1);
-    P.frame_rep = interlaced && (smode2 >> 1 & 1);
-    P.ref = P.c[0].en ? 0 : 1;
     P.alp = (int)(pmode >> 8 & 0xFF); P.mmod = (int)(pmode >> 5 & 1); P.slbg = (int)(pmode >> 7 & 1);
-    P.px = f->px;
-    const Circuit *r = &P.c[P.ref];
-    int w = 0, h = 0;
-    if (r->en && r->dw > 0 && r->dh > 0) {
-        w = (r->dw + 1) / (r->magh + 1);
-        h = (r->dh + 1) / (r->magv + 1);
-    }
-    P.off = w < 1 || h < 1 || w > 4096 || h > 2048;                    /* nothing enabled yet: the video mode's size, background colour */
-    if (P.off) {
-        w = 640; h = g_gs_vmode == 3 ? 512 : g_gs_vmode == 0x1A || g_gs_vmode == 0x50 ? 480 : 448;
+    P.px = f->px; f->aspect = 4.0 / 3.0;
+    P.frame = 0;
+    P.off = !P.c[0].en && !P.c[1].en;
+    if (P.off) {                                                       /* nothing enabled yet: the video mode's size, background colour */
+        P.w = 640; P.h = g_gs_vmode == 3 ? 512 : g_gs_vmode == 0x1A || g_gs_vmode == 0x50 ? 480 : 448;
+        P.cx = P.cy = 0; P.cw = P.w; P.ch = P.h;
         snprintf(f->info, sizeof f->info, "PCRTC: display off");
-    } else
-        snprintf(f->info, sizeof f->info, "PCRTC %dx%d%s en=%d%d", w, h, interlaced ? (P.frame_rep ? " i/frame" : " i/field") : "", P.c[0].en, P.c[1].en);
-    f->w = P.w = w; f->h = P.h = h; f->aspect = 4.0 / 3.0;
+    } else {
+        /* The output pixel is the smaller circuit pixel, on that circuit's grid (hx, hy); a frame-mode picture is laid
+         * out in raster lines. */
+        const Circuit *hx = NULL, *hy = NULL, *c;
+        int x0 = 4096, y0 = 2048, x1 = 0, y1 = 0, ax, ay, bx, by;
+        P.frame = interlaced && (smode2 >> 1 & 1);
+        for (c = P.c; c < P.c + 2; c++) {
+            if (!c->en) continue;
+            if (!hx || c->mh < hx->mh) hx = c;
+            if (!hy || c->mv < hy->mv) hy = c;
+            if (c->dx < x0) x0 = c->dx;
+            if (c->dy < y0) y0 = c->dy;
+            if (c->dx + c->w * c->mh > x1) x1 = c->dx + c->w * c->mh;
+            if (c->dy + c->h * c->mv > y1) y1 = c->dy + c->h * c->mv;
+        }
+        ax = x0; ay = y0; bx = x1; by = y1;                            /* the picture fills the output */
+        P.sh = hx->mh; P.sv = P.frame ? 1 : hy->mv;
+        P.x0 = hx->dx - (hx->dx - ax) / P.sh * P.sh; P.y0 = hy->dy - (hy->dy - ay) / P.sv * P.sv;
+        P.cx = (x0 - P.x0) / P.sh; P.cw = (x1 - P.x0 + P.sh - 1) / P.sh - P.cx;
+        P.cy = (y0 - P.y0) / P.sv; P.ch = (y1 - P.y0 + P.sv - 1) / P.sv - P.cy;
+        P.w = (bx - P.x0) / P.sh; P.h = (by - P.y0) / P.sv;
+        if (P.w < P.cx + P.cw) P.w = P.cx + P.cw;
+        if (P.h < P.cy + P.ch) P.h = P.cy + P.ch;
+        if (P.w > 4096) P.w = 4096;                                    /* the host's buffer: only with two circuits far apart */
+        if (P.h > 2048) P.h = 2048;
+        if (P.cw > P.w - P.cx) P.cw = P.w - P.cx;
+        if (P.ch > P.h - P.cy) P.ch = P.h - P.cy;
+        snprintf(f->info, sizeof f->info, "PCRTC %dx%d%s en=%d%d, %dx%d at %d,%d", P.w, P.h,
+                 interlaced ? (P.frame ? " i/frame" : " i/field") : "", P.c[0].en, P.c[1].en, P.cw, P.ch, P.cx, P.cy);
+    }
+    P.rows = P.h;
+    if (P.frame) {
+        P.rows = (P.h + 1) / 2;
+        if (field_room((size_t)P.w * P.rows)) P.px = g_fld;
+        else { P.frame = 0; P.off = 1; P.rows = P.h; }
+    }
+    f->w = P.w; f->h = P.h;
 }
 
-int pcrtc_height(void) { return P.h; }
+int pcrtc_height(void) { return P.rows; }
 
 /* the pixels circuit n's rows can read: 0 when it reads none */
 int pcrtc_area(int n, Surf *s, int *x0, int *y0, int *x1, int *y1) {
@@ -90,74 +126,45 @@ int pcrtc_area(int n, Surf *s, int *x0, int *y0, int *x1, int *y1) {
     if (P.off || !c->en) return 0;
     gs_surf(s, (int)c->psm, c->fbp * 32u, (int)c->fbw);
     *x0 = (int)c->dbx; *y0 = (int)c->dby;
-    *x1 = *x0 + (c->dw + 1) / (c->magh + 1) - 1; *y1 = *y0 + (c->dh + 1) / (c->magv + 1) - 1;
+    *x1 = *x0 + c->w - 1; *y1 = *y0 + (c->dh >> P.frame) / c->mv;
     return 1;
 }
 
-/* one row of the picture, from local memory as it is now */
+static uint32_t rgb(uint32_t p) { return (p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF); }
+
+/* a over b by alpha (0x80 = 1.0): (a * alpha + b * (128 - alpha)) / 128 per colour */
+static uint32_t merge(uint32_t a, uint32_t b, int alpha) {
+    uint32_t out = 0;
+    if (alpha >= 0x80) return a;
+    for (int s = 0; s <= 16; s += 8) out |= (uint32_t)(((int)(a >> s & 0xFF) * alpha + (int)(b >> s & 0xFF) * (128 - alpha)) / 128) << s;
+    return out;
+}
+
+/* one row of the picture (of the field, in frame mode), from local memory as it is now */
 void pcrtc_row(int y) {
-    const Circuit *c = P.c;
-    const int ref = P.ref, w = P.w, alp = P.alp, mmod = P.mmod, slbg = P.slbg;
-    const uint32_t bgc = P.bgc;
-    int rdx = c[ref].dx, rdy = c[ref].dy, rmh = c[ref].magh + 1, rmv = c[ref].magv + 1;
-    uint32_t refrow[4096];          /* the reference circuit's source row, read in one go (w <= 4096 here) */
-    uint32_t *row = P.px + (size_t)y * w;
-    if (P.off) { for (int x = 0; x < w; x++) row[x] = bgc; return; }
-    {   /* the same pixels sample() would read one by one for n == ref (which is on, or the display is off) */
-        const Circuit *r = &c[ref];
-        gs_read_row((int)r->psm, r->fbp * 32u, (int)r->fbw, (int)r->dbx, (int)r->dby + (P.frame_rep ? y >> 1 : y), w, refrow);
-    }
-    if (!c[ref ^ 1].en) {
-        /* One circuit on (nearly every game): its row blended with the background by the pixel's alpha (circuit
-         * 0, as below with have[1] = 0, so the colour behind is BGCOLOR) or shown as it is (circuit 1). The same
-         * results as the general loop below, without its work for the other circuit; alpha 0x80 or more leaves
-         * the colour unchanged ((cs * 128 + cd * 0) / 128 = cs). */
-        for (int x = 0; x < w; x++) {
-            uint32_t p = refrow[x], col = (p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF), out = col;
-            if (ref == 0) {
-                int a = mmod ? alp : (int)(p >> 24);
-                if (a > 0x80) a = 0x80;
-                if (a < 0x80) {
-                    out = 0;
-                    for (int s = 0; s <= 16; s += 8) out |= (uint32_t)((((int)(col >> s & 0xFF)) * a + ((int)(bgc >> s & 0xFF)) * (128 - a)) / 128) << s;
-                }
-            }
-            row[x] = out;
+    const int w = P.w, r = P.frame ? P.y0 + 2 * y : P.y0 + y * P.sv;
+    uint32_t src[2][4096], tmp[4096], *row = P.px + (size_t)y * w;
+    int from[2] = { 0, 0 }, to[2] = { 0, 0 }, n, x;     /* each circuit's part of the row */
+    for (n = 0; n < 2 && !P.off; n++) {
+        const Circuit *c = &P.c[n];
+        int l = r - c->dy, left = (c->dx - P.x0 + P.sh - 1) / P.sh, end = (c->dx + c->w * c->mh - P.x0 + P.sh - 1) / P.sh;
+        if (!c->en || l < 0 || l >= c->h * c->mv) continue;
+        if (end > w) end = w;
+        if (left >= end) continue;
+        from[n] = left; to[n] = end;
+        /* in frame mode every line of a field is the next source row */
+        l = (int)c->dby + (l >> P.frame) / c->mv;
+        if (c->mh == P.sh) gs_read_row((int)c->psm, c->fbp * 32u, (int)c->fbw, (int)c->dbx, l, end - left, src[n] + left);
+        else {
+            gs_read_row((int)c->psm, c->fbp * 32u, (int)c->fbw, (int)c->dbx, l, c->w, tmp);
+            for (x = left; x < end; x++) src[n][x] = tmp[(P.x0 + x * P.sh - c->dx) / c->mh];
         }
-        return;
     }
-    for (int x = 0; x < w; x++) {
-        uint32_t col[2]; int have[2] = { 0, 0 }, a1 = 0x80;
-        int px = rdx + x * rmh, py = rdy + y * rmv;                /* the position in display (VCK/line) units */
-        for (int n = 0; n < 2; n++) {
-            if (!c[n].en) continue;
-            int sx, sy;
-            if (n == ref) { sx = x; sy = y; }
-            else {
-                int dx = px - c[n].dx, dy = py - c[n].dy;
-                if (dx < 0 || dy < 0) continue;
-                sx = dx / (c[n].magh + 1); sy = dy / (c[n].magv + 1);
-                if (sx >= (c[n].dw + 1) / (c[n].magh + 1) || sy >= (c[n].dh + 1) / (c[n].magv + 1)) continue;
-            }
-            uint32_t p = n == ref ? refrow[x] : sample(&c[n], sx, sy);
-            have[n] = 1;
-            col[n] = (p & 0xFF) << 16 | (p >> 8 & 0xFF) << 8 | (p >> 16 & 0xFF);
-            if (n == 0) a1 = (int)(p >> 24);
-        }
-        uint32_t out;
-        if (have[0]) {
-            uint32_t cd = (!slbg && have[1]) ? col[1] : bgc;
-            if (!c[1].en && !slbg) cd = bgc;
-            int a = mmod ? alp : a1;
-            if (a > 0x80) a = 0x80;
-            out = 0;
-            for (int s = 0; s <= 16; s += 8) {
-                int cs = (int)(col[0] >> s & 0xFF), cdd = (int)(cd >> s & 0xFF);
-                out |= (uint32_t)((cs * a + cdd * (128 - a)) / 128) << s;
-            }
-        } else out = have[1] ? col[1] : bgc;
-        row[x] = out;
-    }
+    /* circuit 2 on the background, then circuit 1 over that, or over the background alone (SLBG) */
+    for (x = 0; x < from[1]; x++) row[x] = P.bgc;
+    for (; x < to[1]; x++) row[x] = rgb(src[1][x]);
+    for (; x < w; x++) row[x] = P.bgc;
+    for (x = from[0]; x < to[0]; x++) row[x] = merge(rgb(src[0][x]), P.slbg ? P.bgc : row[x], P.mmod ? P.alp : (int)(src[0][x] >> 24));
 }
 
 /* n rows have been read (any GS thread, which touches the picture no more for them) */
@@ -166,17 +173,39 @@ void pcrtc_rows_done(int n) { if (InterlockedExchangeAdd(&g_left, -n) == n) SetE
 void gs_present(HostFrame *f) {
     setup(f);
     gs_sync();
-    for (int y = 0; y < P.h; y++) pcrtc_row(y);
+    for (int y = 0; y < P.rows; y++) pcrtc_row(y);
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* row y of the circuits' part of the picture, *n pixels: what a program put on the display, whichever field shows it
+ * and wherever it is on the screen. NULL past the last. A frame-mode row is the same for both lines it covers. */
+const uint32_t *gs_picture_row(int y, int *n) {
+    *n = P.cw;
+    if (y >= (P.frame ? P.ch & ~1 : P.ch)) return NULL;
+    return P.px + (size_t)(P.frame ? ((P.cy + 1) >> 1) + (y >> 1) : P.cy + y) * P.w + P.cx;
+}
+
+/* Once the rows are read: puts the output picture together. */
+void gs_present_finish(const HostFrame *f) {
+    const int w = P.w, first_row = (P.cy + 1) >> 1, last_row = (P.cy + P.ch - 1) >> 1;
+    int y, x;
+    if (!P.frame) return;
+    for (y = 0; y < P.h; y++) {
+        uint32_t *o = f->px + (size_t)y * w;
+        if (y < P.cy || y >= P.cy + P.ch) { for (x = 0; x < w; x++) o[x] = P.bgc; continue; }
+        memcpy(o, g_fld + (size_t)clampi(first_row + ((y - P.cy) >> 1), first_row, last_row) * w, (size_t)w * 4);
+    }
 }
 
 /* The same picture without waiting for it: the read-out joins the drawing queue, so it sees the memory gs_present
- * would, and f->px is complete once gs_present_wait (any thread, once per picture) returns. f's size is set at once.
+ * would, and the rows are complete once gs_present_wait (any thread, once per picture) returns. f's size is set at once.
  * 0: no GS thread, nothing done. */
 int gs_present_start(HostFrame *f) {
     if (!g_ready && !(g_ready = CreateEventA(NULL, FALSE, FALSE, NULL))) return 0;
     if (!gs_queue_on()) return 0;
     setup(f);
-    g_left = P.h;
+    g_left = P.rows;
     gs_queue_readout();
     return 1;
 }

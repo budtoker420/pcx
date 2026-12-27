@@ -154,9 +154,11 @@ static char g_stats_text[256];
 #define FIELD_MS_N 256
 static double g_field_ms[FIELD_MS_N];               /* run + present of each VBlank since the last status line, for the spread */
 
-static uint64_t hash_picture(const uint32_t *px, size_t n) {
+static uint64_t hash_picture(void) {
     uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (size_t i = 0; i + 1 < n; i += 2) h = (h ^ (*(const uint64_t *)(px + i))) * 0xFF51AFD7ED558CCDull, h ^= h >> 29;
+    const uint32_t *px;
+    int n;
+    for (int y = 0; (px = gs_picture_row(y, &n)) != NULL; y++) for (int i = 0; i + 1 < n; i += 2) h = (h ^ (*(const uint64_t *)(px + i))) * 0xFF51AFD7ED558CCDull, h ^= h >> 29;
     return h;
 }
 
@@ -259,9 +261,10 @@ static void ps2_run(void) {
     }
 }
 
-/* 1 when the complete picture f differs from the one before */
+/* f's rows are read: puts the picture together. 1 when it differs from the one before */
 static int picture_new(const HostFrame *f) {
-    uint64_t h = hash_picture(f->px, (size_t)f->w * f->h);
+    uint64_t h = hash_picture();
+    gs_present_finish(f);
     if (h == g_pic_hash) return 0;
     g_pic_hash = h; InterlockedIncrement(&g_pictures);
     return 1;
