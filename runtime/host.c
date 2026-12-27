@@ -228,6 +228,8 @@ void host_window_icons(HINSTANCE inst, HICON *big, HICON *sm) {
     *sm = (HICON)LoadImageA(inst, MAKEINTRESOURCEA(2), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
 }
 
+static int test_run(void);
+
 static void create_window(void) {
     WNDCLASSEXA wc;
     memset(&wc, 0, sizeof wc);
@@ -242,8 +244,9 @@ static void create_window(void) {
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     char caption[300];
     snprintf(caption, sizeof caption, "v" PCX_VERSION " - %s", g_game_title);
-    g_hwnd = CreateWindowA("PCX", caption, WS_OVERLAPPEDWINDOW | (g_turbo ? 0 : WS_VISIBLE),
+    g_hwnd = CreateWindowA("PCX", caption, WS_OVERLAPPEDWINDOW | (g_turbo || test_run() ? 0 : WS_VISIBLE),
                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    if (test_run() && !g_turbo) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
 }
 
 static void pump_messages(void) {
@@ -266,6 +269,7 @@ int g_frame_no;   /* frames presented (debug logs use it) */
 static const char *g_state_save_path, *g_state_load_path;
 static int g_state_save_at = -1, g_frames_given;
 
+static void picture_collect(void);
 static void state_point(void) {
     int req = g_state_req;
     g_state_req = 0;
@@ -278,7 +282,7 @@ static void state_point(void) {
         }
     }
     if (req == 1) g_core->state_save(host_save_path("quick.pcxs"));
-    else if (req == 2) g_core->state_load(host_save_path("quick.pcxs"));
+    else if (req == 2) { picture_collect(); g_core->state_load(host_save_path("quick.pcxs")); }   /* (a picture still out would count into the loaded state) */
 }
 
 void host_write_bmp(const char *path, const uint32_t *px, int w, int h) {
@@ -499,6 +503,9 @@ static uint8_t axis(SHORT v, int invert) {
  *   first..last:button                   held from first to last */
 static struct { int frame, last, every, button, hold; } g_script[256];
 static int g_script_n;
+/* a run started with --frames, --shot or --input is a test: it plays silence (the sound device and its timing stay), its
+ * window does not take the focus, and only the --input script presses buttons */
+static int test_run(void) { return g_exit_after || g_shot_every || g_script_n; }
 
 static void parse_script(const char *s) {
     static const char *names[16] = { "select", "l3", "r3", "start", "up", "right", "down", "left",
@@ -596,7 +603,7 @@ void host_poll(PadState *p) {
             pressed |= 1u << g_script[i].button;
     /* --fast runs are tests: only the --input script presses buttons, never a real keyboard or pad on
      * the PC running them, so a run gives the same result on every machine and every time */
-    int real = !host_headless();
+    int real = !host_headless() && !test_run();
     int fg = real && GetForegroundWindow() == g_hwnd;
     if (fg) {
         struct { int vk, b; } km[] = {
@@ -707,9 +714,6 @@ static void audio_gen(int16_t *out, int frames) {   /* with g_acs held */
         out[0] = (int16_t)l; out[1] = (int16_t)r;
     }
 }
-
-/* a run started with --frames, --shot or --input is a test: it keeps the device and its timing but plays silence */
-static int test_run(void) { return g_exit_after || g_shot_every || g_script_n; }
 
 static DWORD WINAPI audio_main(LPVOID unused) {
     (void)unused;
