@@ -7,7 +7,8 @@
  * swizzled layout, through host transfers and local-to-local copies. The
  * scene drawn into local memory (flat, Gouraud, CLUT-textured and bilinear
  * sprites, alpha blending, depth test, 16-bit with dithering) is dumped via
- * gs_read_pixel for visual inspection. */
+ * gs_read_pixel for visual inspection. Random sprites are drawn with one thread
+ * and with the band threads, with and without AVX2: local memory must match. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -332,9 +333,77 @@ static void clut_tests(void) {
     clut_case(GS_PSMT4, GS_PSMCT16, 0, 15, "CLUT T4, CSA 15 of a loaded CT16 palette");
 }
 
+/* Random textured sprites with random settings (blend, alpha, destination alpha and depth tests, AFAIL, masks, FBA, PABE,
+ * COLCLAMP, SCANMSK, texture function, filter, wrap, formats), mostly magnified so that the band threads draw them with
+ * their row routines, at any start and width. Prints a checksum of local memory every 50 sprites. */
+static uint32_t pick(const uint32_t *v, int n) { return v[rnd() % (uint32_t)n]; }
+static int fuzz(void) {
+    static const uint32_t alphas[] = { 0, 0, 0, 1, 64, 127, 128, 129, 254, 255 }, zv[] = { 0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000u, 0xFFFFFFFFu };
+    static const uint32_t zpsm[] = { GS_PSMZ32, GS_PSMZ24, GS_PSMZ16, GS_PSMZ16S }, fpsm[] = { GS_PSMCT32, GS_PSMCT32, GS_PSMCT32, GS_PSMCT32, GS_PSMZ32, GS_PSMCT24, GS_PSMCT16, GS_PSMCT16S };
+    uint32_t px[64 * 64], clut[256], i, n;
+    gs_reset();
+    for (n = 0; n < 8000; n++) {
+        if (!(n % 400)) {                                /* fresh contents; depths and alphas from short lists, so that tests go both ways */
+            gs_sync();
+            for (i = 0; i < GS_MEM_SIZE / 4; i++) ((uint32_t *)g_gs_mem)[i] = (rnd() & 0xFFFFFF) | pick(alphas, 10) << 24;
+            for (i = 150 * 2048; i < 170 * 2048; i++) ((uint32_t *)g_gs_mem)[i] = pick(zv, 9) ^ (rnd() & 1 ? 0 : rnd() & 0x10001);
+            for (i = 0; i < 256; i++) clut[i] = (rnd() & 0xFFFFFF) | pick(alphas, 10) << 24;
+            for (i = 0; i < 64 * 64; i++) px[i] = rnd() & 255;
+            upload(GS_PSMCT32, 13000, 1, 0, 0, 16, 16, clut); upload(GS_PSMT8, 12000, 1, 0, 0, 64, 64, px);
+            for (i = 0; i < 64 * 64; i++) px[i] = clut[px[i]];
+            upload(GS_PSMCT32, 12200, 1, 0, 0, 64, 64, px);
+        }
+        if (!(rnd() & 1) || !(n % 400)) {
+            uint32_t fp = pick(fpsm, 8), zp = pick(zpsm, 4), t8 = rnd() & 1, same = fp == GS_PSMZ32 && zp == GS_PSMZ32 && (rnd() & 1);
+            uint64_t msk = rnd() & 1 ? 0 : (uint64_t)(rnd() & 1 ? 0xFF000000u : rnd() << 12 ^ rnd()) << 32;
+            R(0x4C, (5ull << 16) | (uint64_t)fp << 24 | msk);
+            R(0x4E, (same ? 0ull : 150ull) | (uint64_t)(zp & 15) << 24 | (uint64_t)(rnd() & 1) << 32);
+            R(0x47, (rnd() & 1) | (rnd() & 7) << 1 | pick(alphas, 10) << 4 | (rnd() & 3) << 12 | (uint32_t)!(rnd() & 3) << 14 | (rnd() & 1) << 15 | 1u << 16 | (rnd() & 7 ? 1 + rnd() % 3 : 0) << 17);
+            R(0x42, (rnd() & 1 ? 0x44 : rnd() & 255) | (uint64_t)(rnd() & 255) << 32);
+            R(0x49, !(rnd() & 3)); R(0x46, (rnd() & 3) != 0); R(0x4A, !(rnd() & 3)); R(0x22, rnd() % 12 == 0 ? 2 + (rnd() & 1) : 0);
+            R(0x06, (t8 ? 12000ull | (uint64_t)GS_PSMT8 << 20 : 12200ull) | (1ull << 14) | (6ull << 26) | (6ull << 30) | (uint64_t)(rnd() & 3 ? 1 : 0) << 34 |
+                    (uint64_t)(rnd() & 1 ? 0 : rnd() & 3) << 35 | (13000ull << 37) | (1ull << 61));
+            R(0x14, rnd() & 3 ? 0x60 : 0); R(0x08, rnd() & 1 ? 5 : 0);
+            R(0x18, 0); R(0x40, (uint64_t)(rnd() % 20) | (uint64_t)(300 + rnd() % 20) << 16 | (uint64_t)(rnd() % 8) << 32 | (uint64_t)(56 + rnd() % 8) << 48);
+            R(0x00, 6 | 16 | 256 | (rnd() & 7 ? 64 : 0));
+        }
+        {
+            double x = (rnd() % 5000) / 16.0, y = (rnd() % 900) / 16.0, w = (rnd() & 3 ? rnd() % 5000 : rnd() % 300) / 16.0, h = (rnd() % 1000) / 16.0;
+            double u = (rnd() % 1200) / 16.0, v = (rnd() % 1200) / 16.0, du = (rnd() % 640) / 16.0, dv = (rnd() % 200) / 16.0;
+            uint32_t z = pick(zv, 9);
+            rgba((int)(rnd() & 255), (int)(rnd() & 255), (int)(rnd() & 255), rnd() & 1 ? 128 : (int)(rnd() & 255));
+            uv(u, v); vtx(x, y, z); uv(u + du, v + dv); vtx(x + w, y + h, z);
+        }
+        if (n % 50 == 49) {
+            uint32_t c = 0;
+            gs_sync();
+            for (i = 0; i < GS_MEM_SIZE / 4; i++) c = _rotl(c, 5) * 0x9E3779B1u ^ ((uint32_t *)g_gs_mem)[i];
+            printf("%u:%08x\n", n, c);
+        }
+    }
+    return 0;
+}
+/* the same sprites in child processes: one thread (frag, a pixel at a time) against the band threads' row routines */
+static void fuzz_tests(const char *exe) {
+    static const char *const env[3][3] = { { "PCX_GS_THREADS=1", "PCX_GS_NOAVX=0", "one thread" }, { "PCX_GS_THREADS=3", "PCX_GS_NOAVX=0", "band threads" }, { "PCX_GS_THREADS=3", "PCX_GS_NOAVX=1", "band threads without AVX2" } };
+    static char out[3][8192];
+    char cmd[600], nm[100];
+    int i;
+    snprintf(cmd, sizeof cmd, "\"%s\" --fuzz", exe);
+    for (i = 0; i < 3; i++) {
+        FILE *f;
+        _putenv(env[i][0]); _putenv(env[i][1]);
+        if (!(f = _popen(cmd, "r"))) { check(0, "random sprites: cannot start"); return; }
+        fread(out[i], 1, sizeof out[i] - 1, f); _pclose(f);
+        if (i) { sprintf(nm, "random sprites: %s as one thread", env[i][2]); check(strstr(out[0], "7999:") && !strcmp(out[0], out[i]), nm); }
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--fuzz")) return fuzz();
     fmt_tests();
     clut_tests();
+    fuzz_tests(argv[0]);
     if (argc > 1) scene(argv[1]);
     printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail != 0;

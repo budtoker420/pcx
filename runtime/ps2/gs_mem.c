@@ -362,7 +362,7 @@ void gs_trx_reg(int reg, uint64_t v) {
 void gs_reset(void) {
     gs_sync();
     mem_init();
-    if (!g_gs_mem) g_gs_mem = calloc(1, GS_MEM_SIZE);
+    if (!g_gs_mem && (g_gs_mem = _aligned_malloc(GS_MEM_SIZE, 64)) != NULL) memset(g_gs_mem, 0, GS_MEM_SIZE);
     if (g_gs_mem) memset(g_gs_mem, 0, GS_MEM_SIZE);
     gs_trx_reset();
     gs_draw_reset();
@@ -372,7 +372,7 @@ void gs_reset(void) {
  * the layout tables are built from constants and not stored) */
 void gs_mem_state(StIO *s) {
     mem_init();
-    if (!g_gs_mem) g_gs_mem = calloc(1, GS_MEM_SIZE);
+    if (!g_gs_mem && (g_gs_mem = _aligned_malloc(GS_MEM_SIZE, 64)) != NULL) memset(g_gs_mem, 0, GS_MEM_SIZE);
     if (!g_gs_mem) { st_fail(s, "out of memory"); return; }
     st_io(s, g_gs_mem, GS_MEM_SIZE);
     ST(s, T);

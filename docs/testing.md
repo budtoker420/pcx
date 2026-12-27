@@ -82,6 +82,7 @@ This page is for people working on PCX; commands and paths are from the repo fol
   single GS thread as before). The picture is the same for every N.
   `PCX_GS_STATS=1` logs their busy time, waits and primitives drawn alone with
   each status line. `PCX_GS_THREAD=0` runs the GS on the main thread.
+  `PCX_GS_NOAVX=1` draws sprites without AVX2, as on an older processor.
 - Debug switches: `PSX_DUMP_RAM=frame`, `PSX_WATCH=addr[,frame]` (stores to a
   word), `PSX_TRACE_SPIKES=1`, `PSX_GTE_STATS=1`, `PSX_CDDA_TEST=track,frame,secs`
   with `PSX_CD_RAW=1`, `PSX_SPU_RAW=1` (writes the mixed audio output,

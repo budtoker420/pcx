@@ -923,6 +923,30 @@ states but for the CDVD clock bytes the PAL disc reads (they differ between two 
 whole row's frame and depth words in a first loop and blending and writing in a second (more reads in flight) was
 clearly slower (-16% more cycles) and is not in.
 
+Sprite rows eight pixels at a time (`spr_row_avx2`, on a processor with AVX2; `PCX_GS_NOAVX=1` keeps `spr_row_v`, the
+SSE2 row above). Where the band threads' cycles went in the heavy effect stage before it (rdtsc, 6 threads): the tests,
+blend and write pass 63%, the texture colour pass 16%, triangles 12%, sprites on the general path 7%, a sprite's column
+and row set-up 4.5%, waits for each other 2.5%, the texel rows' sums 2%, decoding the texel box 0.7%. The second pass
+took about 40 cycles a pixel: 72% of the pixels have an alpha of 0, and whether a pixel passes the alpha test is close
+to random for the branch predictor. So the row has no branch on a pixel. All exact:
+
+| Step | Why it gives the same result |
+| --- | --- |
+| The pixels x & ~7 .. x \| 7 of a row are read with two loads and written back with two stores | they are the 8-byte words 0, 2, 4, 6 (odd rows 1, 3, 5, 7) of one 64-byte column in CT32, Z32 and Z24, and the low (x & 8: high) halves of the same 32-bit words in Z16 and Z16S. The column's other pixels belong to the same strip, so to the same thread, and are written back as read; local memory now starts on a 64-byte boundary |
+| Depth, destination alpha and alpha tests give lane masks; AFAIL, FBMSK, ZMSK choose the bits a pixel writes, the rest keeps the old ones | the same decisions; each ATST comparison is a range of alphas or its complement; Z32 compares as unsigned (the greater of the two equals one of them) |
+| (A-B)*C >> 7 as the upper half of ((A-B) * 128) * (C * 4) | both factors fit in 16 signed bits, and (p * 512) >> 16 is p >> 7, floored |
+| Without filtering, the bilinear sum with the weights 16 and 0 | (t * 16 * 16) >> 8 = t |
+| Not for a depth buffer in the frame buffer's own layout | the two could be the same words |
+
+`tools/gs_selftest.c` draws 8000 random sprites (every blend, test, AFAIL, mask, texture function, filter and format, odd
+starts and widths) with one thread, with the band threads and with the band threads without AVX2, and compares local memory.
+Shots and end states of all three scenes byte-identical at 2 and 6 band threads, with and without AVX2.
+
+Pairs run at the same time from the heavy-stage save state (both start orders, other work running), old -> new:
+6 band threads 16.7 and 16.9 -> 27.5 and 27.5 VBlanks/s, GS thread busy 60 -> 37 ms per VBlank, band threads
+321-326 -> 188 ms; 2 band threads 9.1 -> 16.9 VBlanks/s, GS thread 111 -> 59 ms, band threads 213 -> 111 ms. NTSC
+gameplay and the PAL fight the same (they hardly use this row).
+
 Triangle texels (`tex_sample`): compiled per texture format (the page shape and access width as constants, the CLUT
 or TEXA expansion chosen once; gs_mem.c's pages are 64x32 for the 32-bit layouts, 64x64 for the 16-bit ones, 128x64
 for PSMT8, 128x128 for PSMT4), and a bilinear sample's two `ifloor`s and two weights converted together in SSE2

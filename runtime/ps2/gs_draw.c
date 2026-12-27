@@ -8,7 +8,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <emmintrin.h>
+#include <immintrin.h>
 #include "ps2_hw.h"
 #include "gs_draw.h"
 #include "ps2_state.h"
@@ -927,6 +927,163 @@ static __forceinline void spr_row_v(const Draw *d, SprTex *sp, int x0, int xa, i
     if (x == xb) frag(d, x, y, z, 0, 0, 0, a, f, 0.0, 0.0, 1.0, 0.0, 0.0, sp, SPM, x - x0, 1, ZK, 1);
 }
 
+/* spr_row_v with AVX2, eight pixels at a time: the pixels x & ~7 .. x | 7 of a row are one 64-byte column of the 32-bit
+ * layouts, the 8-byte words 0, 2, 4, 6 of it (1, 3, 5, 7 in the odd rows) holding two neighbouring pixels each, so two
+ * loads read them all; in the 16-bit depth layouts they are the low half of the same 32-bit words (the high half for
+ * x & 8). Unpacked, the pixels lie in the order 0 1 4 5 2 3 6 7, which is also the order the byte packs give two
+ * vectors of four in. The whole column is written back: its other row belongs to the same strip, so to this thread.
+ * The steps are spr_row_v's, with no branch on a pixel: the tests give a lane mask, the alpha test a second one
+ * (each comparison of ATST is a range of alphas or its complement), and what is not written keeps its old bits. The
+ * blend's product is (A - B) * 128 times C * 4 with the upper half kept: >> 7 of the product, floored as there.
+ * An unfiltered texel is bilinear with the weights 16 and 0: (t * 16 * 16) >> 8. FAST: modulate with TCC and the blend
+ * (Cs - Cd) * C + Cd with COLCLAMP (constant). Not for a depth buffer in the frame buffer's own layout (they could be
+ * the same words). */
+static int g_avx2;                  /* the processor and the system have AVX2 (bands_start; PCX_GS_NOAVX=1 turns it off) */
+static int avx2_there(void) {
+    const char *e = getenv("PCX_GS_NOAVX");
+    int r[4];
+    if (e && atoi(e)) return 0;
+    __cpuid(r, 0);
+    if (r[0] < 7) return 0;
+    __cpuid(r, 1);
+    if (!(r[2] >> 27 & 1) || !(r[2] >> 28 & 1) || (_xgetbv(0) & 6) != 6) return 0;   /* OSXSAVE, AVX, XMM and YMM state saved */
+    __cpuidex(r, 7, 0);
+    return r[1] >> 5 & 1;
+}
+static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, int y, uint32_t z, int a, int FAST, int Z) {
+    uint8_t *const mem = g_gs_mem;
+    const int kb = x1 - x0, odd = y & 1;
+    const uint16_t *h0, *h1;
+    if ((d->scanmsk == 2 && !odd) || (d->scanmsk == 3 && odd)) return;
+    if (d->zte && d->ztst == 0) return;     /* frag_tests drops every fragment */
+    h0 = (const uint16_t *)spr_hrow(sp, sp->v0, sp->v1, kb); h1 = (const uint16_t *)spr_hrow(sp, sp->v1, sp->v0, kb);
+    {
+        const uint32_t *const lf = sp->fl32, *const lz = sp->zl32;
+        const uint32_t fpg = sp->fpg, zpg = sp->zpg;
+        const int tfx = d->tx.tfx, tcc = d->tx.tcc, ac = d->ac, aa = d->aa, ab = d->ab, ad = d->ad, clamp = d->clamp, date = d->date;
+        const int abe = d->abe, z16 = d->zmask == 0xFFFFu, ztest = Z && d->zte && d->ztst != 1, zgt = d->ztst == 3;
+        const __m256i zr = _mm256_setzero_si256(), ones = _mm256_cmpeq_epi32(zr, zr), m255 = _mm256_srli_epi16(ones, 8);
+        const __m256i col = _mm256_setr_epi16(sp->col.m128i_i16[0], sp->col.m128i_i16[1], sp->col.m128i_i16[2], sp->col.m128i_i16[3],
+                                              sp->col.m128i_i16[0], sp->col.m128i_i16[1], sp->col.m128i_i16[2], sp->col.m128i_i16[3],
+                                              sp->col.m128i_i16[0], sp->col.m128i_i16[1], sp->col.m128i_i16[2], sp->col.m128i_i16[3],
+                                              sp->col.m128i_i16[0], sp->col.m128i_i16[1], sp->col.m128i_i16[2], sp->col.m128i_i16[3]);
+        const __m256i wv0 = _mm256_set1_epi16(sp->wv0.m128i_i16[0]), wv1 = _mm256_set1_epi16(sp->wv1.m128i_i16[0]);
+        const __m256i ca = _mm256_set1_epi16((short)a), cfix = _mm256_set1_epi16((short)d->afix);
+        const __m256i alane = _mm256_set1_epi64x((long long)0xFFFF000000000000ull);    /* the alpha of each 16-bit pixel */
+        const __m256i aspread = _mm256_setr_epi8(6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15, 6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15);
+        const __m256i order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
+        /* the alpha test passes for lo < alpha < hi, or (ainv) outside; the bits of the frame and depth word a pixel
+         * writes when it passes and when it fails (AFAIL: 0 none, 1 frame only, 2 depth only, 3 RGB only) */
+        const int at = d->ate ? d->atst : 1, ref = d->aref;
+        const __m256i alo = _mm256_set1_epi32(at == 4 || at == 5 || at == 7 ? ref - 1 : at == 6 ? ref : -1);
+        const __m256i ahi = _mm256_set1_epi32(at == 0 ? 0 : at == 2 ? ref : at == 3 || at == 4 || at == 7 ? ref + 1 : 256);
+        const __m256i ainv = at == 7 ? ones : zr;
+        const uint32_t zm = !Z || d->zmsk ? 0u : d->zmask;
+        const __m256i fpass = _mm256_set1_epi32((int)~d->fbmsk);
+        const __m256i ffail = _mm256_set1_epi32((int)(d->afail == 1 ? ~d->fbmsk : d->afail == 3 ? ~d->fbmsk & 0xFFFFFFu : 0u));
+        const __m256i zmk = _mm256_set1_epi32((int)d->zmask), zz = _mm256_set1_epi32((int)(z & d->zmask));
+        const __m256i rgb = _mm256_set1_epi32(0xFFFFFF), fba = _mm256_set1_epi32((int)((uint32_t)d->fbaor << 24)), pabe = d->pabe ? zr : ones;
+        const __m256i datm = d->datm ? zr : ones;
+        int gx;
+        for (gx = x0 & ~7; gx <= x1; gx += 8) {
+            const uint32_t g = (uint32_t)(gx >> 6) * 32, i = (uint32_t)gx & 63;
+            __m256i *const fp = (__m256i *)(mem + ((((fpg + g) << 8) + lf[i]) & 0x3FFFC0u)), *zp = NULL;
+            const __m256i f0 = _mm256_loadu_si256(fp), f1 = _mm256_loadu_si256(fp + 1);
+            const __m256i old = odd ? _mm256_unpackhi_epi64(f0, f1) : _mm256_unpacklo_epi64(f0, f1);
+            const int k = gx - x0, hi = z16 && (gx & 8);
+            __m256i t = ones, z0 = zr, z1 = zr, zo = zr, c0, c1, w, pass, wb, n;
+            if (gx < x0 || gx + 7 > x1)     /* the row's first and last pixels */
+                t = _mm256_andnot_si256(_mm256_cmpgt_epi32(_mm256_set1_epi32(x0 - gx), order), _mm256_cmpgt_epi32(_mm256_set1_epi32(x1 - gx + 1), order));
+            if (Z) {
+                zp = (__m256i *)(mem + ((((zpg + g) << 8) + lz[i]) & 0x3FFFC0u));
+                z0 = _mm256_loadu_si256(zp); z1 = _mm256_loadu_si256(zp + 1);
+                zo = odd ? _mm256_unpackhi_epi64(z0, z1) : _mm256_unpacklo_epi64(z0, z1);
+                if (ztest) {
+                    const __m256i q = _mm256_and_si256(hi ? _mm256_srli_epi32(zo, 16) : zo, zmk), mx = _mm256_max_epu32(q, zz);
+                    t = zgt ? _mm256_andnot_si256(_mm256_cmpeq_epi32(mx, q), t) : _mm256_and_si256(_mm256_cmpeq_epi32(mx, zz), t);
+                }
+            }
+            if (date) t = _mm256_and_si256(t, _mm256_xor_si256(_mm256_srai_epi32(old, 31), datm));
+            if (_mm256_testz_si256(t, t)) continue;
+            /* the texture colour and alpha: pixels 0-3 in c0, 4-7 in c1 */
+            c0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h0 + k * 4)), wv0), _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h1 + k * 4)), wv1)), 8);
+            c1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h0 + k * 4 + 16)), wv0), _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h1 + k * 4 + 16)), wv1)), 8);
+            if (FAST) {
+                c0 = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(c0, col), 7), m255);
+                c1 = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(c1, col), 7), m255);
+            } else {
+                const __m256i t0 = c0, t1 = c1;
+                __m256i a0, a1;
+                if (tfx != 1) {
+                    c0 = _mm256_srli_epi16(_mm256_mullo_epi16(t0, col), 7); c1 = _mm256_srli_epi16(_mm256_mullo_epi16(t1, col), 7);
+                    if (tfx) { c0 = _mm256_add_epi16(c0, ca); c1 = _mm256_add_epi16(c1, ca); }
+                    c0 = _mm256_min_epi16(c0, m255); c1 = _mm256_min_epi16(c1, m255);
+                }
+                if (!tcc) a0 = a1 = ca;
+                else if (tfx == 0) { a0 = c0; a1 = c1; }
+                else if (tfx == 2) { a0 = _mm256_min_epi16(_mm256_add_epi16(t0, ca), m255); a1 = _mm256_min_epi16(_mm256_add_epi16(t1, ca), m255); }
+                else { a0 = t0; a1 = t1; }
+                c0 = _mm256_blendv_epi8(c0, a0, alane); c1 = _mm256_blendv_epi8(c1, a1, alane);
+            }
+            w = _mm256_packus_epi16(c0, c1);
+            {
+                const __m256i av = _mm256_srli_epi32(w, 24);
+                pass = _mm256_xor_si256(_mm256_and_si256(_mm256_cmpgt_epi32(av, alo), _mm256_cmpgt_epi32(ahi, av)), ainv);
+            }
+            wb = _mm256_and_si256(t, _mm256_blendv_epi8(ffail, fpass, pass));
+            if (abe) {
+                const __m256i d0 = _mm256_unpacklo_epi8(old, zr), d1 = _mm256_unpackhi_epi8(old, zr);
+                const __m256i e0 = ac == 0 ? _mm256_shuffle_epi8(c0, aspread) : ac == 1 ? _mm256_shuffle_epi8(d0, aspread) : cfix;
+                const __m256i e1 = ac == 0 ? _mm256_shuffle_epi8(c1, aspread) : ac == 1 ? _mm256_shuffle_epi8(d1, aspread) : cfix;
+                __m256i r0, r1;
+                if (FAST) { r0 = _mm256_sub_epi16(c0, d0); r1 = _mm256_sub_epi16(c1, d1); }
+                else {
+                    r0 = _mm256_sub_epi16(aa == 0 ? c0 : aa == 1 ? d0 : zr, ab == 0 ? c0 : ab == 1 ? d0 : zr);
+                    r1 = _mm256_sub_epi16(aa == 0 ? c1 : aa == 1 ? d1 : zr, ab == 0 ? c1 : ab == 1 ? d1 : zr);
+                }
+                r0 = _mm256_mulhi_epi16(_mm256_slli_epi16(r0, 7), _mm256_slli_epi16(e0, 2));
+                r1 = _mm256_mulhi_epi16(_mm256_slli_epi16(r1, 7), _mm256_slli_epi16(e1, 2));
+                if (FAST) { r0 = _mm256_add_epi16(r0, d0); r1 = _mm256_add_epi16(r1, d1); }
+                else {
+                    r0 = _mm256_add_epi16(r0, ad == 0 ? c0 : ad == 1 ? d0 : zr); r1 = _mm256_add_epi16(r1, ad == 0 ? c1 : ad == 1 ? d1 : zr);
+                    if (!clamp) { r0 = _mm256_and_si256(r0, m255); r1 = _mm256_and_si256(r1, m255); }
+                }
+                /* R, G, B blended (with PABE only where the alpha's top bit is set) */
+                w = _mm256_blendv_epi8(w, _mm256_packus_epi16(r0, r1), _mm256_and_si256(rgb, _mm256_or_si256(pabe, _mm256_srai_epi32(w, 31))));
+            }
+            w = _mm256_or_si256(w, fba);
+            n = _mm256_xor_si256(old, _mm256_and_si256(_mm256_xor_si256(old, w), wb));
+            if (odd) {
+                _mm256_storeu_si256(fp, _mm256_blend_epi32(f0, _mm256_unpacklo_epi64(n, n), 0xCC));
+                _mm256_storeu_si256(fp + 1, _mm256_blend_epi32(f1, n, 0xCC));
+            } else {
+                _mm256_storeu_si256(fp, _mm256_blend_epi32(f0, n, 0x33));
+                _mm256_storeu_si256(fp + 1, _mm256_blend_epi32(f1, _mm256_unpackhi_epi64(n, n), 0x33));
+            }
+            if (zm) {
+                __m256i zw = _mm256_and_si256(t, zmk), zv = zz;
+                if (d->afail != 2) zw = _mm256_and_si256(zw, pass);
+                if (_mm256_testz_si256(zw, zw)) continue;
+                if (hi) { zw = _mm256_slli_epi32(zw, 16); zv = _mm256_slli_epi32(zz, 16); }
+                n = _mm256_blendv_epi8(zo, zv, zw);
+                if (odd) {
+                    _mm256_storeu_si256(zp, _mm256_blend_epi32(z0, _mm256_unpacklo_epi64(n, n), 0xCC));
+                    _mm256_storeu_si256(zp + 1, _mm256_blend_epi32(z1, n, 0xCC));
+                } else {
+                    _mm256_storeu_si256(zp, _mm256_blend_epi32(z0, n, 0x33));
+                    _mm256_storeu_si256(zp + 1, _mm256_blend_epi32(z1, _mm256_unpackhi_epi64(n, n), 0x33));
+                }
+            }
+        }
+        _mm256_zeroupper();
+    }
+}
+static __declspec(noinline) void spr_row_avx2(const Draw *d, SprTex *sp, int x0, int x1, int y, uint32_t z, int a) {
+    const int fast = d->tx.tfx == 0 && d->tx.tcc && d->abe && d->bsel == 0 * 9 + 1 * 3 + 1 && d->clamp;
+    if (d->zacc) { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 1); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 1); }
+    else { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 0); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 0); }
+}
+
 /* ---- primitives ---- */
 typedef struct { double r, g, b, a, f, z, s, t, q, u, v; } Attr;
 
@@ -944,7 +1101,7 @@ typedef struct {
     int su0[2048], su1[2048], swu[2048], rv0[2048], rv1[2048], rwv[2048];   /* draw_sprite's per-column and per-row lookups */
     __m128i swq[2048];
     uint32_t sww[2048 + 2];         /* spr_row_v's row of texture colours (a pair may run one past the last column) */
-    __m128i shb[2][1024];           /* spr_hrow's two texel rows */
+    __m128i shb[2][1024 + 8];       /* spr_hrow's two texel rows (spr_row_avx2 reads up to 7 columns before and after) */
     uint32_t *tc;                   /* its decoded box (TC_MAX texels, allocated when first needed) */
 } Band;
 static inline int band_row(const Band *bd, int y) { return bd->all || bd->own[y >> BAND_SH]; }   /* (y is 0-2047) */
@@ -1210,7 +1367,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                         mode = 2;
                     }
                 }
-                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0]; sp.hb[1] = bd->shb[1]; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
+                sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0] + 4; sp.hb[1] = bd->shb[1] + 4; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
                 sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
                 fk = fk_of(d->fpsm); zk = zk_of(d);
                 for (py = y0; py <= y1; py++) {
@@ -1236,6 +1393,7 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                                 const int pl = !d->date && !d->fbmsk && !d->fba;
                                 sp.fl32 = d->fl32 + (sp.fl - d->fs.loc);
                                 sp.zl32 = zk >= 2 ? d->zl32 + (sp.zl - d->zs.loc) : NULL;
+                                if (g_avx2 && !(zk >= 2 && d->zs.loc == d->fs.loc)) { spr_row_avx2(d, &sp, x0, x1, py, zi, b->a); break; }
 #define SPR_V2(SPM, ZK) if (pl) spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 1); else spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 0); break
 #define SPR_V(SPM) switch (zk) { case 1: SPR_V2(SPM, 1); case 2: SPR_V2(SPM, 2); case 3: SPR_V2(SPM, 3); default: SPR_V2(SPM, 4); } break
                                 if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_V(4); }
@@ -1639,6 +1797,7 @@ static void bands_start(void) {
     SYSTEM_INFO si;
     int n, w, y;
     g_bands_ready = 1;
+    g_avx2 = avx2_there();
     GetSystemInfo(&si);
     n = (int)si.dwNumberOfProcessors - 2;   /* leave the EE and the GS thread a core each */
     if (n > 6) n = 6;                       /* 6 and 8 measured the same; fewer hold up better on a busy machine */
