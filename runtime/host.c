@@ -435,6 +435,8 @@ void host_present(void) {
 static LARGE_INTEGER qpf, next_frame;
 
 static int g_audio_ok, g_audio_peak, g_audio_drops, g_audio_stretched;   /* stretched: audio repeated to cover a gap (below real speed); drops: skipped forward (ahead of real time) */
+static volatile LONG g_audio_under;   /* underruns: the device had played everything, or took 5% less than real time over a second */
+static int g_audio_lag;               /* frames between the newest pushed sample and the speaker (the device's own buffer not counted) */
 static int g_real_frames;
 static LARGE_INTEGER g_title_t;
 
@@ -461,7 +463,7 @@ void host_frame_pace(void) {
         if (g_core->stats) g_core->stats(ov, sizeof ov);
         press[0] = 0;
         if (g_press_n) snprintf(press, sizeof press, " | press to picture %.1f ms (%d)", g_press_sum * 1000.0 / g_press_n, g_press_n);
-        LOG("status: %s | %s%s", t, ov, press);
+        LOG("status: %s | %s%s | sound delay %d ms, underruns %ld", t, ov, press, g_audio_lag * 10 / 441, g_audio_under);
         g_press_sum = 0; g_press_n = 0;
         g_real_frames = 0; g_audio_peak = 0; g_audio_drops = 0; g_audio_stretched = 0;
         g_title_t = now;
@@ -659,7 +661,7 @@ void host_poll(PadState *p) {
  * ahead by more than AUD_MAXLAG frames, the player skips forward the same
  * way. After a second without new samples it fades out. */
 #define AUD_BLOCK 512         /* frames per device buffer */
-#define AUD_NBUF 6            /* device buffers kept queued */
+#define AUD_NBUF 6            /* device buffers, at most */
 #define AUD_TL 32768          /* timeline ring, frames (a power of two) */
 #define AUD_XFADE 256         /* crossfade length at a jump */
 #define AUD_LOOP 1536         /* how far a repeat jumps back */
@@ -668,6 +670,7 @@ void host_poll(PadState *p) {
 #define AUD_TARGET 2048       /* ... to this */
 #define AUD_DRY 44100         /* frames of repeating before fading out */
 static HWAVEOUT g_wo;
+static HANDLE g_aev;                        /* the device sets it when a buffer is done */
 static WAVEHDR g_hdr[AUD_NBUF];
 static int16_t g_abuf[AUD_NBUF][AUD_BLOCK * 2];
 static int16_t g_tl[AUD_TL * 2];
@@ -675,6 +678,8 @@ static int64_t g_wr, g_pos;                 /* frames written / played, absolute
 static int g_fade, g_fade_off, g_started, g_looping, g_gain;   /* g_gain: 0..AUD_XFADE, a fade-in after silence */
 static int64_t g_dry_wr, g_dry;
 static CRITICAL_SECTION g_acs;
+static volatile LONG g_aq = 4;              /* device buffers kept queued (4: 46 ms), one more after each underrun. With 3
+                                            * Windows took only 30500 frames a second and left gaps, with never all three done */
 
 static void audio_gen(int16_t *out, int frames) {   /* with g_acs held */
     for (int n = 0; n < frames; n++, out += 2) {
@@ -717,9 +722,17 @@ static void audio_gen(int16_t *out, int frames) {   /* with g_acs held */
 
 static DWORD WINAPI audio_main(LPVOID unused) {
     (void)unused;
-    for (;;) {
-        int fed = 0;
-        for (int i = 0; i < AUD_NBUF; i++) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    DWORD t0 = GetTickCount();
+    int64_t taken = 0;                      /* frames the device has taken since t0 */
+    for (int first = 1;; first = 0) {
+        int fed = 0, done = 0, under;
+        DWORD dt = GetTickCount() - t0;
+        for (int i = 0; i < g_aq; i++) done += (g_hdr[i].dwFlags & WHDR_DONE) != 0;
+        under = done == g_aq && !first;
+        if (dt >= 1000) { under |= taken * 1000 < (int64_t)dt * 44100 * 95 / 100; t0 += dt; taken = 0; }
+        if (under) { g_audio_under++; if (g_aq < AUD_NBUF) g_aq++; }
+        for (int i = 0; i < g_aq; i++) {
             WAVEHDR *h = &g_hdr[i];
             if (!(h->dwFlags & WHDR_DONE)) continue;
             EnterCriticalSection(&g_acs);
@@ -730,9 +743,9 @@ static DWORD WINAPI audio_main(LPVOID unused) {
             h->dwFlags = 0;
             waveOutPrepareHeader(g_wo, h, sizeof *h);
             waveOutWrite(g_wo, h, sizeof *h);
-            fed = 1;
+            fed = 1; taken += AUD_BLOCK;
         }
-        if (!fed) Sleep(2);
+        if (!fed) WaitForSingleObject(g_aev, 20);
     }
     return 0;
 }
@@ -746,7 +759,8 @@ static void audio_init(void) {
     wf.wBitsPerSample = 16;
     wf.nBlockAlign = 4;
     wf.nAvgBytesPerSec = 44100 * 4;
-    MMRESULT mr = waveOutOpen(&g_wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
+    g_aev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    MMRESULT mr = waveOutOpen(&g_wo, WAVE_MAPPER, &wf, (DWORD_PTR)g_aev, 0, CALLBACK_EVENT);
     if (mr != MMSYSERR_NOERROR) { LOG("audio: waveOutOpen failed (%u)", mr); g_wo = 0; return; }
     g_audio_ok = 1;
     LOG("audio: device opened (44100 Hz stereo)%s", test_run() ? ", silent: test run" : "");
@@ -768,6 +782,7 @@ void host_audio_push(const int16_t *s, int frames) {
         g_tl[(g_wr & (AUD_TL - 1)) * 2] = s[i * 2];
         g_tl[(g_wr & (AUD_TL - 1)) * 2 + 1] = s[i * 2 + 1];
     }
+    g_audio_lag = (int)(g_wr - g_pos) + g_aq * AUD_BLOCK;
     LeaveCriticalSection(&g_acs);
 }
 
@@ -999,6 +1014,7 @@ int main(int argc, char **argv) {
         else LOG("state: --save-state needs --save-at or --frames: nothing will be saved");
     }
     if (g_state_save_path && g_state_save_at >= 0 && g_state_save_at <= g_frame_no) LOG("state: --save-at %d is not after the start frame %d: nothing will be saved", g_state_save_at, g_frame_no);
+    if (!g_turbo) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   /* paced play: background work does not hold it up */
     g_core->run();
     if (g_core->shutdown) g_core->shutdown();
     return 0;
