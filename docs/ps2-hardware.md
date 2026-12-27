@@ -952,7 +952,7 @@ each a wait between the band threads, and was slower.
 ## Save states (`runtime/ps2/ps2_state.c`)
 
 Not hardware: a snapshot of the whole emulated machine at a frame boundary (the end of `host_present`), so a test can
-start where it needs to instead of replaying the boot. Switches and hotkeys: README, "Testing and debugging".
+start where it needs to instead of replaying the boot. Switches: [testing.md](testing.md); hotkeys: README, "Play".
 
 **File.** A 64-byte header (magic `PCXSTATE`, format version, the PCX version that wrote it, the game's serial, the
 frame), then one section per module, each an 8-byte tag, a byte count and the bytes, in this order: `CORE` (the host's
