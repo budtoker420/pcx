@@ -959,6 +959,10 @@ All of it against main before it, 6 band threads, a loaded machine: heavy stage 
 16.9 and 18.0 VBlanks/s; NTSC gameplay 57-58 -> 45-47 ms and the PAL fight 114 -> 87-89 ms, the VBlanks/s the same (headless
 the EE is the limit there).
 
+In a window on a quiet 8-core machine, 6 band threads, two runs: the heavy stage holds 50.0 and 49.7 VBlanks/s, real speed
+(28.1 in the one run before these rows). Old and new side by side, headless with 2 band threads, eight pairs, median time
+of the new build: heavy stage 0.41 of the old one's, PAL fight 0.85, NTSC gameplay 1.00.
+
 What is left in the heavy stage (rdtsc, 6 threads): triangles 51%, almost all at about 250 cycles a pixel through `frag`
 (Gouraud, bilinear T4 and T8, blended, Z16); sprites 47% (the row 34%, columns and rows 6%, texel box 3%, texel row sums
 3%); read-out 1%, waits for each other 1%. The big sprites cost 5.3 cycles a pixel, set-up included. In the PAL fight

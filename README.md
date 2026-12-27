@@ -50,14 +50,14 @@ Two discs show how far it has come:
 
 - **Speed.** Real speed is 60 screen updates a second, or 50 for European
   discs. Played in a window on an 8-core PC doing nothing else, the first test
-  disc reaches about 56 of 60 in gameplay, and a normal fight on the European
-  disc about 49 of 50. These are screen updates, not new pictures: a game may
-  show the same picture more than once. Drawing with the graphics card is still
-  to come.
-- **Heavy effects.** Some stages of the fighting game layer hundreds of large
-  see-through images on every picture. They run far too slowly, at about 28 of
-  50 screen updates a second on the same PC. Drawing the picture is what holds
-  them back.
+  disc reaches about 50 to 58 of 60 in gameplay, and a normal fight on the
+  European disc 46 to 50 of 50. The fighting game's heaviest stage we have
+  measured, with hundreds of large see-through images on every picture, now
+  holds 50 on a processor with AVX2; it ran at about 28 before.
+- **Fewer new pictures than the console.** In gameplay the first test disc
+  shows a new picture only every second screen update, because one of the 3D
+  processors runs at half its real speed. A fix exists, but it makes
+  gameplay too slow for now: about 36 of 60 on the same PC.
 - **Picture not fully checked.** The picture has not been compared with a real
   console yet. There are also open reports of dark dots on distant scenery and
   black streaks when the camera moves fast. We have not been able to reproduce
