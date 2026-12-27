@@ -334,8 +334,8 @@ static void clut_tests(void) {
 }
 
 /* Random textured sprites with random settings (blend, alpha, destination alpha and depth tests, AFAIL, masks, FBA, PABE,
- * COLCLAMP, SCANMSK, texture function, filter, wrap, formats), mostly magnified so that the band threads draw them with
- * their row routines, at any start and width. Prints a checksum of local memory every 50 sprites. */
+ * COLCLAMP, SCANMSK, dither, texture function, filter, wrap, formats), magnified or one to one so that the band threads draw
+ * them with their row routines, some without a texture, at any start and width. Prints a checksum of local memory every 50 sprites. */
 static uint32_t pick(const uint32_t *v, int n) { return v[rnd() % (uint32_t)n]; }
 static int fuzz(void) {
     static const uint32_t alphas[] = { 0, 0, 0, 1, 64, 127, 128, 129, 254, 255 }, zv[] = { 0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000u, 0xFFFFFFFFu };
@@ -365,12 +365,14 @@ static int fuzz(void) {
                     (uint64_t)(rnd() & 1 ? 0 : rnd() & 3) << 35 | (13000ull << 37) | (1ull << 61));
             R(0x14, rnd() & 3 ? 0x60 : 0); R(0x08, rnd() & 1 ? 5 : 0);
             R(0x18, 0); R(0x40, (uint64_t)(rnd() % 20) | (uint64_t)(300 + rnd() % 20) << 16 | (uint64_t)(rnd() % 8) << 32 | (uint64_t)(56 + rnd() % 8) << 48);
-            R(0x00, 6 | 16 | 256 | (rnd() & 7 ? 64 : 0));
+            R(0x45, rnd() & 1); R(0x44, (uint64_t)rnd() << 40 ^ (uint64_t)rnd() << 20 ^ rnd());
+            R(0x00, 6 | (rnd() & 7 ? 16 : 0) | 256 | (rnd() & 7 ? 64 : 0));
         }
         {
             double x = (rnd() % 5000) / 16.0, y = (rnd() % 900) / 16.0, w = (rnd() & 3 ? rnd() % 5000 : rnd() % 300) / 16.0, h = (rnd() % 1000) / 16.0;
             double u = (rnd() % 1200) / 16.0, v = (rnd() % 1200) / 16.0, du = (rnd() % 640) / 16.0, dv = (rnd() % 200) / 16.0;
-            uint32_t z = pick(zv, 9);
+            uint32_t z = pick(zv, 9), m = rnd() & 3;
+            if (!m) { du = w; dv = h; } else if (m == 1) { du = -du; dv = -dv; }     /* one to one; turned round */
             rgba((int)(rnd() & 255), (int)(rnd() & 255), (int)(rnd() & 255), rnd() & 1 ? 128 : (int)(rnd() & 255));
             uv(u, v); vtx(x, y, z); uv(u + du, v + dv); vtx(x + w, y + h, z);
         }

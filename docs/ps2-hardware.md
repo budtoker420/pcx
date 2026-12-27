@@ -937,6 +937,9 @@ to random for the branch predictor. So the row has no branch on a pixel. All exa
 | (A-B)*C >> 7 as the upper half of ((A-B) * 128) * (C * 4) | both factors fit in 16 signed bits, and (p * 512) >> 16 is p >> 7, floored |
 | Without filtering, the bilinear sum with the weights 16 and 0 | (t * 16 * 16) >> 8 = t |
 | Not for a depth buffer in the frame buffer's own layout | the two could be the same words |
+| Also for CT16 and CT16S frames | they lie like the 16-bit depth formats; a pixel is spread to RGBA (fb_decode), handled as a CT32 one and packed again (fb_encode), which gives an unwritten pixel its own bits back; the dither is a saturating byte sum with the row's four DIMX entries |
+| Also for sprites without a texture (clears, fades) | the colour is the sprite's in every pixel |
+| Also for sprites drawn one to one (screen copies): the decoded box holds only the texel rows the thread's own rows read, and may be up to twice the texels read | a texel row left out is not read; full-screen copies took 180 cycles a pixel through `frag` |
 
 `tools/gs_selftest.c` draws 8000 random sprites (every blend, test, AFAIL, mask, texture function, filter and format, odd
 starts and widths) with one thread, with the band threads and with the band threads without AVX2, and compares local memory.
@@ -945,7 +948,8 @@ Shots and end states of all three scenes byte-identical at 2 and 6 band threads,
 Pairs run at the same time from the heavy-stage save state (both start orders, other work running), old -> new:
 6 band threads 16.7 and 16.9 -> 27.5 and 27.5 VBlanks/s, GS thread busy 60 -> 37 ms per VBlank, band threads
 321-326 -> 188 ms; 2 band threads 9.1 -> 16.9 VBlanks/s, GS thread 111 -> 59 ms, band threads 213 -> 111 ms. NTSC
-gameplay and the PAL fight the same (they hardly use this row).
+gameplay and the PAL fight the same (they hardly use this row). With the last three rows of the table, against that build:
+band threads 90 -> 58 and 79 -> 66 ms per VBlank in NTSC gameplay, 143 -> 124 and 170 -> 141 in the PAL fight.
 
 Triangle texels (`tex_sample`): compiled per texture format (the page shape and access width as constants, the CLUT
 or TEXA expansion chosen once; gs_mem.c's pages are 64x32 for the 32-bit layouts, 64x64 for the 16-bit ones, 128x64

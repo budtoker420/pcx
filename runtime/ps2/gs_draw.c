@@ -410,7 +410,7 @@ typedef struct {
     int bsel;                       /* the blend's A, B and D selections as A * 9 + B * 3 + D (3, "0", counted as 2) */
     int vec, fbaor;                 /* frag's colour steps can run in vector lanes (spm 3 and 4); 0x80 with FBA */
     uint8_t acode[256];             /* with vec: what a fragment of each alpha writes (AC_ bits, acode_build) */
-    const uint32_t *fl32, *zl32;    /* with vec: the frame and depth layout tables as 32-bit entries (loc32), or NULL */
+    const uint32_t *fl32, *zl32;    /* the frame and depth layout tables as 32-bit entries (loc32), or NULL */
     int dm[16];
     Surf fs, zs;                    /* the frame buffer and the depth buffer */
     Tex tx;
@@ -459,7 +459,8 @@ static void draw_setup(Draw *d) {
     if (d->tme) tex_setup(&d->tx, c);
     d->fbaor = d->fba ? 0x80 : 0;
     d->vec = d->tme && !d->fge && (d->fpsm == GS_PSMCT32 || d->fpsm == GS_PSMZ32);
-    if (d->vec) { acode_build(d); d->fl32 = loc32(&d->fs); d->zl32 = loc32(&d->zs); }
+    if (d->vec) acode_build(d);
+    d->fl32 = loc32(&d->fs); d->zl32 = loc32(&d->zs);
 }
 
 /* ---- the pixel pipeline ---- */
@@ -936,8 +937,10 @@ static __forceinline void spr_row_v(const Draw *d, SprTex *sp, int x0, int xa, i
  * (each comparison of ATST is a range of alphas or its complement), and what is not written keeps its old bits. The
  * blend's product is (A - B) * 128 times C * 4 with the upper half kept: >> 7 of the product, floored as there.
  * An unfiltered texel is bilinear with the weights 16 and 0: (t * 16 * 16) >> 8. FAST: modulate with TCC and the blend
- * (Cs - Cd) * C + Cd with COLCLAMP (constant). Not for a depth buffer in the frame buffer's own layout (they could be
- * the same words). */
+ * (Cs - Cd) * C + Cd with COLCLAMP, CT32 (constant).
+ * A 16-bit frame buffer lies like a 16-bit depth buffer; its pixels are spread to RGBA as fb_decode gives them and
+ * packed again as fb_encode does, which gives an unwritten pixel its own bits back. Dither adds the row's four DIMX
+ * entries with a saturating byte sum, clamp255's. Without a texture the colour is the sprite's in every pixel. */
 static int g_avx2;                  /* the processor and the system have AVX2 (bands_start; PCX_GS_NOAVX=1 turns it off) */
 static int avx2_there(void) {
     const char *e = getenv("PCX_GS_NOAVX");
@@ -956,11 +959,12 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
     const uint16_t *h0, *h1;
     if ((d->scanmsk == 2 && !odd) || (d->scanmsk == 3 && odd)) return;
     if (d->zte && d->ztst == 0) return;     /* frag_tests drops every fragment */
-    h0 = (const uint16_t *)spr_hrow(sp, sp->v0, sp->v1, kb); h1 = (const uint16_t *)spr_hrow(sp, sp->v1, sp->v0, kb);
+    h0 = h1 = NULL;
+    if (d->tme) { h0 = (const uint16_t *)spr_hrow(sp, sp->v0, sp->v1, kb); h1 = (const uint16_t *)spr_hrow(sp, sp->v1, sp->v0, kb); }
     {
         const uint32_t *const lf = sp->fl32, *const lz = sp->zl32;
         const uint32_t fpg = sp->fpg, zpg = sp->zpg;
-        const int tfx = d->tx.tfx, tcc = d->tx.tcc, ac = d->ac, aa = d->aa, ab = d->ab, ad = d->ad, clamp = d->clamp, date = d->date;
+        const int tfx = d->tx.tfx, tcc = d->tx.tcc, tme = d->tme, f16 = !FAST && fk_of(d->fpsm) == 3, dthe = f16 && d->dthe, ac = d->ac, aa = d->aa, ab = d->ab, ad = d->ad, clamp = d->clamp, date = d->date;
         const int abe = d->abe, z16 = d->zmask == 0xFFFFu, ztest = Z && d->zte && d->ztst != 1, zgt = d->ztst == 3;
         const __m256i zr = _mm256_setzero_si256(), ones = _mm256_cmpeq_epi32(zr, zr), m255 = _mm256_srli_epi16(ones, 8);
         const __m256i col = _mm256_setr_epi16(sp->col.m128i_i16[0], sp->col.m128i_i16[1], sp->col.m128i_i16[2], sp->col.m128i_i16[3],
@@ -984,13 +988,21 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
         const __m256i zmk = _mm256_set1_epi32((int)d->zmask), zz = _mm256_set1_epi32((int)(z & d->zmask));
         const __m256i rgb = _mm256_set1_epi32(0xFFFFFF), fba = _mm256_set1_epi32((int)((uint32_t)d->fbaor << 24)), pabe = d->pabe ? zr : ones;
         const __m256i datm = d->datm ? zr : ones;
+        const __m256i c5 = _mm256_set1_epi32(0x1F), c10 = _mm256_set1_epi32(0x3E0), c15 = _mm256_set1_epi32(0x7C00), c16 = _mm256_set1_epi32(0x8000);
+        __m256i dp = zr, dn = zr;       /* the dither's positive and negative parts for x & 3 = 0 1 0 1 | 2 3 2 3 */
         int gx;
+        if (dthe) {
+            const int *const m = d->dm + (y & 3) * 4;
+            const __m256i v = _mm256_setr_epi32(m[0], m[1], m[0], m[1], m[2], m[3], m[2], m[3]), b3 = _mm256_set1_epi32(0x010101);
+            dp = _mm256_mullo_epi32(_mm256_max_epi32(v, zr), b3); dn = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(zr, v), zr), b3);
+        }
         for (gx = x0 & ~7; gx <= x1; gx += 8) {
             const uint32_t g = (uint32_t)(gx >> 6) * 32, i = (uint32_t)gx & 63;
             __m256i *const fp = (__m256i *)(mem + ((((fpg + g) << 8) + lf[i]) & 0x3FFFC0u)), *zp = NULL;
             const __m256i f0 = _mm256_loadu_si256(fp), f1 = _mm256_loadu_si256(fp + 1);
-            const __m256i old = odd ? _mm256_unpackhi_epi64(f0, f1) : _mm256_unpacklo_epi64(f0, f1);
+            const __m256i raw = odd ? _mm256_unpackhi_epi64(f0, f1) : _mm256_unpacklo_epi64(f0, f1);
             const int k = gx - x0, hi = z16 && (gx & 8);
+            __m256i old = raw;
             __m256i t = ones, z0 = zr, z1 = zr, zo = zr, c0, c1, w, pass, wb, n;
             if (gx < x0 || gx + 7 > x1)     /* the row's first and last pixels */
                 t = _mm256_andnot_si256(_mm256_cmpgt_epi32(_mm256_set1_epi32(x0 - gx), order), _mm256_cmpgt_epi32(_mm256_set1_epi32(x1 - gx + 1), order));
@@ -1003,15 +1015,22 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
                     t = zgt ? _mm256_andnot_si256(_mm256_cmpeq_epi32(mx, q), t) : _mm256_and_si256(_mm256_cmpeq_epi32(mx, zz), t);
                 }
             }
+            if (f16) {
+                const __m256i v = gx & 8 ? _mm256_srli_epi32(raw, 16) : raw;
+                old = _mm256_or_si256(_mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(v, c5), 3), _mm256_slli_epi32(_mm256_and_si256(v, c10), 6)),
+                                      _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(v, c15), 9), _mm256_slli_epi32(_mm256_and_si256(v, c16), 16)));
+            }
             if (date) t = _mm256_and_si256(t, _mm256_xor_si256(_mm256_srai_epi32(old, 31), datm));
             if (_mm256_testz_si256(t, t)) continue;
-            /* the texture colour and alpha: pixels 0-3 in c0, 4-7 in c1 */
-            c0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h0 + k * 4)), wv0), _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h1 + k * 4)), wv1)), 8);
-            c1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h0 + k * 4 + 16)), wv0), _mm256_mullo_epi16(_mm256_loadu_si256((const __m256i *)(h1 + k * 4 + 16)), wv1)), 8);
+            if (tme) {                      /* the texture colour: pixels 0-3 in c0, 4-7 in c1 */
+                const __m256i *const p0 = (const __m256i *)(h0 + k * 4), *const p1 = (const __m256i *)(h1 + k * 4);
+                c0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256(p0), wv0), _mm256_mullo_epi16(_mm256_loadu_si256(p1), wv1)), 8);
+                c1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(_mm256_loadu_si256(p0 + 1), wv0), _mm256_mullo_epi16(_mm256_loadu_si256(p1 + 1), wv1)), 8);
+            } else c0 = c1 = col;
             if (FAST) {
                 c0 = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(c0, col), 7), m255);
                 c1 = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(c1, col), 7), m255);
-            } else {
+            } else if (tme) {               /* the texture function, the fragment's alpha into the alpha lanes */
                 const __m256i t0 = c0, t1 = c1;
                 __m256i a0, a1;
                 if (tfx != 1) {
@@ -1051,8 +1070,14 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
                 /* R, G, B blended (with PABE only where the alpha's top bit is set) */
                 w = _mm256_blendv_epi8(w, _mm256_packus_epi16(r0, r1), _mm256_and_si256(rgb, _mm256_or_si256(pabe, _mm256_srai_epi32(w, 31))));
             }
+            if (dthe) w = _mm256_subs_epu8(_mm256_adds_epu8(w, dp), dn);
             w = _mm256_or_si256(w, fba);
             n = _mm256_xor_si256(old, _mm256_and_si256(_mm256_xor_si256(old, w), wb));
+            if (f16) {
+                n = _mm256_or_si256(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(n, 3), c5), _mm256_and_si256(_mm256_srli_epi32(n, 6), c10)),
+                                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(n, 9), c15), _mm256_and_si256(_mm256_srli_epi32(n, 16), c16)));
+                n = gx & 8 ? _mm256_blend_epi16(raw, _mm256_slli_epi32(n, 16), 0xAA) : _mm256_blend_epi16(raw, n, 0x55);
+            }
             if (odd) {
                 _mm256_storeu_si256(fp, _mm256_blend_epi32(f0, _mm256_unpacklo_epi64(n, n), 0xCC));
                 _mm256_storeu_si256(fp + 1, _mm256_blend_epi32(f1, n, 0xCC));
@@ -1078,8 +1103,16 @@ static __forceinline void spr_row_y(const Draw *d, SprTex *sp, int x0, int x1, i
         _mm256_zeroupper();
     }
 }
+/* the drawing can take that path: CT32 or CT16 frame, a depth format or no depth, no fog, not both in one layout (the
+ * depth and the frame word of a pixel could be the same) */
+static int spr_avx2_ok(const Draw *d) {
+    const int fk = fk_of(d->fpsm);
+    return g_avx2 && (fk == 1 || fk == 3) && !d->fge && d->fl32 && (!d->zacc || (zk_of(d) && d->zl32 && d->zs.loc != d->fs.loc));
+}
 static __declspec(noinline) void spr_row_avx2(const Draw *d, SprTex *sp, int x0, int x1, int y, uint32_t z, int a) {
-    const int fast = d->tx.tfx == 0 && d->tx.tcc && d->abe && d->bsel == 0 * 9 + 1 * 3 + 1 && d->clamp;
+    const int fast = d->tme && d->tx.tfx == 0 && d->tx.tcc && d->abe && d->bsel == 0 * 9 + 1 * 3 + 1 && d->clamp && fk_of(d->fpsm) == 1;
+    row_base(&d->fs, y, &sp->fl, &sp->fpg); sp->fl32 = d->fl32 + (sp->fl - d->fs.loc);
+    if (d->zacc) { row_base(&d->zs, y, &sp->zl, &sp->zpg); sp->zl32 = d->zl32 + (sp->zl - d->zs.loc); }
     if (d->zacc) { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 1); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 1); }
     else { if (fast) spr_row_y(d, sp, x0, x1, y, z, a, 1, 0); else spr_row_y(d, sp, x0, x1, y, z, a, 0, 0); }
 }
@@ -1284,10 +1317,14 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
         double z = b->z;
         uint32_t zi = z <= 0.0 ? 0 : (z >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t)z);
         int f = clamp255((int)(double)b->f);
+        const int v8 = !bd->all && spr_avx2_ok(d);
+        SprTex sp;
         if (x1 - x0 >= 2048) return;    /* cannot happen: the scissor is 11 bits wide */
+        sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
         if (!d->tme) {   /* the texture coordinates are not used */
             for (py = y0; py <= y1; py++) {
                 if (!band_row(bd, py)) continue;
+                if (v8) { if (x0 <= x1) spr_row_avx2(d, &sp, x0, x1, py, zi, b->a); continue; }
                 for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, NULL, 0, 0, 0, 0, 0);
             }
             return;
@@ -1302,7 +1339,6 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
             double tq = d->fst ? 1.0 : ((double)b->q != 0.0 ? (double)b->q : 1.0);
             int lvl, bil, fr = 0;
             if (tex_pick(t, tq, &lvl, &bil, &fr) == 1) {
-                SprTex sp;
                 int fk, zk, n = x1 - x0 + 1, k, rows = 0, umin = INT_MAX, umax = INT_MIN, vmin = INT_MAX, vmax = INT_MIN, mode = 1;
                 int W = t->w[lvl], H = t->h[lvl];
                 for (k = 0; k < n; k++) {   /* frag's U, then sample_level's */
@@ -1350,31 +1386,41 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                 }
                 if (k < n) goto general;
                 for (py = y0; py <= y1; py++) if (band_row(bd, py) && (unsigned)bd->rwv[py - y0] > 15u) goto general;
-                /* A band thread drawing its rows of a command drawn by every thread decodes the box of texels they read
-                 * once, when that is fewer texels than it would read: nothing writes those texels while the command runs
-                 * (a command waits for the writes to its texture pages, a later write waits for it, and a primitive that
-                 * writes its own texture is drawn alone or from a copy), so each read gives what texel_at gives. */
-                if (!bd->all) {
-                    int64_t box = (int64_t)(umax - umin + 1) * (vmax - vmin + 1), reads = (int64_t)n * rows * (bil ? 4 : 1);
-                    if (box <= TC_MAX && box * 2 <= reads && (bd->tc || (bd->tc = (uint32_t *)malloc(TC_MAX * sizeof(uint32_t))) != NULL)) {
-                        int bw = umax - umin + 1, u, v;
-                        uint32_t *o = bd->tc;
-                        for (v = vmin; v <= vmax; v++)
+                /* A band thread drawing its rows of a command drawn by every thread first decodes the texels they read, the
+                 * columns umin..umax of each texel row they need, when that is fewer texels than it would read (for the
+                 * rows eight pixels at a time: not more than twice as many): nothing writes those texels while the
+                 * command runs (a command waits for the writes to its texture pages, a later write waits for it, and a
+                 * primitive that writes its own texture is drawn alone or from a copy), so each read gives what texel_at
+                 * gives. */
+                if (!bd->all && vmax - vmin < 1024) {
+                    int slot[1024], bw = umax - umin + 1, nv = 0, u, v;
+                    int64_t box, reads = (int64_t)n * rows * (bil ? 4 : 1);
+                    memset(slot, 0xFF, sizeof slot[0] * (size_t)(vmax - vmin + 1));
+                    for (py = y0; py <= y1; py++) if (band_row(bd, py)) {
+                        int *const s0 = &slot[bd->rv0[py - y0] - vmin], *const s1 = &slot[bd->rv1[py - y0] - vmin];
+                        if (*s0 < 0) *s0 = nv++;
+                        if (*s1 < 0) *s1 = nv++;
+                    }
+                    box = (int64_t)bw * nv;
+                    if (box <= TC_MAX && (v8 ? box <= reads * 2 : box * 2 <= reads) && (bd->tc || (bd->tc = (uint32_t *)malloc(TC_MAX * sizeof(uint32_t))) != NULL)) {
+                        for (v = vmin; v <= vmax; v++) if (slot[v - vmin] >= 0) {
+                            uint32_t *o = bd->tc + slot[v - vmin] * bw;
                             for (u = umin; u <= umax; u++) *o++ = texel_at(t, lvl, u, v);
+                        }
                         for (k = 0; k < n; k++) { bd->su0[k] -= umin; bd->su1[k] -= umin; }
                         for (py = y0; py <= y1; py++)
-                            if (band_row(bd, py)) { bd->rv0[py - y0] = (bd->rv0[py - y0] - vmin) * bw; bd->rv1[py - y0] = (bd->rv1[py - y0] - vmin) * bw; }
+                            if (band_row(bd, py)) { bd->rv0[py - y0] = slot[bd->rv0[py - y0] - vmin] * bw; bd->rv1[py - y0] = slot[bd->rv1[py - y0] - vmin] * bw; }
                         mode = 2;
                     }
                 }
                 sp.u0 = bd->su0; sp.u1 = bd->su1; sp.wq = bd->swq; sp.wb = bd->sww; sp.hb[0] = bd->shb[0] + 4; sp.hb[1] = bd->shb[1] + 4; sp.hk[0] = sp.hk[1] = -1; sp.lvl = lvl; sp.bil = bil; sp.tc = bd->tc;
-                sp.col = _mm_setr_epi16((short)b->r, (short)b->g, (short)b->b, (short)b->a, 0, 0, 0, 0);
                 fk = fk_of(d->fpsm); zk = zk_of(d);
                 for (py = y0; py <= y1; py++) {
                     int j = py - y0;
                     if (!band_row(bd, py)) continue;
                     sp.v0 = bd->rv0[j]; sp.v1 = bd->rv1[j];
                     sp.wv0 = _mm_set1_epi16((short)(16 - bd->rwv[j])); sp.wv1 = _mm_set1_epi16((short)bd->rwv[j]);
+                    if (v8 && mode == 2) { spr_row_avx2(d, &sp, x0, x1, py, zi, b->a); continue; }
                     if (mode == 1) {
                         for (px = x0; px <= x1; px++) frag(d, px, py, zi, b->r, b->g, b->b, b->a, f, 0.0, 0.0, 1.0, 0.0, 0.0, &sp, 1, px - x0, 0, 0, 1);
                         continue;
@@ -1393,7 +1439,6 @@ static void draw_sprite(Band *bd, const Draw *d, const Vtx *a, const Vtx *b) {
                                 const int pl = !d->date && !d->fbmsk && !d->fba;
                                 sp.fl32 = d->fl32 + (sp.fl - d->fs.loc);
                                 sp.zl32 = zk >= 2 ? d->zl32 + (sp.zl - d->zs.loc) : NULL;
-                                if (g_avx2 && !(zk >= 2 && d->zs.loc == d->fs.loc)) { spr_row_avx2(d, &sp, x0, x1, py, zi, b->a); break; }
 #define SPR_V2(SPM, ZK) if (pl) spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 1); else spr_row_v(d, &sp, x0, x0, x1, py, zi, b->a, f, SPM, ZK, 0); break
 #define SPR_V(SPM) switch (zk) { case 1: SPR_V2(SPM, 1); case 2: SPR_V2(SPM, 2); case 3: SPR_V2(SPM, 3); default: SPR_V2(SPM, 4); } break
                                 if (d->bsel == 0 * 9 + 1 * 3 + 1) { SPR_V(4); }
