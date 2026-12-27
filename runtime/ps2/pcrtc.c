@@ -9,8 +9,8 @@
  * Cout = (Cs - Cd) * A / 128 + Cd, with Cs the circuit 1 colour and Cd the
  * circuit 2 colour (SLBG = 0) or BGCOLOR (SLBG = 1). See docs/SOURCES.md.
  *
- * The picture has the size of the source pixels, without any analogue scaling: the rectangle around both circuits, with
- * BGCOLOR where neither is. Field-read interlace (FFMD = 0) shows the whole frame buffer at
+ * The picture has the size of the source pixels, without any analogue scaling: the part of the signal a television
+ * shows (k_area), with BGCOLOR where no circuit is. Field-read interlace (FFMD = 0) shows the whole frame buffer at
  * once; frame-read interlace puts the fields together in gs_present_finish. The output alpha (AMOD) and the EXT inputs
  * are not modelled.
  *
@@ -44,6 +44,18 @@ static Circuit get_circuit(int n) {
     return c;
 }
 
+/* The part of the signal a television shows, per video mode, in DISPLAY's units (clocks, raster lines; the interlaced
+ * modes' lines are those of both fields): the positions ps2sdk's libgs sets for a 640-pixel picture
+ * (GsSetDefaultDisplayEnv) and the size ps2sdk's graph library gives the mode. 480p: libgs's 640 pixels in the middle of
+ * the 720, with the lines of the PAL test disc's 480p mode (its 50 to 497 of the signal's 35 to 514). tx, ty: how far off
+ * that place a picture still counts as in place (assumed: ps2sdk's two libraries and the test discs differ by up to 24
+ * clocks and 8 lines, and a television hides more than that at each edge). total: lines of a frame. */
+static const struct Area { int mode, x, y, w, h, tx, ty, total; } k_area[] = {
+    { 2,    636, 50, 2560, 448, 24, 8, 525 },
+    { 3,    656, 72, 2560, 512, 24, 8, 625 },
+    { 0x50, 312, 50, 1280, 448, 12, 8, 525 },
+};
+
 /* the picture being read out: its registers as they were at the call. One at a time: the host waits for a picture
  * (gs_present_wait) before it asks for the next. */
 static struct {
@@ -63,6 +75,18 @@ static uint32_t *g_fld[4];
 static size_t g_fld_size;
 static int g_cur;
 static unsigned g_fresh;
+
+/* one axis of the visible area, a to b, moved by up to tol towards the picture c0 to c1, then widened to hold all of it */
+static void fit(int *a, int *b, int c0, int c1, int tol) {
+    int s = 0;
+    if (c1 - c0 <= *b - *a) {
+        if (c1 > *b) s = c1 - *b < tol ? c1 - *b : tol;
+        else if (c0 < *a) s = *a - c0 < tol ? c0 - *a : -tol;
+    }
+    *a += s; *b += s;
+    if (c0 < *a) *a = c0;
+    if (c1 > *b) *b = c1;
+}
 
 static int next_field(size_t n) {       /* room for a field of n pixels: 0 = no memory */
     if (n > g_fld_size) {
@@ -92,7 +116,7 @@ static void setup(HostFrame *f) {
         /* The output pixel is the smaller circuit pixel, on that circuit's grid (hx, hy); a frame-mode picture is laid
          * out in raster lines, as its two fields do not show the same ones. */
         const Circuit *hx = NULL, *hy = NULL, *c;
-        int x0 = 4096, y0 = 2048, x1 = 0, y1 = 0, ax, ay, bx, by;
+        int x0 = 4096, y0 = 2048, x1 = 0, y1 = 0, ax, ay, bx, by, i;
         P.frame = interlaced && (smode2 >> 1 & 1);
         for (c = P.c; c < P.c + 2; c++) {
             if (!c->en) continue;
@@ -103,7 +127,15 @@ static void setup(HostFrame *f) {
             if (c->dx + c->w * c->mh > x1) x1 = c->dx + c->w * c->mh;
             if (c->dy + c->h * c->mv > y1) y1 = c->dy + c->h * c->mv;
         }
-        ax = x0; ay = y0; bx = x1; by = y1;                            /* the picture fills the output */
+        ax = x0; ay = y0; bx = x1; by = y1;                            /* an unknown mode or place: the picture fills the output */
+        for (i = 0; i < (int)(sizeof k_area / sizeof k_area[0]); i++) {
+            const struct Area *a = &k_area[i];
+            int half = !interlaced && a->mode != 0x50;                 /* one field's lines only (240p) */
+            if (a->mode != g_gs_vmode || y1 > a->total >> half) continue;
+            ax = a->x; bx = a->x + a->w; ay = a->y >> half; by = ay + (a->h >> half);
+            fit(&ax, &bx, x0, x1, a->tx); fit(&ay, &by, y0, y1, a->ty >> half);
+            f->aspect *= (double)(bx - ax) / a->w / ((double)(by - ay) / (a->h >> half));
+        }
         P.sh = hx->mh; P.sv = P.frame ? 1 : hy->mv;
         P.x0 = hx->dx - (hx->dx - ax) / P.sh * P.sh; P.y0 = hy->dy - (hy->dy - ay) / P.sv * P.sv;
         P.cx = (x0 - P.x0) / P.sh; P.cw = (x1 - P.x0 + P.sh - 1) / P.sh - P.cx;

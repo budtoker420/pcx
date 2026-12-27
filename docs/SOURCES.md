@@ -135,6 +135,10 @@ tables published in psx-spx; they are not code:
   PCRTC merge formula and PMODE/SMODE2 field meanings as published with the
   ps2sdk. The ps2autotests gs/signal and gs/label results settled the SIGNAL and
   LABEL behaviour. The CSR revision and ID values are not from a verified source.
+  Where a television's picture lies in the signal: the defaults of ps2sdk's own
+  libraries (ee/libgs `GsSetDefaultDisplayEnv`, ee/graph `graph_mode.c`, AFL 2.0;
+  positions and sizes only, no code) and the values the two test discs set. Which
+  field is the lower one: what the two test discs draw for each value of CSR.FIELD.
 - **VIF0, VIF1 and GIF PATH1/PATH2** (runtime/ps2/vif.c, gif.c): ps2tek's VIF
   section (registers, VIFcode list, UNPACK formats, write cycles, masks,
   modes, double buffering) and GIF section (path priorities, GIF_STAT); the
