@@ -48,16 +48,16 @@ Two discs show how far it has come:
 
 ### Current roadblocks
 
-- **Speed.** Real speed is 60 screen updates a second. In test runs with no
-  window, on a PC doing nothing else, PCX reaches about 67 while a game starts
-  up and about 58 in gameplay. These are screen updates, not new pictures: a
-  game may show the same picture more than once. Drawing with the graphics card
-  is still to come.
+- **Speed.** Real speed is 60 screen updates a second, or 50 for European
+  discs. Played in a window on an 8-core PC doing nothing else, the first test
+  disc reaches about 56 of 60 in gameplay, and a normal fight on the European
+  disc about 49 of 50. These are screen updates, not new pictures: a game may
+  show the same picture more than once. Drawing with the graphics card is still
+  to come.
 - **Heavy effects.** Some stages of the fighting game layer hundreds of large
-  see-through images on every picture. They run far too slowly, at about 15
-  screen updates a second on a PC doing nothing else. Drawing the picture is
-  what holds them back. That work has since been made faster, but the speed on a
-  quiet PC has not been measured again yet.
+  see-through images on every picture. They run far too slowly, at about 28 of
+  50 screen updates a second on the same PC. Drawing the picture is what holds
+  them back.
 - **Picture not fully checked.** The picture has not been compared with a real
   console yet. There are also open reports of dark dots on distant scenery and
   black streaks when the camera moves fast. We have not been able to reproduce

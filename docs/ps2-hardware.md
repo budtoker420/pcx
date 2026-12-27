@@ -837,6 +837,11 @@ picture is taken. The main thread answers messages sent to the window while it w
 present), so neither can block the other. The status line's "for the last picture" is that wait; "main waited for it"
 is the rest of the waits for the GS.
 
+In a window at normal priority on a quiet 8-core machine, two runs of each build in the order old, new, new, old, VBlanks/s:
+NTSC gameplay 51.4 and 51.3 -> 54.8 and 56.5, PAL fight 39.9 and 38.1 -> 48.6 and 49.1 (real speed is 50); the slowest 5%
+of the PAL fight's fields take 24 ms instead of 30. The heavy effect stage, one run each: 22.7 -> 28.1. From a button's first
+poll to the next new picture on screen in NTSC gameplay: 37.5 -> 36.2 ms.
+
 Runs one after the other, headless, 6 band threads, above-normal priority on a machine with other work, old -> new
 VBlanks/s: NTSC gameplay 38.8 -> 41.5 and 39.2 -> 43.6, PAL fight 27.2 -> 37.0 and 27.7 -> 46.3 (the load changed
 during that last one), the heavy effect stage 14.5 -> 17.4; present 2.2, 9.9 and 51.0 -> 0.0, 0.0 and 38.4 ms per
