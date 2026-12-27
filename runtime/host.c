@@ -616,6 +616,9 @@ static void audio_gen(int16_t *out, int frames) {   /* with g_acs held */
     }
 }
 
+/* a run started with --frames, --shot or --input is a test: it keeps the device and its timing but plays silence */
+static int test_run(void) { return g_exit_after || g_shot_every || g_script_n; }
+
 static DWORD WINAPI audio_main(LPVOID unused) {
     (void)unused;
     for (;;) {
@@ -626,6 +629,7 @@ static DWORD WINAPI audio_main(LPVOID unused) {
             EnterCriticalSection(&g_acs);
             audio_gen(g_abuf[i], AUD_BLOCK);
             LeaveCriticalSection(&g_acs);
+            if (test_run()) memset(g_abuf[i], 0, sizeof g_abuf[i]);
             if (h->dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(g_wo, h, sizeof *h);
             h->dwFlags = 0;
             waveOutPrepareHeader(g_wo, h, sizeof *h);
@@ -649,7 +653,7 @@ static void audio_init(void) {
     MMRESULT mr = waveOutOpen(&g_wo, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL);
     if (mr != MMSYSERR_NOERROR) { LOG("audio: waveOutOpen failed (%u)", mr); g_wo = 0; return; }
     g_audio_ok = 1;
-    LOG("audio: device opened (44100 Hz stereo)");
+    LOG("audio: device opened (44100 Hz stereo)%s", test_run() ? ", silent: test run" : "");
     InitializeCriticalSection(&g_acs);
     for (int i = 0; i < AUD_NBUF; i++) {
         g_hdr[i].lpData = (LPSTR)g_abuf[i];

@@ -260,6 +260,8 @@ Games run without one. Profiles are not kept in git: write your own in
   there with `--fast --load-state play.pcxs --frames 300 --shot 50`.
   `PCX_STATE_CHECK=1` loads every state back right after saving it and logs
   any section that does not come out the same.
+- Runs started with `--frames`, `--shot` or `--input` are tests and play
+  silence, also in a window; the sound device and its timing stay the same.
 - `--tty <file>` writes the program's console output (BIOS putchar, puts,
   printf, putc and write to fd 1) to a file unchanged; it is also in the log
   as `console:` lines. Output stops at 64 MB.
